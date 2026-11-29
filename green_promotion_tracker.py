@@ -6,6 +6,7 @@ an independent Telegram bot token. It stores observed items in PostgreSQL.
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import heapq
 import json
 import os
@@ -46,6 +47,7 @@ THREAD_ID = int(os.getenv("GREEN_DEALS_TELEGRAM_MESSAGE_THREAD_ID", "0"))
 DB_URL = os.getenv("GREEN_DEALS_DATABASE_URL", "")
 API = f"https://api.telegram.org/bot{TOKEN}"
 WAIT_SECONDS = int(os.getenv("GREEN_DEALS_SCAN_INTERVAL_SECONDS", "300"))
+SCAN_STALL_SECONDS = 600
 AMAZON_PAGE_GAP = 2
 AMAZON_REJECTION_GAP = 8
 AMAZON_REJECTION_STREAK_GAP = 12
@@ -59,6 +61,54 @@ RETURN_ALERT = "↩️ عاد المنتج للظهور"
 PRICE_DROP_ALERT = "📉 انخفاض سعر المنتج"
 NEW_OFFER_ALERT = "🆕 خصم جديد"
 TELEGRAM = local()
+
+
+class ScanWatchdog:
+    def __init__(self):
+        self.lock = Lock()
+        self.set_phase("database initialization")
+
+    def set_phase(self, phase, *, expected_wait=0):
+        with self.lock:
+            self.phase = phase
+            self.last_progress = time.monotonic() + expected_wait
+            self.activity = phase
+            self.remaining = None
+            self.lowest_remaining = None
+            self.waiting = None
+
+    def note(self, activity):
+        with self.lock:
+            self.activity = activity
+
+    def advance(self, activity):
+        with self.lock:
+            self.activity = activity
+            self.last_progress = time.monotonic()
+
+    def observe_details(self, remaining, waiting):
+        with self.lock:
+            self.remaining = remaining
+            self.waiting = waiting
+            if self.lowest_remaining is None or remaining < self.lowest_remaining:
+                self.lowest_remaining = remaining
+                self.last_progress = time.monotonic()
+                self.activity = "product progress saved"
+
+    def run(self, stop):
+        while not stop.wait(10):
+            with self.lock:
+                stalled = time.monotonic() - self.last_progress
+                if stalled < SCAN_STALL_SECONDS:
+                    continue
+                detail = (
+                    f"phase={self.phase}; last activity={self.activity}; "
+                    f"remaining={self.remaining}; waiting to retry={self.waiting}"
+                )
+            print(f"Scan watchdog: no progress for {stalled:.0f}s; {detail}. "
+                  "Exiting so the next run can resume the saved round.", file=sys.stderr, flush=True)
+            faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+            os._exit(1)
 
 
 class DetailRound:
@@ -1324,16 +1374,16 @@ class ScanStopped(Exception):
     """The page was paused or removed during a scan."""
 
 
-def scan_page(page_id, url, browser_channel=None):
+def scan_page(page_id, url, browser_channel=None, *, on_progress=None):
     with db() as conn:
-        scan_page_with_connection(conn, page_id, url, browser_channel)
+        scan_page_with_connection(conn, page_id, url, browser_channel, on_progress=on_progress)
 
 
 def is_notifiable_price_drop(previous, current):
     return previous is not None and previous > 0 and Decimal(str(current)) < Decimal(str(previous)) * Decimal("0.95")
 
 
-def scan_page_with_connection(conn, page_id, url, browser_channel):
+def scan_page_with_connection(conn, page_id, url, browser_channel, *, on_progress=None):
     observed_asins = set()
     with conn.transaction():
         page_row = conn.execute("SELECT title FROM green_deal_pages WHERE id=%s", (page_id,)).fetchone()
@@ -1464,6 +1514,8 @@ def scan_page_with_connection(conn, page_id, url, browser_channel):
         for asin, product in products.items():
             if asin not in unchanged:
                 save_product(asin, *product)
+        if on_progress is not None:
+            on_progress(f"page {page_id}: saved {len(products)} product cards")
 
     collect_products(url, save_batch, save_offer_title, browser_channel, observed_asins=observed_asins)
     confirm_promotion_availability(conn, page_id, previous_present, observed_asins)
@@ -1992,7 +2044,7 @@ def product_detail_worker(stop, browser_channel, detail_round, pending_only):
                 stop.wait(5)
 
 
-def wait_for_product_round(stop, round_at, pending_only):
+def wait_for_product_round(stop, round_at, pending_only, watchdog):
     deadline = time.monotonic() + 60 if pending_only else None
     next_report = time.monotonic() + 30
     with db() as conn:
@@ -2008,6 +2060,7 @@ def wait_for_product_round(stop, round_at, pending_only):
                       AND (NOT %s OR d.pending_alert IS NOT NULL)
                       AND d.delivery_revision IS DISTINCT FROM d.pending_revision
                 """, (round_at, round_at, pending_only)).fetchone()
+            watchdog.observe_details(unfinished, waiting)
             if not unfinished:
                 return True
             if time.monotonic() >= next_report:
@@ -2017,7 +2070,7 @@ def wait_for_product_round(stop, round_at, pending_only):
     return False
 
 
-def scan_promotion_pages(stop, browser_channel):
+def scan_promotion_pages(stop, browser_channel, watchdog):
     today = datetime.now(ZoneInfo("Asia/Riyadh")).date()
     with db() as conn:
         conn.execute("UPDATE green_deal_pages SET active=false WHERE active=true AND expires_on < %s", (today,))
@@ -2041,9 +2094,10 @@ def scan_promotion_pages(stop, browser_channel):
             """, (page_id,))
         if not updated.rowcount:
             continue
+        watchdog.note(f"page {page_id}: attempt {attempt}/4")
         print(f"Starting page {page_id}, attempt {attempt}/4")
         try:
-            scan_page(page_id, url, browser_channel)
+            scan_page(page_id, url, browser_channel, on_progress=watchdog.advance)
         except ScanStopped:
             with db() as conn:
                 conn.execute("UPDATE green_deal_pages SET scan_started_at=NULL WHERE id=%s", (page_id,))
@@ -2073,10 +2127,12 @@ def scan_promotion_pages(stop, browser_channel):
                     """, (detail, page_id)).fetchone()
                 if row:
                     print(f"Page {page_id} will retry in {row[0]} minutes; saved availability was preserved.")
+        watchdog.advance(f"page {page_id}: attempt {attempt}/4 finished")
 
 
-def begin_continuous_round(stop):
+def begin_continuous_round(stop, watchdog):
     while not stop.is_set():
+        watchdog.set_phase("loading the saved round")
         with db() as conn:
             conn.execute("""
                 INSERT INTO green_deal_scan_cycle(singleton,round_at)
@@ -2092,6 +2148,7 @@ def begin_continuous_round(stop):
         if rest_seconds is None:
             return round_at, detail_at, listings_done
         if rest_seconds > 0:
+            watchdog.set_phase("scheduled rest", expected_wait=float(rest_seconds))
             stop.wait(float(rest_seconds))
     return None
 
@@ -2117,10 +2174,10 @@ def complete_scan_round(conn, round_at, detail_at):
     """, (round_at, detail_at, round_at))
 
 
-def scan_loop(stop, detail_round, continuous, browser_channel=None):
+def scan_loop(stop, detail_round, continuous, watchdog, browser_channel=None):
     while not stop.is_set():
         if continuous:
-            cycle = begin_continuous_round(stop)
+            cycle = begin_continuous_round(stop, watchdog)
         else:
             now = datetime.now(timezone.utc)
             cycle = (now, now, False)
@@ -2129,7 +2186,8 @@ def scan_loop(stop, detail_round, continuous, browser_channel=None):
         round_at, detail_at, listings_done = cycle
         detail_round.start(round_at, detail_at, listings_done)
         if not listings_done:
-            scan_promotion_pages(stop, browser_channel)
+            watchdog.set_phase("promotion listings")
+            scan_promotion_pages(stop, browser_channel, watchdog)
             if stop.is_set():
                 return
             if continuous:
@@ -2140,10 +2198,12 @@ def scan_loop(stop, detail_round, continuous, browser_channel=None):
                     """, (round_at,))
             detail_round.listings_done.set()
         print("Promotion listings ready. Waiting for all product scans and their retries.")
-        completed = wait_for_product_round(stop, detail_at, not continuous)
+        watchdog.set_phase("product details")
+        completed = wait_for_product_round(stop, detail_at, not continuous, watchdog)
         detail_round.ready.clear()
         if not continuous or not completed or stop.is_set():
             return
+        watchdog.set_phase("saving the completed round")
         with db() as conn:
             complete_scan_round(conn, round_at, detail_at)
         print(f"Product scan completed. Resting for {WAIT_SECONDS}s.")
@@ -2173,16 +2233,19 @@ def prepare_browser():
 def run(continuous, prepare=False):
     if not all((TOKEN, CHAT_ID, DB_URL)):
         raise RuntimeError("Missing required green tracker database or Telegram settings.")
-    init_db()
     stop = Event()
+    watchdog = ScanWatchdog()
+    Thread(target=watchdog.run, args=(stop,), name="scan-watchdog", daemon=True).start()
     detail_threads = []
     detail_round = DetailRound()
     product_checks = Queue(maxsize=5)
     worker = Thread(target=telegram_worker, args=(stop, product_checks), name="telegram-commands", daemon=True)
-    worker.start()
     delivery = Thread(target=alert_delivery_worker, args=(stop,), name="telegram-alerts", daemon=True)
-    delivery.start()
     try:
+        init_db()
+        worker.start()
+        delivery.start()
+        watchdog.set_phase("preparing the browser")
         browser_channel = prepare_browser() if prepare else None
         diagnostics = Thread(target=product_check_worker, args=(stop, product_checks, browser_channel),
                              name="product-checks", daemon=True)
@@ -2194,12 +2257,14 @@ def run(continuous, prepare=False):
             )
             detail.start()
             detail_threads.append(detail)
-        scan_loop(stop, detail_round, continuous, browser_channel)
+        scan_loop(stop, detail_round, continuous, watchdog, browser_channel)
         if not continuous:
+            watchdog.set_phase("waiting for pending Telegram alerts")
             wait_for_ready_deliveries(stop)
     finally:
         stop.set()
-        delivery.join(timeout=1)
+        if delivery.is_alive():
+            delivery.join(timeout=1)
         for detail in detail_threads:
             detail.join(timeout=1)
 
