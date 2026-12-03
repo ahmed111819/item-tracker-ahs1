@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 from promotion_digest import (
     CACHE_SECONDS, Promotion, build_messages, load_discoveries, load_observed_asins,
-    PROMOTION_RESULTS, overlap_blocks, promotion_hint, promotion_link, record_promotion_links,
+    PRODUCT_MISS_SECONDS, PROMOTION_RESULTS, merge_product_misses, overlap_blocks,
+    promotion_hint, promotion_link, record_promotion_links,
     refresh_discoveries, saving_for, watch_discoveries,
 )
 from scan_link_report import summarize
@@ -174,7 +175,7 @@ class PromotionDigestTests(unittest.TestCase):
                 output.write_text('{"title":"Save 20%"}\n{"complete":true}\n', encoding="utf-8")
 
             with (
-                patch("promotion_digest.cached_promotions", return_value={}),
+                patch("promotion_digest.load_promotion_cache", return_value={}),
                 patch("promotion_digest.time.sleep", side_effect=next_poll),
                 patch("promotion_digest.read_promotion_page", side_effect=read) as fetch,
             ):
@@ -196,7 +197,7 @@ class PromotionDigestTests(unittest.TestCase):
                 record_promotion_links(bot, [card])
             self.assertEqual(load_discoveries(folder), {})
             with (
-                patch("promotion_digest.cached_promotions", return_value={}),
+                patch("promotion_digest.load_promotion_cache", return_value={}),
                 patch("promotion_digest.read_product_links", return_value=[
                     {"url": url + "?redirectAsin=B0BT22JP9X", "label": "تسوق السلع المستوفية للشروط"},
                     {"url": "https://www.amazon.sa/b/?node=224615726031", "label": "تسوق السلع المستوفية للشروط"},
@@ -216,3 +217,43 @@ class PromotionDigestTests(unittest.TestCase):
         self.assertEqual(promotion_hint("Buy 2 or more and save 5%"), "")
         self.assertEqual(promotion_hint("اشتر 2 أو أكثر ووفّر %5"), "")
         self.assertEqual(promotion_hint("Product title\nSave 15%, Max.100SAR Min"), "save 15%, max.100sar min")
+
+    def test_product_miss_cache_distinguishes_changed_badges_and_unavailable_pages(self):
+        missed = "B000000001"
+        unavailable = "B000000002"
+        next_product = "B000000003"
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"SCAN_REPORT_DIR": temp}):
+            folder = Path(temp)
+            results = folder / PROMOTION_RESULTS
+            stop = results / "stop"
+            old_badge = {"asin": missed, "text": "Save 15% when you spend SAR 100"}
+            failed_badge = {"asin": unavailable, "text": "Save 20% when you spend SAR 100"}
+            record_promotion_links("bot1", [old_badge, failed_badge])
+            with (
+                patch("promotion_digest.load_promotion_cache", return_value={}),
+                patch("promotion_digest.read_product_links", side_effect=[[], None]) as lookup,
+                patch("promotion_digest.time.time", return_value=100),
+                patch("promotion_digest.time.sleep", side_effect=lambda _: stop.touch()),
+            ):
+                watch_discoveries(folder)
+                self.assertEqual([c.args[0] for c in lookup.call_args_list], [missed, unavailable])
+            misses = merge_product_misses(results, {}, 101)
+            self.assertEqual(misses, {f"{missed}|save 15% when you spend sar 100": 100})
+            self.assertEqual(merge_product_misses(results, misses, 100 + PRODUCT_MISS_SECONDS), {})
+
+            stop.unlink()
+            record_promotion_links("bot1", [
+                {"asin": next_product, "text": "Buy 2 get 1 free"},
+                {"asin": missed, "text": "Buy 3 get 1 free"},
+            ])
+            with (
+                patch("promotion_digest.load_promotion_cache", return_value={"product_link_misses": misses}),
+                patch("promotion_digest.read_product_links", return_value=None) as lookup,
+                patch("promotion_digest.time.time", return_value=101),
+                patch("promotion_digest.time.sleep", side_effect=lambda _: stop.touch()),
+            ):
+                watch_discoveries(folder)
+                self.assertEqual(
+                    [c.args[0] for c in lookup.call_args_list],
+                    [unavailable, next_product, missed],
+                )
