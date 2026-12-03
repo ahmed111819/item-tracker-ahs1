@@ -14,7 +14,7 @@ class ConnectionErrorForTest(Exception):
 
 class PostgresReconnectTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict("os.environ", {"GITHUB_ACTIONS": "false"}))
+        self.enterContext(patch.dict("os.environ", {"GITHUB_ACTIONS": "false", "POSTGRES_REUSE_CONNECTIONS": "false"}))
         driver = types.ModuleType("psycopg")
         driver.Error = ConnectionErrorForTest
         driver.OperationalError = ConnectionErrorForTest
@@ -109,3 +109,48 @@ class PostgresReconnectTests(unittest.TestCase):
             "PostgreSQL connection retry (ConnectionErrorForTest); SSH control socket responding.",
             flush=True,
         )
+
+    def test_reuses_connection_but_finishes_each_transaction(self):
+        self.connection.closed = False
+        self.driver.connect.return_value = self.connection
+        with patch.dict("os.environ", {"POSTGRES_REUSE_CONNECTIONS": "true"}), patch.object(
+            self.storage, "_database_url", return_value="private-url"
+        ):
+            for _ in range(2):
+                with self.storage._connect() as connection:
+                    connection.execute("SELECT 1")
+        self.driver.connect.assert_called_once()
+        self.assertEqual(self.connection.transaction.call_count, 2)
+        self.assertEqual(self.connection.transaction.return_value.__exit__.call_count, 2)
+        self.connection.close.assert_not_called()
+
+    def test_reopens_a_stale_connection_before_yielding(self):
+        self.connection.closed = False
+        replacement = MagicMock()
+        replacement.closed = False
+        self.connection.transaction.return_value.__enter__.side_effect = ConnectionErrorForTest()
+        self.driver.connect.return_value = replacement
+        self.storage._IDLE_CONNECTIONS.append(("private-url", self.connection, self.storage.time.monotonic()))
+        with patch.dict("os.environ", {"POSTGRES_REUSE_CONNECTIONS": "true"}), patch.object(
+            self.storage, "_database_url", return_value="private-url"
+        ):
+            with self.storage._connect() as connection:
+                connection.execute("SELECT 1")
+        self.driver.connect.assert_called_once()
+        self.connection.close.assert_called_once()
+        self.connection.execute.assert_not_called()
+        replacement.execute.assert_called_once_with("SELECT 1")
+
+    def test_does_not_replay_sql_after_a_commit_failure(self):
+        self.connection.closed = False
+        self.driver.connect.return_value = self.connection
+        self.connection.transaction.return_value.__exit__.side_effect = ConnectionErrorForTest()
+        with patch.dict("os.environ", {"POSTGRES_REUSE_CONNECTIONS": "true"}), patch.object(
+            self.storage, "_database_url", return_value="private-url"
+        ), self.assertRaises(ConnectionErrorForTest):
+            with self.storage._connect() as connection:
+                connection.execute("UPDATE example SET value = value + 1")
+        self.driver.connect.assert_called_once()
+        self.connection.execute.assert_called_once()
+        self.connection.close.assert_called_once()
+        self.assertEqual(self.storage._IDLE_CONNECTIONS, [])
