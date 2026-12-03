@@ -1052,8 +1052,8 @@ def product_check_worker(stop, product_checks, browser_channel):
                 continue
             try:
                 with db() as conn:
-                    tracked = conn.execute("""
-                        SELECT d.product_url,d.title,d.price,COALESCE(NULLIF(p.offer_terms,''),p.title)
+                    tracked = conn.execute(f"""
+                        SELECT d.product_url,d.title,d.price,{VERIFIED_GREEN_TERMS}
                         FROM green_deal_products d JOIN green_deal_pages p ON p.id=d.page_id
                         WHERE d.asin=%s AND d.present AND p.active
                         ORDER BY d.last_seen_at DESC,d.page_id
@@ -1249,31 +1249,53 @@ class PromotionPageUnavailable(RuntimeError):
     """Amazon did not provide a usable promotion listing."""
 
 
-EMPTY_PROMOTION_SNAPSHOT = r"""
+PROMOTION_GRID_STATE = r"""
 expected => {
     const promotion = document.querySelector('#queryModel_promotionId');
     const list = document.querySelector('#productInfoList');
     const empty = document.querySelector('#errorMessageWithoutSelection');
     const more = document.querySelector('#showMoreBtnContainer');
-    const visible = node => node && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
-    return promotion?.value === expected && list && visible(empty) && !visible(more)
-        && ![...list.querySelectorAll('[data-asin]')].some(card => /^[A-Z0-9]{10}$/.test(card.getAttribute('data-asin') || ''));
+    const visible = node => !!(node && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden');
+    const cards = [...(list || document).querySelectorAll('[data-asin]')]
+        .filter(card => /^[A-Z0-9]{10}$/.test(card.getAttribute('data-asin') || ''));
+    const loading = '[aria-busy="true"], [data-loading="true"], .a-spinner';
+    const gridLoading = !!(list && (list.matches(loading) || [...list.querySelectorAll(loading)].some(visible)));
+    const matchesPromotion = promotion?.value?.toUpperCase() === expected;
+    return {
+        document: document.readyState, matchesPromotion, hasGrid: !!list, gridVisible: visible(list),
+        emptyVisible: visible(empty), moreVisible: visible(more), gridLoading,
+        cards: cards.length, pricedCards: cards.filter(card => card.querySelector('.a-price')).length,
+        confirmedEmpty: !!(matchesPromotion && list && visible(empty) && !visible(more) && !cards.length)
+    };
 }
 """
 
 
-def confirmed_empty_promotion(page, url):
+def inspect_initial_empty_grid(page, url):
     promotion = re.search(r"/promotion/psp/([A-Z0-9]+)(?:/|$)", urlparse(url).path, re.I)
-    if not promotion:
-        return False
+    expected = promotion[1].upper() if promotion else ""
     try:
         handle = page.wait_for_function(
-            EMPTY_PROMOTION_SNAPSHOT, arg=promotion[1].upper(), polling=200, timeout=4000,
+            f"expected => {{ const state = ({PROMOTION_GRID_STATE})(expected); "
+            "return state.pricedCards > 0 || state.confirmedEmpty ? state : false; }",
+            arg=expected, polling=200, timeout=4000,
         )
-        handle.dispose()
-        return True
+        try:
+            return handle.json_value()
+        finally:
+            handle.dispose()
     except PlaywrightTimeout:
-        return False
+        state = page.evaluate(PROMOTION_GRID_STATE, expected)
+        print(f"Amazon promotion grid {expected or 'unknown'}: {json.dumps(state, sort_keys=True)}")
+        if CHALLENGE_CAPTURE_PATH and not state["cards"] and not state["confirmedEmpty"]:
+            base = Path(CHALLENGE_CAPTURE_PATH)
+            path = base.with_name(f"{base.stem}-empty-promotion{base.suffix}")
+            try:
+                if not path.exists() and urlparse(page.url).hostname in {"amazon.sa", "www.amazon.sa", "m.amazon.sa"}:
+                    save_amazon_screenshot(page, path)
+            except (PlaywrightError, ValueError, OSError) as exc:
+                print(f"Could not save the empty promotion screenshot: {type(exc).__name__}.")
+        return state
 
 
 def collect_products(url, on_batch, on_offer_title, browser_channel=None, *, observed_asins=None):
@@ -1306,9 +1328,13 @@ def collect_products(url, on_batch, on_offer_title, browser_channel=None, *, obs
                 "() => [document.querySelector('h1')?.innerText?.trim() || '', document.body?.innerText || '']"
             )
             on_offer_title(offer_title, page_text, page.title())
+            empty_state = None
             for batch in range(100):
                 batch_start = time.monotonic()
                 snapshots = cards.evaluate_all(READ_PRODUCT_CARDS)
+                if batch == 0 and not snapshots:
+                    empty_state = inspect_initial_empty_grid(page, url)
+                    snapshots = cards.evaluate_all(READ_PRODUCT_CARDS)
                 if observed_asins is not None:
                     observed_asins.update(card["asin"] for card in snapshots)
                 print(f"Promotion batch {batch + 1}: {len(snapshots)} product cards read "
@@ -1343,7 +1369,7 @@ def collect_products(url, on_batch, on_offer_title, browser_channel=None, *, obs
             if not products:
                 if snapshots:
                     raise PromotionPageUnavailable(f"أمازون عرض {len(snapshots)} بطاقة بدون أسعار قابلة للقراءة")
-                if confirmed_empty_promotion(page, url):
+                if empty_state and empty_state["confirmedEmpty"]:
                     print("Amazon confirmed an empty promotion. Keeping this page active for the next scan.")
                 else:
                     raise PromotionPageUnavailable("صفحة العرض فتحت بدون بطاقات منتجات ولم تؤكد أمازون أنها فارغة")
@@ -1422,35 +1448,25 @@ def scan_page_with_connection(conn, page_id, url, browser_channel, *, on_progres
         previous_present = {row[0] for row in conn.execute(
             "SELECT asin FROM green_deal_products WHERE page_id=%s AND present", (page_id,)
         ).fetchall()}
-    promotion_title = page_row[0] if page_row else ""
-    promotion = promotion_details(promotion_title)
+    fallback_title = page_row[0] if page_row else ""
 
     def save_offer_title(value, page_text, document_title):
-        nonlocal promotion_title, promotion
         expiry = parse_expiry_date(page_text)
         document_offer = re.sub(r"^Amazon\.sa\s*[:|–-]\s*|\s+promotion\s*$", "", document_title, flags=re.I)
         document_offer = " ".join(document_offer.split())
         value = " ".join(value.split())
         discovered_title = value
         discovered = promotion_details(value)
-        if not discovered and document_offer:
-            discovered = promotion_details(document_offer)
-            if discovered:
-                discovered_title = document_offer
-        if discovered:
-            promotion_title, promotion = discovered_title[:200], discovered
-        elif not promotion:
-            raw_title = value
-            if document_offer and document_offer.lower() not in {"amazon.sa", "amazon", "نعتذر"}:
-                if not raw_title or re.search(r"\bpromotion\s*$", document_title, re.I):
-                    raw_title = document_offer
-            if raw_title:
-                promotion_title = raw_title[:200]
+        if not discovered and document_offer and promotion_details(document_offer):
+            discovered_title = document_offer
+        offer_terms = next((title[:200] for title in (discovered_title, document_offer)
+                            if green_offer_key(title)), "")
+        promotion_title = (offer_terms or value or fallback_title)[:200]
         with conn.transaction():
             conn.execute(
                 "UPDATE green_deal_pages SET title=CASE WHEN title='' THEN %s ELSE title END,"
                 "offer_terms=%s,expires_on=COALESCE(%s,expires_on) WHERE id=%s",
-                (promotion_title, promotion_title, expiry, page_id),
+                (promotion_title, offer_terms, expiry, page_id),
             )
 
     def save_product(asin, title, price, product_url, image_url):
@@ -1691,13 +1707,26 @@ def reserve_offer_deliveries(conn, asin, page_id, revision, identities):
     """, (asin, page_id, revision, sorted(identities)))
 
 
+# A product carried forward from an incomplete listings scan is still tracked,
+# but its previous green promotion is not evidence of current eligibility.
+VERIFIED_GREEN_TERMS = """
+    CASE WHEN p.active AND d.present AND p.last_error IS NULL
+               AND (p.expires_on IS NULL OR p.expires_on >= (now() AT TIME ZONE 'Asia/Riyadh')::date)
+               AND d.last_seen_at>=GREATEST(
+                   COALESCE((SELECT round_at FROM green_deal_scan_cycle WHERE singleton),
+                            p.last_checked_at - interval '5 minutes'),
+                   p.scan_started_at)
+         THEN COALESCE(p.offer_terms,'') ELSE '' END
+"""
+
+
 def record_product_detail(conn, claim, snapshot):
     page_id, asin, product_url, price, lease, _ = claim
     with conn.transaction():
-        row = conn.execute("""
+        row = conn.execute(f"""
             SELECT d.title,d.price,d.product_url,d.image_url,d.pending_alert,d.pending_url,
                    d.pending_image_url,d.pending_revision,d.pending_new_offers,d.detail_offers,
-                   COALESCE(NULLIF(p.offer_terms,''),p.title),d.detail_green_terms,d.pending_price,
+                   {VERIFIED_GREEN_TERMS},d.detail_green_terms,d.pending_price,
                    (p.active AND d.present),
                    NOT EXISTS (SELECT 1 FROM green_deal_product_preferences pref WHERE pref.asin=d.asin AND pref.muted)
                    AND NOT EXISTS (SELECT 1 FROM green_deal_product_blocks block WHERE block.asin=d.asin)
@@ -1778,7 +1807,7 @@ def record_product_detail(conn, claim, snapshot):
                 pending_new_offers=%s,pending_price=%s,
                 detail_failure_count=CASE WHEN %s THEN 0 ELSE detail_failure_count+1 END
             WHERE page_id=%s AND asin=%s
-        """, (snapshot is not None, Jsonb(offers), snapshot is not None, green_key,
+        """, (snapshot is not None, Jsonb(offers), snapshot is not None and bool(green_title), green_key,
               pending, pending_url, pending_image, revision, Jsonb(pending_keys) if pending_keys else None,
               pending_price, snapshot is not None, page_id, asin))
     if not pending:
@@ -1789,7 +1818,7 @@ def record_product_detail(conn, claim, snapshot):
         pending_keys or (), cached=snapshot is None,
     )
     url = amazon_product_url(pending_url or product_url, asin)
-    return revision, (body, url, pending_image or image, asin, alert_price)
+    return revision, (body, url, pending_image or image, alert_price, green_title)
 
 
 def finish_product_detail(conn, claim, revision, round_at, alert):
@@ -1803,13 +1832,13 @@ def finish_product_detail(conn, claim, revision, round_at, alert):
             WHERE page_id=%s AND asin=%s AND detail_lease_until=%s
         """, (revision, round_at, page_id, asin, lease))
         if updated.rowcount and alert:
-            body, url, image, _, price = alert
+            body, url, image, price, green_title = alert
             conn.execute("""
                 UPDATE green_deal_products SET delivery_payload=%s,delivery_revision=%s,
                     delivery_due_at=now(),delivery_lease_until=NULL,delivery_attempts=0
                 WHERE page_id=%s AND asin=%s AND pending_revision=%s AND pending_alert IS NOT NULL
                   AND delivery_revision IS DISTINCT FROM pending_revision
-            """, (Jsonb([body, url, image, str(price)]), revision, page_id, asin, revision))
+            """, (Jsonb([body, url, image, str(price), green_title]), revision, page_id, asin, revision))
 
 
 def claim_alert_delivery(conn):
@@ -1835,22 +1864,46 @@ def claim_alert_delivery(conn):
 
 
 def prepare_alert_delivery(conn, claim):
-    page_id, asin, revision, lease, (body, url, image, amount), _ = claim
+    page_id, asin, revision, lease, payload, _ = claim
+    body, url, image, amount, *source = payload
     price = Decimal(amount)
     identity = f"price:{price:.2f}"
     with conn.transaction():
-        row = conn.execute("""
-            SELECT d.pending_new_offers
+        row = conn.execute(f"""
+            SELECT d.pending_new_offers,d.pending_alert,d.detail_offers,d.detail_failure_count,
+                   {VERIFIED_GREEN_TERMS},COALESCE(NULLIF(p.offer_terms,''),p.title)
             FROM green_deal_products d JOIN green_deal_pages p ON p.id=d.page_id
             WHERE d.page_id=%s AND d.asin=%s AND d.pending_revision=%s
-              AND d.delivery_lease_until=%s AND d.present AND p.active
+              AND d.delivery_lease_until=%s AND d.pending_alert IS NOT NULL AND d.present AND p.active
             FOR UPDATE OF d
         """, (page_id, asin, revision, lease)).fetchone()
         if row is None:
             return None
         available = available_offer_deliveries(conn, asin, page_id, revision, {identity})
+        new_keys, pending, offers, failure_count, current_green, stored_green = row
+        if source:
+            queued_green = source[0]
+        else:
+            queued_green = stored_green or ""
+            if not any(line.removeprefix("• ").removesuffix(" — جديد") == queued_green
+                       for line in body.splitlines() if line.startswith("• ")):
+                queued_green = ""
+        if queued_green and green_offer_key(queued_green) != green_offer_key(current_green):
+            new_keys = [key for key in (new_keys or ()) if key != "__green__"]
+            key = green_offer_key(queued_green)
+            if key:
+                conn.execute("""
+                    DELETE FROM green_deal_offer_deliveries
+                    WHERE asin=%s AND page_id=%s AND pending_revision=%s AND offer_key=%s
+                      AND sent_at IS NULL AND uncertain_at IS NULL
+                """, (asin, page_id, revision, offer_delivery_key(queued_green, key)))
+            if pending.startswith(NEW_OFFER_ALERT) and not new_keys:
+                return None
+            body = format_offer_alert(pending, price, "", None, offers or {}, new_keys, cached=bool(failure_count))
+            print(f"Removed an unverified green promotion before sending {asin}.")
+
         if body.startswith(PRICE_DROP_ALERT) and identity not in available:
-            if not row[0]:
+            if not new_keys:
                 print(f"Skipped already announced price for {asin}: {price:.2f}.")
                 return None
             body = body.replace(PRICE_DROP_ALERT, NEW_OFFER_ALERT, 1)
