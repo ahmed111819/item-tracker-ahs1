@@ -13,7 +13,7 @@ import os
 import uuid
 import time
 from contextlib import contextmanager
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +33,26 @@ def _database_url() -> str:
 
 _CONNECTION_SLOTS = BoundedSemaphore(4)
 _CONNECT_RETRY_DELAYS = (2, 5, 10)
+_TUNNEL_DIAGNOSTIC_LOCK = Lock()
+_TUNNEL_DIAGNOSTIC_LOGGED = False
+
+
+def log_tunnel_on_first_retry(error: Exception) -> None:
+    """Record the SSH control status at the first connection retry in this process."""
+    global _TUNNEL_DIAGNOSTIC_LOGGED
+    if os.getenv("GITHUB_ACTIONS") != "true" or not os.getenv("RUNNER_TEMP"):
+        return
+    with _TUNNEL_DIAGNOSTIC_LOCK:
+        if _TUNNEL_DIAGNOSTIC_LOGGED:
+            return
+        _TUNNEL_DIAGNOSTIC_LOGGED = True
+
+    from ssh_tunnel import control_is_ready, tunnel_paths
+
+    socket_path, _ = tunnel_paths()
+    status = "responding" if control_is_ready(socket_path) else "not responding"
+    print(f"PostgreSQL connection retry ({type(error).__name__}); SSH control socket {status}.",
+          flush=True)
 
 
 @contextmanager
@@ -48,6 +68,7 @@ def _connect(*, connect_timeout: int = 15):
                 sqlstate = getattr(error, "sqlstate", None) or ""
                 if sqlstate.startswith(("28", "3D")) or attempt == len(_CONNECT_RETRY_DELAYS):
                     raise
+                log_tunnel_on_first_retry(error)
                 delay = _CONNECT_RETRY_DELAYS[attempt]
                 print(f"PostgreSQL connection unavailable; retrying in {delay} seconds.")
                 time.sleep(delay)

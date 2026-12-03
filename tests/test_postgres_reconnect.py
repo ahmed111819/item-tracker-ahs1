@@ -96,3 +96,15 @@ class PostgresReconnectTests(unittest.TestCase):
         self.assertIn("Oracle PostgreSQL readiness check failed", str(failure.exception))
         self.assertNotIn("private-url", str(failure.exception))
         self.connection.execute.assert_not_called()
+
+    def test_logs_ssh_status_once_for_postgres_retries(self):
+        with patch.dict(self.storage.os.environ, {"GITHUB_ACTIONS": "true", "RUNNER_TEMP": "runner"}), (
+            patch("ssh_tunnel.control_is_ready", return_value=True)
+        ) as status, patch("builtins.print") as log:
+            self.storage.log_tunnel_on_first_retry(ConnectionErrorForTest())
+            self.storage.log_tunnel_on_first_retry(ConnectionErrorForTest())
+        status.assert_called_once_with(Path("runner/oracle_pg_tunnel.sock"))
+        log.assert_called_once_with(
+            "PostgreSQL connection retry (ConnectionErrorForTest); SSH control socket responding.",
+            flush=True,
+        )

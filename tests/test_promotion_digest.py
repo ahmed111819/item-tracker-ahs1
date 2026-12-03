@@ -257,3 +257,24 @@ class PromotionDigestTests(unittest.TestCase):
                     [c.args[0] for c in lookup.call_args_list],
                     [unavailable, next_product, missed],
                 )
+
+    def test_product_reader_logs_http_failure_without_recording_a_miss(self):
+        from types import SimpleNamespace
+        from promotion_digest import read_product_links
+
+        with patch("promotion_digest.subprocess.run", return_value=SimpleNamespace(
+            stdout='{"error":"HTTP 503"}'
+        )), patch("builtins.print") as log:
+            self.assertIsNone(read_product_links("B0BT22JP9X"))
+        log.assert_called_once_with("Product promotion lookup incomplete for B0BT22JP9X: HTTP 503.")
+
+    def test_promotion_reader_logs_fixed_categories_for_unavailable_batches(self):
+        from promotion_digest import promotion_read_error
+
+        class PromotionPageUnavailable(RuntimeError):
+            pass
+
+        self.assertEqual(promotion_read_error(PromotionPageUnavailable("HTTP 503")), "HTTP 503")
+        self.assertEqual(promotion_read_error(RuntimeError("Could not load next batch: extra details")),
+                         "Show More did not load the next batch")
+        self.assertEqual(promotion_read_error(RuntimeError("extra details")), "RuntimeError")
