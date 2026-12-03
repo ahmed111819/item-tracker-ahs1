@@ -48,6 +48,8 @@ DB_URL = os.getenv("GREEN_DEALS_DATABASE_URL", "")
 API = f"https://api.telegram.org/bot{TOKEN}"
 WAIT_SECONDS = int(os.getenv("GREEN_DEALS_SCAN_INTERVAL_SECONDS", "300"))
 SCAN_STALL_SECONDS = 600
+DATABASE_RECOVERY_SECONDS = 60
+DATABASE_RETRY_SECONDS = 5
 AMAZON_PAGE_GAP = 2
 AMAZON_REJECTION_GAP = 8
 AMAZON_REJECTION_STREAK_GAP = 12
@@ -2070,6 +2072,11 @@ def wait_for_product_round(stop, round_at, pending_only, watchdog):
     return False
 
 
+def is_database_disconnect(error):
+    state = error.sqlstate
+    return state is None or state.startswith("08") or state in {"57P01", "57P02", "57P03"}
+
+
 def scan_promotion_pages(stop, browser_channel, watchdog):
     today = datetime.now(ZoneInfo("Asia/Riyadh")).date()
     with db() as conn:
@@ -2102,6 +2109,8 @@ def scan_promotion_pages(stop, browser_channel, watchdog):
             with db() as conn:
                 conn.execute("UPDATE green_deal_pages SET scan_started_at=NULL WHERE id=%s", (page_id,))
         except Exception as exc:
+            if isinstance(exc, psycopg.OperationalError) and is_database_disconnect(exc):
+                raise
             message = str(exc).replace(TOKEN, "[redacted]") if TOKEN else str(exc)
             detail = f"{type(exc).__name__}: {message[:300]}"
             print(f"Page {page_id}, attempt {attempt}/4 failed: {detail}")
@@ -2175,38 +2184,63 @@ def complete_scan_round(conn, round_at, detail_at):
 
 
 def scan_loop(stop, detail_round, continuous, watchdog, browser_channel=None):
+    recovery_deadline = None
+    manual_round_at = datetime.now(timezone.utc) if not continuous else None
     while not stop.is_set():
-        if continuous:
-            cycle = begin_continuous_round(stop, watchdog)
-        else:
-            now = datetime.now(timezone.utc)
-            cycle = (now, now, False)
-        if cycle is None:
-            return
-        round_at, detail_at, listings_done = cycle
-        detail_round.start(round_at, detail_at, listings_done)
-        if not listings_done:
-            watchdog.set_phase("promotion listings")
-            scan_promotion_pages(stop, browser_channel, watchdog)
-            if stop.is_set():
-                return
+        try:
             if continuous:
-                with db() as conn:
-                    conn.execute("""
-                        UPDATE green_deal_scan_cycle SET listings_done=true
-                        WHERE singleton AND round_at=%s
-                    """, (round_at,))
-            detail_round.listings_done.set()
-        print("Promotion listings ready. Waiting for all product scans and their retries.")
-        watchdog.set_phase("product details")
-        completed = wait_for_product_round(stop, detail_at, not continuous, watchdog)
-        detail_round.ready.clear()
-        if not continuous or not completed or stop.is_set():
-            return
-        watchdog.set_phase("saving the completed round")
-        with db() as conn:
-            complete_scan_round(conn, round_at, detail_at)
-        print(f"Product scan completed. Resting for {WAIT_SECONDS}s.")
+                cycle = begin_continuous_round(stop, watchdog)
+            else:
+                cycle = (manual_round_at, manual_round_at, False)
+            if cycle is None:
+                return
+            round_at, detail_at, listings_done = cycle
+            if recovery_deadline is not None and continuous:
+                print("PostgreSQL connection recovered; resuming the saved scan round.")
+                recovery_deadline = None
+            detail_round.start(round_at, detail_at, listings_done)
+            if not listings_done:
+                watchdog.set_phase("promotion listings")
+                scan_promotion_pages(stop, browser_channel, watchdog)
+                if stop.is_set():
+                    return
+                if continuous:
+                    with db() as conn:
+                        conn.execute("""
+                            UPDATE green_deal_scan_cycle SET listings_done=true
+                            WHERE singleton AND round_at=%s
+                        """, (round_at,))
+                detail_round.listings_done.set()
+            print("Promotion listings ready. Waiting for all product scans and their retries.")
+            watchdog.set_phase("product details")
+            completed = wait_for_product_round(stop, detail_at, not continuous, watchdog)
+            detail_round.ready.clear()
+            if not continuous or not completed or stop.is_set():
+                return
+            watchdog.set_phase("saving the completed round")
+            with db() as conn:
+                complete_scan_round(conn, round_at, detail_at)
+            print(f"Product scan completed. Resting for {WAIT_SECONDS}s.")
+        except psycopg.OperationalError as exc:
+            if not is_database_disconnect(exc):
+                raise
+            detail_round.ready.clear()
+            now = time.monotonic()
+            if recovery_deadline is None:
+                recovery_deadline = now + DATABASE_RECOVERY_SECONDS
+            remaining = recovery_deadline - now
+            if remaining <= 0:
+                print("PostgreSQL did not reconnect within the recovery window.")
+                raise
+            watchdog.note("PostgreSQL connection interrupted")
+            delay = min(DATABASE_RETRY_SECONDS, remaining)
+            print(f"PostgreSQL connection interrupted ({type(exc).__name__}); "
+                  f"retrying in {delay:.0f}s ({remaining:.0f}s left).")
+            if stop.wait(delay):
+                return
+            if time.monotonic() >= recovery_deadline:
+                print("PostgreSQL did not reconnect within the recovery window.")
+                raise
 
 
 def prepare_browser():
