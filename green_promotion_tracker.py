@@ -260,6 +260,12 @@ def init_db():
           round_at timestamptz NOT NULL, listings_done boolean NOT NULL DEFAULT false,
           rest_until timestamptz
         );
+        CREATE TABLE IF NOT EXISTS green_deal_alert_timeouts (
+          page_id bigint NOT NULL, asin text NOT NULL, revision bigint NOT NULL,
+          method text NOT NULL, elapsed_ms integer NOT NULL,
+          recorded_at timestamptz NOT NULL DEFAULT now(),
+          PRIMARY KEY (page_id, asin, revision)
+        );
         CREATE TABLE IF NOT EXISTS green_deal_scan_stats (
           singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
           last_round jsonb, last_alert_at timestamptz
@@ -404,6 +410,22 @@ def get_product_controls(conn, asin):
     return tuple(row)
 
 
+class TelegramAlertTimeout(RuntimeError):
+    def __init__(self, method, elapsed_ms):
+        super().__init__(f"{method} timed out after {elapsed_ms}ms")
+        self.method = method
+        self.elapsed_ms = elapsed_ms
+
+
+def request_product_alert(method, request, *args, **kwargs):
+    started = time.monotonic()
+    try:
+        return request(*args, **kwargs)
+    except requests.ReadTimeout as exc:
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        raise TelegramAlertTimeout(method, elapsed_ms) from exc
+
+
 def send_product_alert(caption, product_url, image_url, asin, price):
     with db() as conn:
         following, muted, blocked = get_product_controls(conn, asin)
@@ -441,8 +463,8 @@ def send_product_alert(caption, product_url, image_url, asin, price):
             }
             if THREAD_ID:
                 data["message_thread_id"] = str(THREAD_ID)
-            response = session.post(
-                f"{API}/sendPhoto",
+            response = request_product_alert(
+                "sendPhoto", session.post, f"{API}/sendPhoto",
                 data=data,
                 files={"photo": ("product.jpg", BytesIO(image_bytes), "image/jpeg")},
                 timeout=45,
@@ -452,7 +474,7 @@ def send_product_alert(caption, product_url, image_url, asin, price):
                 raise RuntimeError(result.get("description", "Telegram sendPhoto failed"))
             return True
 
-    send(message_text, markup, parse_mode="HTML", disable_preview=True)
+    request_product_alert("sendMessage", send, message_text, markup, parse_mode="HTML", disable_preview=True)
     return True
 
 
@@ -605,7 +627,14 @@ def scan_status_summary(conn):
                count(d.asin) FILTER (
                    WHERE d.delivery_payload IS NOT NULL AND d.delivery_revision=d.pending_revision
                ),
-               stats.last_round, stats.last_alert_at
+               stats.last_round, stats.last_alert_at,
+               (SELECT count(*) FROM (
+                   SELECT page_id,asin,revision FROM green_deal_alert_timeouts
+                   WHERE recorded_at>=now()-interval '24 hours'
+                   UNION
+                   SELECT page_id,asin,pending_revision FROM green_deal_offer_deliveries
+                   WHERE uncertain_at>=now()-interval '24 hours'
+               ) AS recent_timeouts)
         FROM green_deal_scan_cycle cycle
         LEFT JOIN green_deal_scan_stats stats ON stats.singleton
         LEFT JOIN green_deal_pages p ON p.active
@@ -615,7 +644,7 @@ def scan_status_summary(conn):
     """).fetchone()
     if row is None:
         return "بانتظار أول جولة."
-    listings_done, rest_until, remaining, retrying, queued, last_round, last_alert_at = row
+    listings_done, rest_until, remaining, retrying, queued, last_round, last_alert_at, uncertain = row
     if rest_until:
         next_scan = rest_until.astimezone(ZoneInfo("Asia/Riyadh")).strftime("%I:%M %p")
         phase = (f"☕ راحة · الجولة القادمة {next_scan}" if rest_until > datetime.now(timezone.utc)
@@ -625,6 +654,7 @@ def scan_status_summary(conn):
     else:
         phase = f"📋 فحص صفحات العروض · {remaining} منتج متبقّي حاليًا"
     summary = f"{phase}\n↻ صفحات بانتظار المحاولة: {retrying}\n📬 تنبيهات بانتظار الإرسال: {queued}"
+    summary += f"\n❔ تنبيهات غير مؤكّدة خلال آخر 24 ساعة: {uncertain}"
     if last_round:
         minutes, seconds = divmod(last_round["seconds"], 60)
         summary += (f"\n\n📊 آخر جولة · {minutes} د {seconds:02d} ث"
@@ -1829,7 +1859,7 @@ def prepare_alert_delivery(conn, claim):
     return body, url, image, asin, price
 
 
-def finish_alert_delivery(conn, claim, *, sent=False, retry=False, uncertain=False):
+def finish_alert_delivery(conn, claim, *, sent=False, retry=False, timeout=None):
     page_id, asin, revision, lease, _, attempts = claim
     with conn.transaction():
         if retry:
@@ -1851,7 +1881,12 @@ def finish_alert_delivery(conn, claim, *, sent=False, retry=False, uncertain=Fal
                 pending_price=CASE WHEN pending_revision=%s THEN NULL ELSE pending_price END
             WHERE page_id=%s AND asin=%s AND delivery_revision=%s AND delivery_lease_until=%s
         """, ((revision,) * 5 + (page_id, asin, revision, lease)))
-        if updated.rowcount and uncertain:
+        if updated.rowcount and timeout is not None:
+            conn.execute("""
+                INSERT INTO green_deal_alert_timeouts(page_id,asin,revision,method,elapsed_ms)
+                VALUES (%s,%s,%s,%s,%s)
+                ON CONFLICT (page_id,asin,revision) DO NOTHING
+            """, (page_id, asin, revision, timeout.method, timeout.elapsed_ms))
             conn.execute("""
                 UPDATE green_deal_offer_deliveries SET uncertain_at=now()
                 WHERE asin=%s AND page_id=%s AND pending_revision=%s
@@ -1891,9 +1926,10 @@ def alert_delivery_worker(stop):
                             continue
                         try:
                             sent = send_product_alert(*alert)
-                        except requests.ReadTimeout:
-                            print(f"Telegram delivery result unknown for {asin}; no automatic resend.")
-                            finish_alert_delivery(conn, claim, uncertain=True)
+                        except TelegramAlertTimeout as exc:
+                            print(f"Telegram delivery result unknown for {asin} "
+                                  f"({exc.method}, {exc.elapsed_ms / 1000:.2f}s); no automatic resend.")
+                            finish_alert_delivery(conn, claim, timeout=exc)
                         except Exception as exc:
                             print(f"Product alert remains queued for {asin}: {type(exc).__name__}")
                             finish_alert_delivery(conn, claim, retry=True)
