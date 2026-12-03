@@ -57,6 +57,8 @@ jobs:
           fi
       - name: Run all three bots concurrently
         id: scan_bots
+        env:
+          POSTGRES_REUSE_CONNECTIONS: "true"
         shell: bash
         run: |
           python -u telegram_callbacks.py > "$RUNNER_TEMP/telegram_callbacks.log" 2>&1 &

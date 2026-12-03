@@ -12,7 +12,7 @@ import json
 import os
 import uuid
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from threading import BoundedSemaphore, Lock
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +35,9 @@ _CONNECTION_SLOTS = BoundedSemaphore(4)
 _CONNECT_RETRY_DELAYS = (2, 5, 10)
 _TUNNEL_DIAGNOSTIC_LOCK = Lock()
 _TUNNEL_DIAGNOSTIC_LOGGED = False
+_IDLE_CONNECTIONS = []
+_IDLE_CONNECTIONS_LOCK = Lock()
+_CONNECTION_REUSE_SECONDS = 30
 
 
 def log_tunnel_on_first_retry(error: Exception) -> None:
@@ -55,25 +58,64 @@ def log_tunnel_on_first_retry(error: Exception) -> None:
           flush=True)
 
 
+def _open_connection(url, connect_timeout):
+    for attempt in range(len(_CONNECT_RETRY_DELAYS) + 1):
+        try:
+            return psycopg.connect(url, connect_timeout=connect_timeout, row_factory=dict_row)
+        except psycopg.OperationalError as error:
+            sqlstate = getattr(error, "sqlstate", None) or ""
+            if sqlstate.startswith(("28", "3D")) or attempt == len(_CONNECT_RETRY_DELAYS):
+                raise
+            log_tunnel_on_first_retry(error)
+            delay = _CONNECT_RETRY_DELAYS[attempt]
+            print(f"PostgreSQL connection unavailable; retrying in {delay} seconds.")
+            time.sleep(delay)
+
+
+def _take_idle_connection(url):
+    with _IDLE_CONNECTIONS_LOCK:
+        while _IDLE_CONNECTIONS:
+            saved_url, connection, released_at = _IDLE_CONNECTIONS.pop()
+            if (saved_url == url and not connection.closed
+                    and time.monotonic() - released_at < _CONNECTION_REUSE_SECONDS):
+                return connection
+            connection.close()
+    return None
+
+
 @contextmanager
 def _connect(*, connect_timeout: int = 15):
-    """Bound connection concurrency and retry only before a transaction starts."""
+    """Lease one connection and retry only before handing it to the caller."""
     url = _database_url()
     with _CONNECTION_SLOTS:
-        for attempt in range(len(_CONNECT_RETRY_DELAYS) + 1):
-            try:
-                connection = psycopg.connect(url, connect_timeout=connect_timeout, row_factory=dict_row)
-                break
-            except psycopg.OperationalError as error:
-                sqlstate = getattr(error, "sqlstate", None) or ""
-                if sqlstate.startswith(("28", "3D")) or attempt == len(_CONNECT_RETRY_DELAYS):
-                    raise
-                log_tunnel_on_first_retry(error)
-                delay = _CONNECT_RETRY_DELAYS[attempt]
-                print(f"PostgreSQL connection unavailable; retrying in {delay} seconds.")
-                time.sleep(delay)
-        with connection:
-            yield connection
+        if os.getenv("POSTGRES_REUSE_CONNECTIONS") != "true":
+            with _open_connection(url, connect_timeout) as connection:
+                yield connection
+            return
+
+        connection = _take_idle_connection(url)
+        try:
+            with ExitStack() as transaction:
+                if connection is not None:
+                    try:
+                        transaction.enter_context(connection.transaction())
+                    except psycopg.OperationalError as error:
+                        # BEGIN failed on a reused connection. No caller SQL has run.
+                        log_tunnel_on_first_retry(error)
+                        connection.close()
+                        connection = None
+                if connection is None:
+                    connection = _open_connection(url, connect_timeout)
+                    transaction.enter_context(connection.transaction())
+                yield connection
+        except BaseException:
+            if connection is not None:
+                connection.close()
+            raise
+        else:
+            if not connection.closed:
+                with _IDLE_CONNECTIONS_LOCK:
+                    _IDLE_CONNECTIONS.append((url, connection, time.monotonic()))
 
 
 def check_database_ready() -> None:
