@@ -244,6 +244,18 @@ def include_tracked_pages(promotions):
                 offer.complete |= bool(completed)
 
 
+def promotion_read_error(error):
+    message = str(error)
+    status = re.search(r"\bHTTP (\d{3})\b", message)
+    if type(error).__name__ == "PromotionPageUnavailable":
+        return f"HTTP {status[1]}" if status else "Amazon returned no usable promotion listing"
+    if message.startswith(("Could not load next batch", "Show more label")):
+        return "Show More did not load the next batch"
+    if message.startswith("Pagination limit reached"):
+        return "promotion pagination limit reached"
+    return type(error).__name__
+
+
 def scan_page(url, output):
     from green_promotion_tracker import collect_products, parse_expiry_date
     from datetime import datetime
@@ -267,20 +279,27 @@ def scan_page(url, output):
         try:
             collect_products(url, remember_products, remember_title)
         except Exception as error:
-            print(f"Promotion page scan incomplete ({type(error).__name__}).")
+            write({"error": promotion_read_error(error)})
         else:
             write({"complete": True})
 
 
 def read_promotion_page(code, url, output, timeout):
     try:
-        subprocess.run(
+        result = subprocess.run(
             [sys.executable, __file__, "--read-page", url, str(output)],
             check=False, timeout=timeout, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired:
         print(f"Time limit reached while reading promotion {code}.")
+        return
+    if result.returncode or not output.exists():
+        print(f"Promotion {code} reader returned no result (exit {result.returncode}).")
+        return
+    for row in json_rows(output):
+        if reason := row.get("error"):
+            print(f"Promotion {code} scan incomplete: {reason}.")
 
 
 def apply_promotion_page(offer, output):
@@ -308,26 +327,37 @@ def load_promotion_cache():
         return None
 
 
+class ProductLookupUnavailable(RuntimeError):
+    """A product lookup did not reach a valid product page."""
+
+
 def scan_product_links(asin):
     """Read links attached to promotions on this ASIN's own product page."""
     from playwright.sync_api import TimeoutError as PlaywrightTimeout, sync_playwright
 
     if not re.fullmatch(r"[A-Z0-9]{10}", asin):
-        return None
+        raise ProductLookupUnavailable("invalid ASIN")
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         try:
             page = browser.new_page(locale="en-US", timezone_id="Asia/Riyadh")
-            response = page.goto(f"https://www.amazon.sa/-/en/dp/{asin}",
-                                 wait_until="domcontentloaded", timeout=12000)
+            try:
+                response = page.goto(f"https://www.amazon.sa/-/en/dp/{asin}",
+                                     wait_until="domcontentloaded", timeout=12000)
+            except PlaywrightTimeout:
+                raise ProductLookupUnavailable("product page load timed out") from None
+            if response is None:
+                raise ProductLookupUnavailable("Amazon returned no HTTP response")
+            if not response.ok:
+                raise ProductLookupUnavailable(f"HTTP {response.status}")
             address = urlsplit(page.url)
-            if (not response or not response.ok or address.hostname not in {"www.amazon.sa", "amazon.sa"}
+            if (address.hostname not in {"www.amazon.sa", "amazon.sa"}
                     or not re.search(rf"/dp/{asin}(?:/|$)", address.path)):
-                return None
+                raise ProductLookupUnavailable("Amazon redirected away from the expected product")
             try:
                 page.locator("#productTitle").wait_for(state="attached", timeout=3000)
             except PlaywrightTimeout:
-                return None
+                raise ProductLookupUnavailable("product details did not load") from None
             links = page.locator(PRODUCT_PROMOTION_LINKS)
             try:
                 links.first.wait_for(state="attached", timeout=3000)
@@ -347,8 +377,12 @@ def read_product_links(asin):
             capture_output=True, text=True, encoding="utf-8",
             timeout=PRODUCT_LOOKUP_SECONDS, check=True,
         )
-        links = json.loads(result.stdout)
-        return links if isinstance(links, list) else None
+        payload = json.loads(result.stdout)
+        if isinstance(payload, list):
+            return payload
+        reason = payload.get("error", "unexpected reader output") if isinstance(payload, dict) else "unexpected reader output"
+        print(f"Product promotion lookup incomplete for {asin}: {reason}.")
+        return None
     except (subprocess.SubprocessError, json.JSONDecodeError, OSError) as error:
         print(f"Product promotion lookup incomplete for {asin} ({type(error).__name__}).")
         return None
@@ -620,7 +654,13 @@ if __name__ == "__main__":
     if sys.argv[1] == "--read-page":
         scan_page(sys.argv[2], Path(sys.argv[3]))
     elif sys.argv[1] == "--read-product-links":
-        print(json.dumps(scan_product_links(sys.argv[2])))
+        try:
+            payload = scan_product_links(sys.argv[2])
+        except ProductLookupUnavailable as error:
+            payload = {"error": str(error)}
+        except Exception as error:
+            payload = {"error": type(error).__name__}
+        print(json.dumps(payload))
     elif sys.argv[1] == "--watch":
         watch_discoveries(Path(sys.argv[2]))
     else:
