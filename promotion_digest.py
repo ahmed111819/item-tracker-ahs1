@@ -41,6 +41,8 @@ PROMOTION_RESULTS = "promotion-page-results"
 PRODUCT_LOOKUP_LIMIT = 12
 PRODUCT_LOOKUPS_PER_HINT = 2
 PRODUCT_LOOKUP_SECONDS = 20
+PRODUCT_MISS_SECONDS = 90 * 60
+PRODUCT_MISSES_FILE = "product-link-misses.jsonl"
 OFFER_HINT = re.compile(
     r"^(?:"
     r"(?:save|get\s+extra|وفر|خصم(?:\s+يصل\s+إلى)?)\s*(?:\d+(?:\.\d+)?\s*%|%\s*\d+)"
@@ -295,12 +297,12 @@ def apply_promotion_page(offer, output):
     return False
 
 
-def cached_promotions():
+def load_promotion_cache():
     from psycopg import Error as StorageError
     from postgres_storage import load_state
 
     try:
-        return load_state(CACHE_KEY, allow_missing=True).get("promotions", {})
+        return load_state(CACHE_KEY, allow_missing=True)
     except (StorageError, RuntimeError) as error:
         print(f"Could not load promotion cache ({type(error).__name__}).")
         return None
@@ -311,7 +313,7 @@ def scan_product_links(asin):
     from playwright.sync_api import TimeoutError as PlaywrightTimeout, sync_playwright
 
     if not re.fullmatch(r"[A-Z0-9]{10}", asin):
-        return []
+        return None
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         try:
@@ -321,7 +323,11 @@ def scan_product_links(asin):
             address = urlsplit(page.url)
             if (not response or not response.ok or address.hostname not in {"www.amazon.sa", "amazon.sa"}
                     or not re.search(rf"/dp/{asin}(?:/|$)", address.path)):
-                return []
+                return None
+            try:
+                page.locator("#productTitle").wait_for(state="attached", timeout=3000)
+            except PlaywrightTimeout:
+                return None
             links = page.locator(PRODUCT_PROMOTION_LINKS)
             try:
                 links.first.wait_for(state="attached", timeout=3000)
@@ -341,17 +347,34 @@ def read_product_links(asin):
             capture_output=True, text=True, encoding="utf-8",
             timeout=PRODUCT_LOOKUP_SECONDS, check=True,
         )
-        return json.loads(result.stdout)
+        links = json.loads(result.stdout)
+        return links if isinstance(links, list) else None
     except (subprocess.SubprocessError, json.JSONDecodeError, OSError) as error:
         print(f"Product promotion lookup incomplete for {asin} ({type(error).__name__}).")
-        return []
+        return None
 
 
-def next_product_candidate(folder, known_asins, attempted, hint_counts):
+def recent_product_misses(misses, now):
+    return {key: checked_at for key, checked_at in misses.items()
+            if 0 <= now - checked_at < PRODUCT_MISS_SECONDS}
+
+
+def merge_product_misses(results, previous, now):
+    path = results / PRODUCT_MISSES_FILE
+    updated = dict(previous)
+    if path.exists():
+        for key, checked_at in json_rows(path):
+            updated[key] = max(checked_at, updated.get(key, 0))
+    return recent_product_misses(updated, now)
+
+
+def next_product_candidate(folder, known_asins, attempted, hint_counts, misses):
+    recent_misses = recent_product_misses(misses, time.time())
     for path in sorted(folder.glob("promotion-candidates-bot*.jsonl")):
         for asin, title, price, hint in json_rows(path):
             if (asin not in known_asins and asin not in attempted
-                    and hint_counts[hint] < PRODUCT_LOOKUPS_PER_HINT):
+                    and hint_counts[hint] < PRODUCT_LOOKUPS_PER_HINT
+                    and f"{asin}|{hint}" not in recent_misses):
                 return asin, title, price, hint
     return None
 
@@ -360,7 +383,9 @@ def watch_discoveries(folder):
     """Read campaign links and a bounded sample of product pages alongside scanning."""
     results = folder / PROMOTION_RESULTS
     results.mkdir(parents=True, exist_ok=True)
-    cache = cached_promotions() or {}
+    state = load_promotion_cache() or {}
+    cache = state.get("promotions", {})
+    misses = state.get("product_link_misses", {})
     attempted = set()
     attempted_products = set()
     hint_counts = defaultdict(int)
@@ -384,14 +409,22 @@ def watch_discoveries(folder):
             for saved in cache.values():
                 if time.time() - saved["checked_at"] < CACHE_SECONDS:
                     known_asins.update(saved["products"])
-            candidate = next_product_candidate(folder, known_asins, attempted_products, hint_counts)
+            candidate = next_product_candidate(folder, known_asins, attempted_products, hint_counts, misses)
             if candidate is not None:
                 asin, title, price, hint = candidate
                 attempted_products.add(asin)
                 hint_counts[hint] += 1
-                links = [link for link in read_product_links(asin) if promotion_link(link.get("url"))]
+                found = read_product_links(asin)
+                if found is None:
+                    print(f"Product promotion lookup {len(attempted_products)}/{PRODUCT_LOOKUP_LIMIT}: "
+                          f"{asin}, page unavailable.")
+                    continue
+                links = [link for link in found if promotion_link(link.get("url"))]
                 print(f"Product promotion lookup {len(attempted_products)}/{PRODUCT_LOOKUP_LIMIT}: "
                       f"{asin}, {len(links)} link(s).")
+                if not found:
+                    with (results / PRODUCT_MISSES_FILE).open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps((f"{asin}|{hint}", time.time())) + "\n")
                 if links:
                     product_discoveries.add(asin)
                     record_promotion_links("bot-details", [{
@@ -597,11 +630,16 @@ if __name__ == "__main__":
         folder = Path(sys.argv[1])
         offers = load_discoveries(folder)
         observed_asins = load_observed_asins(folder)
-        previous = cached_promotions()
-        recent = refresh_discoveries(offers, previous or {}, time.time(), folder / PROMOTION_RESULTS)
-        if previous is not None and recent != previous:
+        previous = load_promotion_cache()
+        state = previous or {}
+        now = time.time()
+        results = folder / PROMOTION_RESULTS
+        recent = refresh_discoveries(offers, state.get("promotions", {}), now, results)
+        misses = merge_product_misses(results, state.get("product_link_misses", {}), now)
+        if previous is not None and (recent != state.get("promotions", {})
+                                     or misses != state.get("product_link_misses", {})):
             try:
-                save_state(CACHE_KEY, {"promotions": recent})
+                save_state(CACHE_KEY, {"promotions": recent, "product_link_misses": misses})
             except StorageError as error:
                 print(f"Could not save promotion cache ({type(error).__name__}).")
         discovered_codes = set(offers)
