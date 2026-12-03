@@ -14,6 +14,7 @@ class ConnectionErrorForTest(Exception):
 
 class PostgresReconnectTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict("os.environ", {"GITHUB_ACTIONS": "false"}))
         driver = types.ModuleType("psycopg")
         driver.Error = ConnectionErrorForTest
         driver.OperationalError = ConnectionErrorForTest
