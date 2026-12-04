@@ -17,9 +17,7 @@ import random
 import time
 from postgres_storage import (
     assert_storage_ready,
-    alert_was_sent,
-    check_product_block,
-    finish_product_block_release,
+    get_product_block,
     load_product_blocks,
     finish_alert as postgres_finish_alert,
     load_state as load_postgres_state,
@@ -31,7 +29,7 @@ from datetime import datetime
 from urllib.parse import urljoin
 from playwright.async_api import async_playwright
 from fast_search_fetch import fetch_search_page
-from telegram_product_buttons import edit_product_keyboard, product_keyboard
+from telegram_product_buttons import product_keyboard
 from deal_offer_rules import (
     offer_payable_details, record_unrecognized, reviewed_promotion_details, select_qualifying_offer,
 )
@@ -109,7 +107,7 @@ RETRY_DELAYS_SECONDS = [30, 60, 120]
 # ------------------------------------------------------------
 # BOT ID — MUST BE DIFFERENT IN EACH COLAB
 # ------------------------------------------------------------
-BOT_ID = "bot3"
+BOT_ID = "fast-test-bot3"
 
 # ------------------------------------------------------------
 # GitHub Actions database persistence (no Amazon login/session).
@@ -137,7 +135,7 @@ from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 GOOGLE_SERVICE_ACCOUNT_JSON = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "")
 DRIVE_FOLDER_ID = os.environ.get("DRIVE_AMAZON_SA_FOLDER_ID", "").strip()
 
-BOT_ID = "bot3"
+BOT_ID = "fast-test-bot3"
 DATA_DIR = os.environ.get("RUNNER_TEMP", tempfile.gettempdir())
 TRACKING_NAME = f"amazon_deals_tracking_{BOT_ID}.json"
 REGISTRY_NAME = "amazon_deals_sent_registry.json"
@@ -653,6 +651,7 @@ def finish_central_alert(alert_key, token, success):
         print("⚠️ Supabase reservation changed before finalizing:", alert_key)
 
 def send_telegram_alert_once(alert_key, title, asin, price, offer, image_url):
+    alert_key = f"fast-test|{alert_key}"
     token = reserve_central_alert(alert_key)
     if token is None:
         print("⏭️ Duplicate or already-reserved alert skipped:", asin)
@@ -934,7 +933,7 @@ def build_telegram_caption(title, asin, price, offer):
 
     caption += offer_payable_details(offer)
     caption += f'\n🔗 <a href="{html.escape(product_url, quote=True)}">رابط المنتج</a>'
-    return caption
+    return "<b>بوت التجربة</b>\n\n" + caption
 
 
 def send_telegram_alert(title, asin, price, offer, image_url):
@@ -1169,72 +1168,17 @@ async def process_card_locked(search_url, page_number, index, search_index, snap
         if price_drop["discount_percent"] >= MIN_PRICE_DROP_PERCENT:
             candidate_price_drop_signature = f"{price_drop['discount_percent']:.2f}%"
 
-    block_result = {"suppress_alert": False, "released": False}
+    # The original listener owns the shared temporary-block lifecycle.
+    # Read the block here, leaving release and button updates to that listener/scan.
+    active_block = None
     if STORAGE_BACKEND == "postgres" and (
         asin in ACTIVE_PRODUCT_BLOCKS
         or candidate_coupon_signature is not None
         or candidate_price_drop_signature is not None
     ):
-        block_result = await asyncio.to_thread(
-            check_product_block, asin, current_price
-        )
+        active_block = await asyncio.to_thread(get_product_block, asin)
 
-    if block_result.get("released"):
-        block = block_result["block"]
-        if candidate_coupon_signature:
-            RUN_COUPON_SIGNATURES.setdefault(asin, set()).add(candidate_coupon_signature)
-            record["last_alert_signature"] = candidate_coupon_signature
-        if candidate_price_drop_signature:
-            RUN_PRICE_DROP_SIGNATURES.setdefault(asin, set()).add(candidate_price_drop_signature)
-            record["last_price_drop_80_signature"] = candidate_price_drop_signature
-        tracking_data["products"][asin] = record
-        release_alert_key = (
-            f"{asin}|temporary_block_release|"
-            f"{block['created_at'].isoformat() if hasattr(block['created_at'], 'isoformat') else block['created_at']}"
-        )
-        release_offer = {
-            "type": "product_block_release",
-            "blocked_price": float(block["blocked_price"]),
-            "resume_price": float(block["resume_price"]),
-            "applicable_offer": offer or select_qualifying_offer(classified_deals, 0, 0),
-        }
-        try:
-            release_sent = await asyncio.to_thread(
-                send_telegram_alert_once,
-                release_alert_key,
-                title, asin, current_price or 0, release_offer, image_url,
-            )
-        except Exception as exc:
-            print(f"⚠️ Temporary block release alert failed ({type(exc).__name__}).")
-            release_sent = False
-
-        if release_sent and metrics is not None:
-            metrics["sent"]["block_release"] += 1
-        if not release_sent:
-            try:
-                release_sent = await asyncio.to_thread(alert_was_sent, release_alert_key)
-            except Exception:
-                release_sent = False
-
-        await asyncio.to_thread(
-            finish_product_block_release,
-            asin, block["created_at"], bool(release_sent),
-        )
-        if release_sent:
-            message_chat_id = block.get("message_chat_id")
-            message_id = block.get("message_id")
-            if message_chat_id and message_id:
-                await asyncio.to_thread(
-                    edit_product_keyboard,
-                    TELEGRAM_BOT_TOKEN, str(message_chat_id), int(message_id),
-                    asin, "open", current_price,
-                )
-            print(f"✅ Temporary block released for {asin} at SAR {current_price:.2f}.")
-        else:
-            print(f"⚠️ Temporary block remains active for {asin}; release alert will retry.")
-        return True, bool(release_sent)
-
-    if block_result.get("suppress_alert"):
+    if active_block:
         if candidate_coupon_signature:
             RUN_COUPON_SIGNATURES.setdefault(asin, set()).add(candidate_coupon_signature)
             record["last_alert_signature"] = candidate_coupon_signature

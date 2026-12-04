@@ -34,7 +34,7 @@ QUANTITY_FOR_PRICE = re.compile(
     re.I,
 )
 MIN_RATE = Decimal(10)
-CACHE_KEY = "promotion-digest"
+CACHE_KEY = os.getenv("PROMOTION_DIGEST_CACHE_KEY", "promotion-digest")
 CACHE_SECONDS = 3 * 60 * 60
 PAGE_READ_SECONDS = 90
 PROMOTION_RESULTS = "promotion-page-results"
@@ -629,9 +629,11 @@ def send_messages(messages):
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     chat = os.environ["TELEGRAM_CHAT_ID"]
     thread = os.getenv("TELEGRAM_MESSAGE_THREAD_ID")
+    label = os.getenv("TELEGRAM_MESSAGE_PREFIX", "").strip()
+    prefix = f"<b>{html.escape(label)}</b>\n\n" if label else ""
     with requests.Session() as session:
         for message in messages:
-            payload = dict(chat_id=chat, text=message, parse_mode="HTML",
+            payload = dict(chat_id=chat, text=prefix + message, parse_mode="HTML",
                            link_preview_options={"is_disabled": True})
             if thread:
                 payload["message_thread_id"] = int(thread)
@@ -694,4 +696,3 @@ if __name__ == "__main__":
         )
         if messages:
             send_messages(messages)
-

@@ -9,13 +9,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Probe exports a sample CSV. Full uses the isolated test services.'
+        description: 'Probe exports a sample CSV. Full sends labeled alerts to the existing Telegram topic.'
         type: choice
         options: [probe, full]
         default: probe
         required: true
       continuous:
-        description: "Repeat: run all three bots, rest 10 minutes after completion, then start again"
+        description: "Repeat the experimental run after a 10-minute rest"
         required: false
         type: boolean
         default: false
@@ -66,10 +66,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     env:
-      TELEGRAM_BOT_TOKEN: ${{ secrets.AMAZON_FAST_TEST_TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.AMAZON_FAST_TEST_TELEGRAM_CHAT_ID }}
-      TELEGRAM_MESSAGE_THREAD_ID: ${{ vars.AMAZON_FAST_TEST_TELEGRAM_THREAD_ID }}
-      DATABASE_URL: ${{ secrets.AMAZON_FAST_TEST_DATABASE_URL }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      TELEGRAM_MESSAGE_THREAD_ID: "13094"
+      TELEGRAM_MESSAGE_PREFIX: "بوت التجربة"
+      PROMOTION_DIGEST_CACHE_KEY: "fast-test-promotion-digest"
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
       STORAGE_BACKEND: postgres
       CONTINUOUS_MODE: "false"
       SCAN_REPORT_DIR: ${{ github.workspace }}/scan-report-events
@@ -80,25 +82,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Check isolated test configuration
-        env:
-          ORACLE_TUNNEL_PRIVATE_KEY: ${{ secrets.AMAZON_FAST_TEST_ORACLE_TUNNEL_PRIVATE_KEY }}
-        run: |
-          for key in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID DATABASE_URL ORACLE_TUNNEL_PRIVATE_KEY; do
-            if [ -z "${!key}" ]; then
-              echo "Missing AMAZON_FAST_TEST_$key"
-              exit 1
-            fi
-          done
-          if ! [[ "$TELEGRAM_MESSAGE_THREAD_ID" =~ ^[1-9][0-9]*$ ]]; then
-            echo "Set AMAZON_FAST_TEST_TELEGRAM_THREAD_ID to the test Telegram topic ID."
-            exit 1
-          fi
       - name: Verify deal classification rules
         run: python -m unittest discover -s tests -v
       - name: Open restricted SSH tunnel to Oracle PostgreSQL
         env:
-          ORACLE_TUNNEL_PRIVATE_KEY: ${{ secrets.AMAZON_FAST_TEST_ORACLE_TUNNEL_PRIVATE_KEY }}
+          ORACLE_TUNNEL_PRIVATE_KEY: ${{ secrets.ORACLE_TUNNEL_PRIVATE_KEY }}
         run: |
           install -m 700 -d "$HOME/.ssh"
           printf '%s\n' "$ORACLE_TUNNEL_PRIVATE_KEY" > "$HOME/.ssh/oracle_pg_key"
@@ -114,14 +102,14 @@ jobs:
             python ssh_tunnel.py status || true
             exit 1
           fi
+      - name: Initialize experimental tracking state
+        run: python -u experiments/amazon-fast/seed_fast_scanner_state.py
       - name: Run all three bots concurrently
         id: scan_bots
         env:
           POSTGRES_REUSE_CONNECTIONS: "true"
         shell: bash
         run: |
-          python -u telegram_callbacks.py > "$RUNNER_TEMP/telegram_callbacks.log" 2>&1 &
-          callback_pid=$!
           promotion_pid=
           stop_promotion_reader() {
             if [ -n "$promotion_pid" ]; then
@@ -131,21 +119,7 @@ jobs:
               promotion_pid=
             fi
           }
-          cleanup() {
-            stop_promotion_reader
-            if kill -0 "$callback_pid" 2>/dev/null; then
-              kill "$callback_pid" 2>/dev/null || true
-            fi
-            wait "$callback_pid" 2>/dev/null || true
-            cat "$RUNNER_TEMP/telegram_callbacks.log" || true
-          }
-          trap cleanup EXIT
-
-          sleep 2
-          if ! kill -0 "$callback_pid" 2>/dev/null; then
-            cat "$RUNNER_TEMP/telegram_callbacks.log"
-            exit 1
-          fi
+          trap stop_promotion_reader EXIT
 
           sudo tee /etc/apt/apt.conf.d/80-github-actions-retries >/dev/null <<'EOF'
           Acquire::Retries "5";
@@ -189,19 +163,6 @@ jobs:
           wait "$bot3_pid" || status=1
           touch "$SCAN_REPORT_DIR/promotion-page-results/stop"
 
-          callback_was_running=0
-          callback_status=0
-          if kill -0 "$callback_pid" 2>/dev/null; then
-            callback_was_running=1
-            kill "$callback_pid" 2>/dev/null || true
-          fi
-          wait "$callback_pid" 2>/dev/null || callback_status=$?
-          if [ "$callback_was_running" -eq 0 ] && [ "$callback_status" -ne 0 ]; then
-            echo "Telegram callback listener exited unexpectedly."
-            status=1
-          fi
-          cat "$RUNNER_TEMP/telegram_callbacks.log"
-          python -u telegram_callbacks.py --cleanup-released || status=1
           stop_promotion_reader
           trap - EXIT
           exit "$status"
@@ -230,7 +191,7 @@ jobs:
         timeout-minutes: 7
         env:
           SCAN_OUTCOME: ${{ steps.scan_bots.outcome }}
-          GREEN_DEALS_DB_PASSWORD: ${{ secrets.AMAZON_FAST_TEST_GREEN_DEALS_DB_PASSWORD }}
+          GREEN_DEALS_DB_PASSWORD: ${{ secrets.GREEN_DEALS_DB_PASSWORD }}
         run: python promotion_digest.py scan-report-events
       - name: Close SSH tunnel and remove key
         if: always()
@@ -250,76 +211,10 @@ jobs:
     permissions:
       contents: read
       actions: write
-    env:
-      TELEGRAM_BOT_TOKEN: ${{ secrets.AMAZON_FAST_TEST_TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.AMAZON_FAST_TEST_TELEGRAM_CHAT_ID }}
-      DATABASE_URL: ${{ secrets.AMAZON_FAST_TEST_DATABASE_URL }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Open restricted SSH tunnel to Oracle PostgreSQL
-        env:
-          ORACLE_TUNNEL_PRIVATE_KEY: ${{ secrets.AMAZON_FAST_TEST_ORACLE_TUNNEL_PRIVATE_KEY }}
-        run: |
-          install -m 700 -d "$HOME/.ssh"
-          printf '%s\n' "$ORACLE_TUNNEL_PRIVATE_KEY" > "$HOME/.ssh/oracle_pg_key"
-          chmod 600 "$HOME/.ssh/oracle_pg_key"
-          printf '%s %s %s\n' "84.13.143.171" "ssh-ed25519" "AAAAC3NzaC1lZDI1NTE5AAAAIJxRb/5/4wQhsBq5BS8lRPEQNsvS0cAqM52Y7f/fFW8S" > "$HOME/.ssh/known_hosts"
-          chmod 600 "$HOME/.ssh/known_hosts"
-          python -u ssh_tunnel.py start
-      - name: Install callback listener dependencies
-        run: python -m pip install "requests>=2.32,<3" "psycopg[binary]>=3.2,<4"
-      - name: Mark the start of the 10-minute rest
-        id: rest_start
-        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
-      - name: Listen for button presses during the 10-minute rest
-        shell: bash
-        run: |
-          python -u telegram_callbacks.py > "$RUNNER_TEMP/telegram_rest_callbacks.log" 2>&1 &
-          listener_pid=$!
-          cleanup() {
-            if kill -0 "$listener_pid" 2>/dev/null; then
-              kill "$listener_pid" 2>/dev/null || true
-            fi
-            wait "$listener_pid" 2>/dev/null || true
-            cat "$RUNNER_TEMP/telegram_rest_callbacks.log" || true
-          }
-          trap cleanup EXIT
-
-          sleep 2
-          if ! kill -0 "$listener_pid" 2>/dev/null; then
-            cat "$RUNNER_TEMP/telegram_rest_callbacks.log"
-            exit 1
-          fi
-
-          end_epoch=$((${{ steps.rest_start.outputs.epoch }} + 600))
-          while true; do
-            now_epoch=$(date +%s)
-            remaining=$((end_epoch - now_epoch))
-            if [ "$remaining" -le 0 ]; then
-              break
-            fi
-            if ! kill -0 "$listener_pid" 2>/dev/null; then
-              echo "Telegram callback listener exited unexpectedly."
-              cat "$RUNNER_TEMP/telegram_rest_callbacks.log"
-              exit 1
-            fi
-            sleep "$remaining"
-          done
-
-          kill "$listener_pid" 2>/dev/null || true
-          wait "$listener_pid" 2>/dev/null || true
-          cat "$RUNNER_TEMP/telegram_rest_callbacks.log"
-          trap - EXIT
+      - name: Wait before repeating
+        run: sleep 600
       - name: Queue the next run
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run amazon-sa-fast-test.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f mode=full -f continuous=true
-      - name: Close SSH tunnel and remove key
-        if: always()
-        run: |
-          python ssh_tunnel.py stop
-          ssh -S "$RUNNER_TEMP/oracle_pg_tunnel.sock" -O exit coupon-tunnel@84.13.143.171 2>/dev/null || true
-          rm -f "$HOME/.ssh/oracle_pg_key" "$HOME/.ssh/known_hosts" "$RUNNER_TEMP/oracle_pg_tunnel.sock"
