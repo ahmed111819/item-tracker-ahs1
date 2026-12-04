@@ -28,6 +28,7 @@ from urllib.parse import urljoin
 from playwright.async_api import async_playwright
 from fast_search_fetch import fetch_search_page, is_category_entry, is_search_results_url
 from fast_telegram_queue import enqueue
+from search_page_batch import confirms_no_results, page_batch
 from telegram_product_buttons import product_keyboard
 from deal_offer_rules import (
     offer_payable_details, record_unrecognized, reviewed_promotion_details, select_qualifying_offer,
@@ -94,8 +95,9 @@ MIN_DISCOUNT_PERCENT = 30.0
 MIN_PROMOTION_DISCOUNT_PERCENT = 30.0
 MIN_PRICE_DROP_PERCENT = 50.0
 
-MAX_CONCURRENT_PAGES = 3
-PAGE_WORKERS_PER_SEARCH = 3
+MAX_CONCURRENT_PAGES = 8
+PAGE_WORKERS_PER_SEARCH = 8
+MAX_CONCURRENT_SEARCHES = 3
 MAX_PAGES_PER_SEARCH = 200
 MAX_ATTEMPTS_PER_PAGE = 4
 MAX_CONCURRENT_PRODUCTS = 50
@@ -1177,7 +1179,7 @@ async def process_card(snapshot, search_url, page_number, index, search_index, m
 # SCAN ONE PAGE
 # ------------------------------------------------------------
 
-async def _scan_one_page(context, search_url, page_number, search_index, metrics, page_url_override=None, attempt_limit=None, fast_page=None):
+async def _scan_one_page(context, search_url, page_number, search_index, page_url_override=None, attempt_limit=None, fast_page=None):
     """Scan one page. A disabled Next button is strong end-of-results evidence.
 
     A 503, CAPTCHA, error page, or unconfirmed empty page is never treated as
@@ -1222,9 +1224,9 @@ async def _scan_one_page(context, search_url, page_number, search_index, metrics
                     likely_error_title = any(marker in title_lower for marker in (
                         "نعتذر", "sorry", "robot check", "captcha",
                     ))
-                    if status == 200 and not likely_error_title and not fetched["next_disabled"] and not any(
-                        card["asin"] for card in fetched["cards"]
-                    ):
+                    if (status == 200 and not likely_error_title and not fetched["next_disabled"]
+                            and not confirms_no_results(fetched["body"])
+                            and not any(card["asin"] for card in fetched["cards"])):
                         # Some pages need client rendering before the result grid appears.
                         fetched = None
 
@@ -1323,17 +1325,13 @@ async def _scan_one_page(context, search_url, page_number, search_index, metrics
                 else:
                     last_failure = "HTTP 200 without confirmed product results"
 
-                if status == 200 and count > 0 and not is_amazon_error:
+                if status == 200 and count > 0 and not (is_amazon_error or likely_error_title):
                     total_pages = None
                     if page_number == 1:
                         if fetched is not None:
                             total_pages = estimate_total_page_count([fetched["count_text"]])
                         else:
                             total_pages = await extract_total_page_count(page)
-                    asins = set()
-                    products_saved = 0
-                    alerts_sent = 0
-
                     try:
                         card_snapshots = (
                             fetched["cards"] if fetched is not None
@@ -1344,50 +1342,6 @@ async def _scan_one_page(context, search_url, page_number, search_index, metrics
                             f"Could not extract product cards: {type(e).__name__}: {e}"
                         ) from e
 
-                    record_promotion_links(BOT_ID, card_snapshots)
-
-                    async def process_page_product(index):
-                        async with PRODUCT_SEMAPHORE:
-                            try:
-                                snapshot = card_snapshots[index - 1]
-                                asin, saved, alerted = await process_card(
-                                    snapshot, search_url, page_number, index, search_index, metrics
-                                )
-                                return asin, saved, alerted, None
-                            except Exception as e:
-                                return None, False, False, e
-
-                    card_results = await asyncio.gather(
-                        *[process_page_product(index) for index in range(1, count + 1)],
-                        return_exceptions=True,
-                    )
-
-                    for index, product_result in enumerate(card_results, start=1):
-                        if isinstance(product_result, Exception):
-                            print(
-                                f"⚠️ Product parse error on page {page_number}, "
-                                f"product {index}: {type(product_result).__name__}: {product_result}"
-                            )
-                            continue
-
-                        asin, saved, alerted, error = product_result
-                        if error is not None:
-                            print(
-                                f"⚠️ Product parse error on page {page_number}, "
-                                f"product {index}: {type(error).__name__}: {error}"
-                            )
-                            continue
-                        if asin:
-                            asins.add(asin)
-                        if saved:
-                            products_saved += 1
-                        if alerted:
-                            alerts_sent += 1
-
-                    print(
-                        f"Search {search_index}, page {page_number}: "
-                        f"{count} cards, {products_saved} saved, {alerts_sent} alerts."
-                    )
                     return {
                         "page_number": page_number,
                         "success": True,
@@ -1396,20 +1350,16 @@ async def _scan_one_page(context, search_url, page_number, search_index, metrics
                         "next_state": next_state,
                         "next_href": next_href,
                         "next_exists": next_exists,
-                        "asins": asins,
+                        "asins": set(),
+                        "card_snapshots": card_snapshots,
                         "listing_asins": {str(card["asin"]) for card in card_snapshots if card.get("asin")},
                         "total_pages": total_pages,
-                        "products_saved": products_saved,
-                        "alerts_sent": alerts_sent,
+                        "products_saved": 0,
+                        "alerts_sent": 0,
                     }
 
                 # An empty page is only terminal if Amazon clearly confirms it.
-                explicit_no_results = any(marker in body_lower for marker in [
-                    "no results for",
-                    "did not match any products",
-                    "no results found",
-                    "there are no results",
-                ])
+                explicit_no_results = confirms_no_results(body_text)
 
                 if status == 200 and count == 0 and not is_amazon_error:
                     if next_disabled or explicit_no_results:
@@ -1455,24 +1405,86 @@ async def _scan_one_page(context, search_url, page_number, search_index, metrics
 
 
 # Global cap shared by all search URLs. The page worker acquires one slot
-# for a full page scan, including retries and product parsing.
+# for fetching and retrying one page. Product parsing has its own cap.
 PAGE_SEMAPHORE = None
 PRODUCT_SEMAPHORE = None
 
 
-async def scan_one_page(context, search_url, page_number, search_index, page_url_override=None, attempt_limit=None, fast_page=None):
-    metrics = new_page_metrics()
+async def scan_one_page(context, search_url, page_number, search_index, page_url_override=None,
+                        attempt_limit=None, fast_page=None, capture_only=False):
     try:
         if PAGE_SEMAPHORE is None:
-            result = await _scan_one_page(context, search_url, page_number, search_index, metrics, page_url_override, attempt_limit, fast_page)
+            result = await _scan_one_page(
+                context, search_url, page_number, search_index, page_url_override, attempt_limit, fast_page
+            )
         else:
             async with PAGE_SEMAPHORE:
-                result = await _scan_one_page(context, search_url, page_number, search_index, metrics, page_url_override, attempt_limit, fast_page)
+                result = await _scan_one_page(
+                    context, search_url, page_number, search_index, page_url_override, attempt_limit, fast_page
+                )
     except Exception:
-        report_page(search_index, search_url, page_number, {}, metrics)
+        if not capture_only:
+            report_page(search_index, search_url, page_number, {}, new_page_metrics())
         raise
-    report_page(search_index, search_url, page_number, result, metrics)
+    if not capture_only:
+        await finish_page(search_url, page_number, search_index, result)
     return result
+
+
+async def finish_page(search_url, page_number, search_index, result, *, process_products=True):
+    """Commit cards only when the ordered search has accepted their page."""
+    metrics = new_page_metrics()
+    card_snapshots = result.pop("card_snapshots", ())
+    if process_products and card_snapshots:
+        asins = set()
+        products_saved = 0
+        alerts_sent = 0
+        record_promotion_links(BOT_ID, card_snapshots)
+
+        async def process_page_product(index):
+            async with PRODUCT_SEMAPHORE:
+                try:
+                    snapshot = card_snapshots[index - 1]
+                    asin, saved, alerted = await process_card(
+                        snapshot, search_url, page_number, index, search_index, metrics
+                    )
+                    return asin, saved, alerted, None
+                except Exception as e:
+                    return None, False, False, e
+
+        card_results = await asyncio.gather(
+            *[process_page_product(index) for index in range(1, len(card_snapshots) + 1)],
+            return_exceptions=True,
+        )
+
+        for index, product_result in enumerate(card_results, start=1):
+            if isinstance(product_result, Exception):
+                print(
+                    f"⚠️ Product parse error on page {page_number}, "
+                    f"product {index}: {type(product_result).__name__}: {product_result}"
+                )
+                continue
+
+            asin, saved, alerted, error = product_result
+            if error is not None:
+                print(
+                    f"⚠️ Product parse error on page {page_number}, "
+                    f"product {index}: {type(error).__name__}: {error}"
+                )
+                continue
+            if asin:
+                asins.add(asin)
+            if saved:
+                products_saved += 1
+            if alerted:
+                alerts_sent += 1
+
+        print(
+            f"Search {search_index}, page {page_number}: "
+            f"{len(card_snapshots)} cards, {products_saved} saved, {alerts_sent} alerts."
+        )
+        result.update(asins=asins, products_saved=products_saved, alerts_sent=alerts_sent)
+    report_page(search_index, search_url, page_number, result, metrics)
 
 
 def report_page(search_index, search_url, page_number, result, metrics):
@@ -1524,108 +1536,116 @@ async def scan_one_search(context, search_url, search_index, fast_page=None):
             f"Search {search_index}: scanning pages {page_number}-{batch_end} "
             f"with up to {batch_size} page workers."
         )
-        batch_results = await asyncio.gather(
-            *[
-                scan_one_page(context, search_url, number, search_index,
-                              page_url_override=page_override(number),
-                              **fast_options)
-                for number in batch_pages
-            ],
-            return_exceptions=True,
-        )
+        overrides = {number: page_override(number) for number in batch_pages}
+
+        async def fetch_page(number):
+            return await scan_one_page(
+                context, search_url, number, search_index,
+                page_url_override=overrides[number], capture_only=True, **fast_options,
+            )
 
         stop_search = False
-        for number, result in zip(batch_pages, batch_results):
-            listing_asins = result.get("listing_asins", result.get("asins", set())) if isinstance(result, dict) else set()
-            failed_page = isinstance(result, Exception) or not result.get("success")
-            used_next_url = previous_next_url if number == page_number else None
-            if previous_next_url and previous_next_url != used_next_url and (
-                failed_page or repeated_pages.repeated(listing_asins)
-            ):
-                print(f"Search {search_index}: retrying page {number} using Amazon's Next link.")
+        async with page_batch(batch_pages, fetch_page) as pending_pages:
+            for number in batch_pages:
                 try:
-                    result = await scan_one_page(
-                        context, search_url, number, search_index,
-                        page_url_override=previous_next_url, **fast_options
-                    )
+                    result = await pending_pages[number]
                 except Exception as error:
                     result = error
                 listing_asins = result.get("listing_asins", result.get("asins", set())) if isinstance(result, dict) else set()
+                failed_page = isinstance(result, Exception) or not result.get("success")
+                used_next_url = previous_next_url if number == page_number else None
+                if previous_next_url and previous_next_url != used_next_url and (
+                    failed_page or repeated_pages.repeated(listing_asins)
+                ):
+                    print(f"Search {search_index}: retrying page {number} using Amazon's Next link.")
+                    try:
+                        result = await scan_one_page(
+                            context, search_url, number, search_index,
+                            page_url_override=previous_next_url, capture_only=True, **fast_options
+                        )
+                    except Exception as error:
+                        result = error
+                    listing_asins = result.get("listing_asins", result.get("asins", set())) if isinstance(result, dict) else set()
 
-            if isinstance(result, Exception) or not result.get("success"):
-                reason = (type(result).__name__ if isinstance(result, Exception)
-                          else result.get("failure_reason", "unconfirmed page"))
-                tracking_data["scan_state"][search_url] = {
-                    "next_page": number,
-                    "total_pages": reported_total_pages,
-                    "completed": False,
-                    "end_reason": "failed",
-                    "failure_reason": reason,
-                    "deferred_next_url": previous_next_url,
-                    "last_error_at": datetime.now().isoformat(),
-                }
-                save_tracking()
-                print(f"Search {search_index}: deferring page {number} ({reason}) to the end of the scan.")
-                stop_search = True
-                break
+                if isinstance(result, Exception) or not result.get("success"):
+                    reason = (type(result).__name__ if isinstance(result, Exception)
+                              else result.get("failure_reason", "unconfirmed page"))
+                    tracking_data["scan_state"][search_url] = {
+                        "next_page": number,
+                        "total_pages": reported_total_pages,
+                        "completed": False,
+                        "end_reason": "failed",
+                        "failure_reason": reason,
+                        "deferred_next_url": previous_next_url,
+                        "last_error_at": datetime.now().isoformat(),
+                    }
+                    save_tracking()
+                    report_page(search_index, search_url, number, {}, new_page_metrics())
+                    print(f"Search {search_index}: deferring page {number} ({reason}) to the end of the scan.")
+                    stop_search = True
+                    break
 
-            pages_scanned += 1
-            products_saved += result.get("products_saved", 0)
-            alerts_sent += result.get("alerts_sent", 0)
-            if result.get("total_pages") is not None:
-                reported_total_pages = result["total_pages"]
-                print(
-                    f"Amazon result-count estimate: {reported_total_pages} page(s). "
-                    "Actual end detection uses the Next button / confirmed empty page."
+                await finish_page(
+                    search_url, number, search_index, result,
+                    process_products=not repeated_pages.repeated(listing_asins),
                 )
-            seen_asins.update(result.get("asins", set()))
-            previous_next_url = next_page_url(search_url, result.get("next_href"), number + 1)
-            if (category_entry and not category_pagination_url and previous_next_url
-                    and is_search_results_url(previous_next_url)):
-                category_pagination_url = previous_next_url
-            if repeated_pages.observe(listing_asins):
-                tracking_data["scan_state"][search_url] = {
-                    "next_page": number,
-                    "total_pages": reported_total_pages,
-                    "completed": False,
-                    "end_reason": "REPEATED_RESULT_PAGES",
-                    "last_error_at": datetime.now().isoformat(),
-                }
-                save_tracking()
-                print(f"Search {search_index}: three repeated result pages; stopping this link for this run.")
-                stop_search = True
-                break
+                pages_scanned += int(not result.get("empty"))
+                products_saved += result.get("products_saved", 0)
+                alerts_sent += result.get("alerts_sent", 0)
+                if result.get("total_pages") is not None:
+                    reported_total_pages = result["total_pages"]
+                    print(
+                        f"Amazon result-count estimate: {reported_total_pages} page(s). "
+                        "Actual end detection uses the Next button / confirmed empty page."
+                    )
+                seen_asins.update(result.get("asins", set()))
+                previous_next_url = next_page_url(search_url, result.get("next_href"), number + 1)
+                if (category_entry and not category_pagination_url and previous_next_url
+                        and is_search_results_url(previous_next_url)):
+                    category_pagination_url = previous_next_url
+                if repeated_pages.observe(listing_asins):
+                    tracking_data["scan_state"][search_url] = {
+                        "next_page": number,
+                        "total_pages": reported_total_pages,
+                        "completed": False,
+                        "end_reason": "REPEATED_RESULT_PAGES",
+                        "last_error_at": datetime.now().isoformat(),
+                    }
+                    save_tracking()
+                    print(f"Search {search_index}: three repeated result pages; stopping this link for this run.")
+                    stop_search = True
+                    break
 
-            if result.get("end_confirmed"):
-                tracking_data["scan_state"][search_url] = {
-                    "next_page": None,
-                    "total_pages": number,
-                    "completed": True,
-                    "end_reason": "AMAZON_NEXT_DISABLED",
-                    "completed_at": datetime.now().isoformat(),
-                }
-                save_tracking()
-                print(
-                    f"🏁 Search {search_index}: Amazon's Next button is disabled "
-                    f"on page {number}. Search completed."
-                )
-                stop_search = True
-                break
+                if result.get("empty"):
+                    tracking_data["scan_state"][search_url] = {
+                        "next_page": None,
+                        "total_pages": number - 1,
+                        "completed": True,
+                        "end_reason": "CONFIRMED_EMPTY_END_PAGE",
+                        "completed_at": datetime.now().isoformat(),
+                    }
+                    save_tracking()
+                    print(
+                        f"🏁 Search {search_index}: confirmed end at page {number}."
+                    )
+                    stop_search = True
+                    break
 
-            if result.get("empty"):
-                tracking_data["scan_state"][search_url] = {
-                    "next_page": None,
-                    "total_pages": number - 1,
-                    "completed": True,
-                    "end_reason": "CONFIRMED_EMPTY_END_PAGE",
-                    "completed_at": datetime.now().isoformat(),
-                }
-                save_tracking()
-                print(
-                    f"🏁 Search {search_index}: confirmed end at page {number}."
-                )
-                stop_search = True
-                break
+                if result.get("end_confirmed"):
+                    tracking_data["scan_state"][search_url] = {
+                        "next_page": None,
+                        "total_pages": number,
+                        "completed": True,
+                        "end_reason": "AMAZON_NEXT_DISABLED",
+                        "completed_at": datetime.now().isoformat(),
+                    }
+                    save_tracking()
+                    print(
+                        f"🏁 Search {search_index}: Amazon's Next button is disabled "
+                        f"on page {number}. Search completed."
+                    )
+                    stop_search = True
+                    break
 
         if stop_search:
             break
@@ -1753,7 +1773,7 @@ async def scan_all_searches():
             for job in prioritized_searches(SEARCH_URLS, durations, scan_states):
                 search_queue.put_nowait(job)
 
-            worker_count = min(MAX_CONCURRENT_PAGES, len(SEARCH_URLS))
+            worker_count = min(MAX_CONCURRENT_SEARCHES, len(SEARCH_URLS))
             for _ in range(worker_count):
                 search_queue.put_nowait(None)
 
