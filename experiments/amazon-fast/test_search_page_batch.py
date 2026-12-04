@@ -6,25 +6,20 @@ import re
 import unittest
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 
 from fast_search_fetch import is_category_entry, is_search_results_url
 from scan_pagination import RepeatedPages, next_page_url
-from search_page_batch import confirms_no_results, page_batch
+from search_page_batch import confirms_no_results, page_tasks
 
 
 HERE = Path(__file__).parent
 BASE_URL = "https://www.amazon.sa/s?k=test"
 
 
-async def no_sleep(_):
-    pass
-
-
-def search_loop(bot, fetch):
+def search_loop(bot, fetch, process=None):
     source = ast.parse((HERE / f"scanner_amazon_sa_bot{bot}.py").read_text(encoding="utf-8"))
     nodes = [node for node in source.body if getattr(node, "name", None) in {
-        "scan_one_search", "build_page_url", "MAX_PAGES_PER_SEARCH",
+        "scan_one_search", "build_page_url",
     }]
     state = {"scan_state": {}}
     processed = []
@@ -32,15 +27,17 @@ def search_loop(bot, fetch):
     async def finish_page(url, number, index, result, *, process_products):
         if process_products and result.get("listing_asins"):
             processed.append(number)
+            if process is not None:
+                await process(number)
 
     namespace = dict(
-        re=re, asyncio=SimpleNamespace(sleep=no_sleep), datetime=datetime,
+        re=re, asyncio=asyncio, datetime=datetime,
         RepeatedPages=RepeatedPages, next_page_url=next_page_url, scan_one_page=fetch,
         tracking_data=state, record_event=lambda *a, **k: None, save_tracking=lambda: None,
         print=lambda *a, **k: None, BOT_ID=f"test-{bot}", is_category_entry=is_category_entry,
-        is_search_results_url=is_search_results_url, page_batch=page_batch, finish_page=finish_page,
+        is_search_results_url=is_search_results_url, page_tasks=page_tasks, finish_page=finish_page,
         report_page=lambda *a, **k: None, new_page_metrics=lambda: {},
-        PAGE_WORKERS_PER_SEARCH=8, MAX_PAGES_PER_SEARCH=200,
+        PAGE_WORKERS_PER_SEARCH=8, PRODUCT_PAGES_PER_SEARCH=4, MAX_PAGES_PER_SEARCH=200,
     )
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "search_loop", "exec"), namespace)
     return namespace["scan_one_search"], state["scan_state"], processed
@@ -78,10 +75,37 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
             result = await asyncio.wait_for(scan(None, BASE_URL, 1), timeout=1)
             self.assertEqual(result[0], 20)
             self.assertEqual(processed, list(range(1, 21)))
-            self.assertEqual(attempts, list(range(1, 25)))
-            self.assertEqual(cancelled, list(range(21, 25)))
+            self.assertEqual(attempts, list(range(1, len(attempts) + 1)))
+            self.assertLessEqual(len(attempts), 27)
+            self.assertGreater(len(attempts), 20)
+            self.assertEqual(cancelled, attempts[20:])
             self.assertEqual(peak, 8)
             self.assertEqual(states[BASE_URL]["total_pages"], 20)
+
+    async def test_refills_fetches_while_four_pages_are_processing(self):
+        for bot in (1, 2, 3):
+            next_requests_started = asyncio.Event()
+            active = peak = 0
+
+            async def fetch(context, url, number, index, **options):
+                if number == 12:
+                    next_requests_started.set()
+                await asyncio.sleep(0)
+                return page(number, end=number == 12)
+
+            async def process(number):
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                await next_requests_started.wait()
+                active -= 1
+
+            scan, states, processed = search_loop(bot, fetch, process)
+            result = await asyncio.wait_for(scan(None, BASE_URL, 1), timeout=1)
+            self.assertEqual(result[0], 12)
+            self.assertEqual(processed, list(range(1, 13)))
+            self.assertEqual(peak, 4)
+            self.assertEqual(states[BASE_URL]["end_reason"], "AMAZON_NEXT_DISABLED")
 
     async def test_confirmed_empty_page_is_not_counted_or_processed(self):
         async def fetch(context, url, number, index, **options):

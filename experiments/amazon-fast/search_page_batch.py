@@ -1,4 +1,4 @@
-"""Fetch a bounded group and cancel unused requests when a search stops."""
+"""Own the tasks used for search prefetch and product processing."""
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -17,8 +17,8 @@ def confirms_no_results(text):
 
 
 @asynccontextmanager
-async def page_batch(numbers, fetch):
-    tasks = {number: asyncio.create_task(fetch(number)) for number in numbers}
+async def page_tasks():
+    tasks = {}
     try:
         yield tasks
     finally:
