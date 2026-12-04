@@ -1,6 +1,10 @@
 """Fetch Amazon search documents from an existing Amazon browser page."""
 
+import re
 from urllib.parse import urlsplit
+
+
+SEARCH_PATH = re.compile(r"/(?:-/(?:ar|en)/)?s/?")
 
 
 _FETCH_SEARCH = r"""
@@ -77,6 +81,6 @@ async def fetch_search_page(page, url):
     origin = urlsplit(page.url)
     if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
         return None
-    if target.scheme != "https" or target.hostname != "www.amazon.sa" or target.path.rstrip("/") != "/s":
+    if target.scheme != "https" or target.hostname != "www.amazon.sa" or not SEARCH_PATH.fullmatch(target.path):
         return None
     return await page.evaluate(_FETCH_SEARCH, url)

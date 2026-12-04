@@ -277,7 +277,8 @@ def scan_page(url, output):
             write({"products": {asin: [item[0], float(item[1])] for asin, item in products.items()}})
 
         try:
-            collect_products(url, remember_products, remember_title)
+            collect_products(url, remember_products, remember_title,
+                             browser_channel=os.getenv("AMAZON_BROWSER_CHANNEL") or None)
         except Exception as error:
             write({"error": promotion_read_error(error)})
         else:
@@ -338,7 +339,8 @@ def scan_product_links(asin):
     if not re.fullmatch(r"[A-Z0-9]{10}", asin):
         raise ProductLookupUnavailable("invalid ASIN")
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+        browser = playwright.chromium.launch(headless=True,
+                                             channel=os.getenv("AMAZON_BROWSER_CHANNEL") or None)
         try:
             page = browser.new_page(locale="en-US", timezone_id="Asia/Riyadh")
             try:

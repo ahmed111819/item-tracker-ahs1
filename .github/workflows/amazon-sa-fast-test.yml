@@ -46,10 +46,15 @@ jobs:
           python -m py_compile experiments/amazon-fast/*.py
           python -m unittest discover -s tests -v
           python experiments/amazon-fast/test_fast_telegram_queue.py
-      - name: Install Chromium runner
+      - name: Use the runner browser
         run: |
           python -m pip install "playwright>=1.52,<2"
-          python -m playwright install --with-deps chromium
+          if command -v google-chrome >/dev/null; then
+            google-chrome --version
+            echo 'AMAZON_BROWSER_CHANNEL=chrome' >> "$GITHUB_ENV"
+          else
+            python -m playwright install --with-deps --only-shell chromium
+          fi
       - name: Verify fast search parsing with a fixed response
         run: python experiments/amazon-fast/check_fast_search_fixture.py
       - name: Scan five Amazon search pages
@@ -97,6 +102,14 @@ jobs:
           python -u ssh_tunnel.py start
       - name: Install dependencies
         run: python -m pip install --upgrade pip -r requirements.txt
+      - name: Use the runner browser
+        run: |
+          if command -v google-chrome >/dev/null; then
+            google-chrome --version
+            echo 'AMAZON_BROWSER_CHANNEL=chrome' >> "$GITHUB_ENV"
+          else
+            python -m playwright install --with-deps --only-shell chromium
+          fi
       - name: Verify Oracle PostgreSQL before launching scanners
         run: |
           if ! python -c 'from postgres_storage import check_database_ready; check_database_ready()'; then
@@ -122,12 +135,6 @@ jobs:
           }
           trap stop_promotion_reader EXIT
 
-          sudo tee /etc/apt/apt.conf.d/80-github-actions-retries >/dev/null <<'EOF'
-          Acquire::Retries "5";
-          Acquire::http::Timeout "30";
-          Acquire::https::Timeout "30";
-          EOF
-          python -m playwright install --with-deps chromium
           mkdir -p "$SCAN_REPORT_DIR/promotion-page-results"
           python -u promotion_digest.py --watch "$SCAN_REPORT_DIR" > "$RUNNER_TEMP/promotion_reader.log" 2>&1 &
           promotion_pid=$!
@@ -225,4 +232,6 @@ jobs:
       - name: Queue the next run
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run amazon-sa-fast-test.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f mode=full -f continuous=true
+        run: |
+          jq -n --arg ref "$GITHUB_REF_NAME" '{ref:$ref,inputs:{mode:"full",continuous:true}}' |
+            gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/amazon-sa-fast-test.yml/dispatches" --input -

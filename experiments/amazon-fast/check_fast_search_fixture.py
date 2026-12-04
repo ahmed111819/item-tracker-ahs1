@@ -1,6 +1,7 @@
 """Exercise browser fetch and product parsing against a fixed local response."""
 
 import asyncio
+import os
 
 from playwright.async_api import async_playwright
 
@@ -29,7 +30,7 @@ RESULTS = """<!doctype html><html><head><title>Results</title></head><body>
 
 async def check():
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
+        browser = await playwright.chromium.launch(channel=os.getenv("AMAZON_BROWSER_CHANNEL") or None)
         try:
             page = await browser.new_page()
 
@@ -57,8 +58,12 @@ async def check():
             assert "4.00" not in product["text"]
             assert product["amazon_now"][0]["price_text"] == "2.63 SAR"
             assert "4.00" in product["amazon_now"][0]["text"]
+            for language in ("en", "ar"):
+                localized = await fetch_search_page(page, f"https://www.amazon.sa/-/{language}/s?page=2")
+                assert localized["cards"] == snapshot["cards"]
             failed = await fetch_search_page(page, "https://www.amazon.sa/s?page=3")
             assert failed["status"] == 503 and not failed["cards"]
+            assert await fetch_search_page(page, "https://www.amazon.sa/b/?node=123") is None
             assert await fetch_search_page(page, "https://www.amazon.sa/dp/B000000001") is None
         finally:
             await browser.close()

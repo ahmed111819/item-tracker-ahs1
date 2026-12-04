@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import csv
 import json
+import os
 from pathlib import Path
 from time import perf_counter
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -86,7 +87,8 @@ def main():
     parser.add_argument("--pages", type=int, default=5)
     parser.add_argument("--output", default="fast-search-probe.csv")
     parser.add_argument("--visible", action="store_true")
-    parser.add_argument("--channel", choices=("chrome", "msedge"))
+    parser.add_argument("--channel", choices=("chrome", "msedge"),
+                        default=os.getenv("AMAZON_BROWSER_CHANNEL") or None)
     args = parser.parse_args()
     target = urlsplit(args.url)
     if target.scheme != "https" or target.netloc != "www.amazon.sa" or target.path.rstrip("/") != "/s":

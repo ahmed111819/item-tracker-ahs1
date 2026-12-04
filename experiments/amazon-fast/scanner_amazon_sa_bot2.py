@@ -358,7 +358,7 @@ def load_tracking_from_backend():
         assert_storage_ready(BOT_ID)
         payload = load_postgres_state(BOT_ID)
         print(f"✅ Loaded {BOT_ID} tracking state from PostgreSQL.")
-        return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return payload
 
     if STORAGE_BACKEND == "supabase":
         response = supabase_request(
@@ -383,8 +383,9 @@ def load_tracking_from_backend():
     return download_drive_json(TRACKING_NAME, required=True)
 
 
-tracking_raw = load_tracking_from_backend()
-Path(TRACKING_FILE).write_bytes(tracking_raw)
+backend_state = load_tracking_from_backend()
+if STORAGE_BACKEND != "postgres":
+    Path(TRACKING_FILE).write_bytes(backend_state)
 
 if STORAGE_BACKEND == "postgres":
     registry_migration = [{"migration_key": "legacy_registry_imported"}]
@@ -455,7 +456,8 @@ def load_tracking():
         ) from e
 
 
-tracking_data = load_tracking()
+tracking_data = backend_state if STORAGE_BACKEND == "postgres" else load_tracking()
+del backend_state
 ACTIVE_PRODUCT_BLOCKS = load_product_blocks() if STORAGE_BACKEND == "postgres" else {}
 
 # Offers observed during this run. These sets are used to clear old alert
@@ -479,14 +481,9 @@ def save_tracking(force=False):
 
     # Avoid temp-file rename on the mounted Google Drive filesystem,
     # which can create another Drive item with the same filename.
-    with open(TRACKING_FILE, "w", encoding="utf-8") as f:
-        json.dump(
-            tracking_data,
-            f,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        f.flush()
+    if STORAGE_BACKEND != "postgres":
+        with open(TRACKING_FILE, "w", encoding="utf-8") as f:
+            json.dump(tracking_data, f, ensure_ascii=False, separators=(",", ":"))
     if not sync_due:
         return
 
@@ -1202,6 +1199,7 @@ async def _scan_one_page(context, search_url, page_number, search_index, metrics
             print("URL:", page_url)
 
             try:
+                load_started = time.monotonic()
                 fetched = None
                 if fast_page is not None:
                     fetched = await fetch_search_page(fast_page, page_url)
@@ -1287,7 +1285,8 @@ async def _scan_one_page(context, search_url, page_number, search_index, metrics
 
                     final_url = page.url
 
-                print("HTTP status:", status)
+                transport = "fetch" if fetched is not None else "navigation"
+                print(f"HTTP status: {status} | {transport} {time.monotonic() - load_started:.2f}s")
                 print("Final URL:", final_url)
                 print("Page title:", title)
                 print("Product cards:", count)
@@ -1652,6 +1651,7 @@ async def scan_all_searches():
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
+            channel=os.getenv("AMAZON_BROWSER_CHANNEL") or None,
             args=[
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
@@ -1833,7 +1833,10 @@ async def scan_all_searches():
 
             # Final flush keeps the latest local checkpoint even if the scan failed partially.
             save_tracking(force=True)
-            print("Tracking file:", TRACKING_FILE)
+            if STORAGE_BACKEND == "postgres":
+                print("PostgreSQL tracking state:", BOT_ID)
+            else:
+                print("Tracking file:", TRACKING_FILE)
             if total_pages == 0:
                 raise RuntimeError(
                     "No Amazon pages were successfully scanned; treating this run as failed."
