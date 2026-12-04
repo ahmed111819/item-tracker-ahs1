@@ -624,13 +624,19 @@ def build_messages(promotions, run_number, partial_run=False, *,
 
 
 def send_messages(messages):
+    label = os.getenv("TELEGRAM_MESSAGE_PREFIX", "").strip()
+    prefix = f"<b>{html.escape(label)}</b>\n\n" if label else ""
+    if os.getenv("FAST_TELEGRAM_QUEUE") == "true":
+        from fast_telegram_queue import enqueue_digest
+
+        enqueue_digest([prefix + message for message in messages])
+        return
+
     import requests
 
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     chat = os.environ["TELEGRAM_CHAT_ID"]
     thread = os.getenv("TELEGRAM_MESSAGE_THREAD_ID")
-    label = os.getenv("TELEGRAM_MESSAGE_PREFIX", "").strip()
-    prefix = f"<b>{html.escape(label)}</b>\n\n" if label else ""
     with requests.Session() as session:
         for message in messages:
             payload = dict(chat_id=chat, text=prefix + message, parse_mode="HTML",

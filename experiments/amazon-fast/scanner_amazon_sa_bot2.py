@@ -19,9 +19,7 @@ from postgres_storage import (
     assert_storage_ready,
     get_product_block,
     load_product_blocks,
-    finish_alert as postgres_finish_alert,
     load_state as load_postgres_state,
-    reserve_alert as postgres_reserve_alert,
     save_state as save_postgres_state,
 )
 
@@ -29,6 +27,7 @@ from datetime import datetime
 from urllib.parse import urljoin
 from playwright.async_api import async_playwright
 from fast_search_fetch import fetch_search_page
+from fast_telegram_queue import enqueue
 from telegram_product_buttons import product_keyboard
 from deal_offer_rules import (
     offer_payable_details, record_unrecognized, reviewed_promotion_details, select_qualifying_offer,
@@ -516,12 +515,10 @@ def save_tracking(force=False):
 # SHARED TELEGRAM ALERT REGISTRY (atomic database reservation)
 # ------------------------------------------------------------
 import time
-import uuid
 
 TRACKING_SYNC_INTERVAL_SECONDS = 600
 _last_tracking_sync = time.monotonic()
 _tracking_dirty = False
-RESERVATION_TTL_SECONDS = 1800
 REGISTRY_MIGRATION_KEY = "drive_alert_registry_v1"
 
 
@@ -592,65 +589,14 @@ def initialize_central_registry():
     supabase_import_legacy_registry()
 
 
-def reserve_central_alert(alert_key):
-    """Atomically reserve an alert through the configured database backend."""
-    if STORAGE_BACKEND == "postgres":
-        return postgres_reserve_alert(alert_key, BOT_ID, ttl_seconds=RESERVATION_TTL_SECONDS)
-    token = str(uuid.uuid4())
-    response = supabase_request(
-        "POST",
-        "rpc/reserve_alert",
-        json={
-            "p_alert_key": alert_key,
-            "p_bot_id": BOT_ID,
-            "p_token": token,
-            "p_now": datetime.now().astimezone().isoformat(),
-            "p_ttl_seconds": RESERVATION_TTL_SECONDS,
-        },
+def queue_telegram_alert(alert_key, title, asin, price, offer, image_url):
+    return enqueue(
+        alert_key,
+        priority=float(offer["discount_percent"]),
+        text=build_telegram_caption(title, asin, price, offer),
+        image_url=image_url,
+        keyboard=product_keyboard(asin, price=price),
     )
-    reserved = response.json()
-    if isinstance(reserved, list):
-        reserved = bool(reserved and reserved[0])
-    if reserved:
-        return token
-    return None
-
-
-def finish_central_alert(alert_key, token, success):
-    if STORAGE_BACKEND == "postgres":
-        if not postgres_finish_alert(alert_key, BOT_ID, token, success):
-            print("⚠️ PostgreSQL reservation changed before finalizing:", alert_key)
-        return
-    response = supabase_request(
-        "POST",
-        "rpc/finish_alert",
-        json={
-            "p_alert_key": alert_key,
-            "p_bot_id": BOT_ID,
-            "p_token": token,
-            "p_success": bool(success),
-            "p_now": datetime.now().astimezone().isoformat(),
-        },
-    )
-    finalized = response.json()
-    if isinstance(finalized, list):
-        finalized = bool(finalized and finalized[0])
-    if not finalized:
-        print("⚠️ Supabase reservation changed before finalizing:", alert_key)
-
-def send_telegram_alert_once(alert_key, title, asin, price, offer, image_url):
-    alert_key = f"fast-test|{alert_key}"
-    token = reserve_central_alert(alert_key)
-    if token is None:
-        print("⏭️ Duplicate or already-reserved alert skipped:", asin)
-        return None
-    try:
-        sent = send_telegram_alert(title, asin, price, offer, image_url)
-    except Exception:
-        finish_central_alert(alert_key, token, False)
-        raise
-    finish_central_alert(alert_key, token, sent)
-    return sent
 
 
 # ------------------------------------------------------------
@@ -924,60 +870,6 @@ def build_telegram_caption(title, asin, price, offer):
     return "<b>بوت التجربة</b>\n\n" + caption
 
 
-def send_telegram_alert(title, asin, price, offer, image_url):
-    caption = build_telegram_caption(title, asin, price, offer)
-    base_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
-
-    if image_url:
-        try:
-            response = requests.post(
-                f"{base_url}/sendPhoto",
-                json={
-                    "chat_id": TELEGRAM_CHAT_ID,
-                    "message_thread_id": TELEGRAM_MESSAGE_THREAD_ID,
-                    "photo": image_url,
-                    "caption": caption,
-                    "parse_mode": "HTML",
-                    "reply_markup": product_keyboard(asin, price=price),
-                },
-                timeout=30,
-            )
-            result = response.json()
-
-            if response.ok and result.get("ok"):
-                return True
-
-            print("⚠️ Telegram photo error:", result)
-
-        except Exception as e:
-            print("⚠️ Photo send error:", e)
-
-    try:
-        response = requests.post(
-            f"{base_url}/sendMessage",
-            json={
-                "chat_id": TELEGRAM_CHAT_ID,
-                "message_thread_id": TELEGRAM_MESSAGE_THREAD_ID,
-                "text": caption,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": False,
-                "reply_markup": product_keyboard(asin, price=price),
-            },
-            timeout=30,
-        )
-        result = response.json()
-
-        if response.ok and result.get("ok"):
-            return True
-
-        print("⚠️ Telegram message error:", result)
-        return False
-
-    except Exception as e:
-        print("⚠️ Telegram request error:", e)
-        return False
-
-
 # ------------------------------------------------------------
 # PROCESS PRODUCT
 # ------------------------------------------------------------
@@ -1176,8 +1068,6 @@ async def process_card_locked(search_url, page_number, index, search_index, snap
         tracking_data["products"][asin] = record
         return True, False
 
-    coupon_alert_sent = False
-    price_drop_alert_sent = False
     if not offer:
         # Do not clear alert history from a single listing. The same ASIN may
         # appear in another search link with the coupon visible. Expiry is
@@ -1221,23 +1111,15 @@ async def process_card_locked(search_url, page_number, index, search_index, snap
                     offer_kind = "coupon" if is_coupon_offer else "promotion"
                     print(f"🔥 Qualifying {offer_kind} ({coupon_discount:.2f}%): Search {search_index}, page {page_number}, product {index}")
                     tracking_data["products"][asin] = record
-                    sent = await asyncio.to_thread(
-                        send_telegram_alert_once,
+                    queued = await asyncio.to_thread(
+                        queue_telegram_alert,
                         f"{asin}|coupon|{coupon_signature}",
                         title, asin, current_price or 0, offer, image_url
                     )
-                    if sent:
-                        record["last_alert_signature"] = coupon_signature
-                        record["last_alert_at"] = datetime.now().isoformat()
-                        coupon_alert_sent = True
-                        if metrics is not None:
-                            metrics["sent"][offer_kind] += 1
-                        save_tracking()
-                        print("✅ Coupon/offer alert sent:", product_url)
-                    elif sent is None:
-                        print("⏭️ Coupon/offer alert skipped because it was already sent or reserved.")
+                    if queued:
+                        print("Queued coupon/offer alert:", product_url)
                     else:
-                        print("⚠️ Coupon/offer alert could not be sent.")
+                        print("Coupon/offer alert already queued or sent:", product_url)
                 else:
                     print("Qualifying offer found, but Telegram is not configured.")
 
@@ -1252,30 +1134,22 @@ async def process_card_locked(search_url, page_number, index, search_index, snap
             print(f"🚨 Price drop ({price_drop_discount:.2f}%): Search {search_index}, page {page_number}, product {index}")
             price_drop_alert = {**price_drop, "type": "price_drop_80"}
             tracking_data["products"][asin] = record
-            sent = await asyncio.to_thread(
-                send_telegram_alert_once,
+            queued = await asyncio.to_thread(
+                queue_telegram_alert,
                 f"{asin}|price_drop_80|{price_drop_signature}",
                 title, asin, current_price or 0, price_drop_alert, image_url
             )
-            if sent:
-                record["last_price_drop_80_signature"] = price_drop_signature
-                record["last_price_drop_80_at"] = datetime.now().isoformat()
-                price_drop_alert_sent = True
-                if metrics is not None:
-                    metrics["sent"]["price_drop"] += 1
-                save_tracking()
-                print("✅ Price-drop alert sent:", product_url)
-            elif sent is None:
-                print("⏭️ Price-drop alert skipped because it was already sent or reserved.")
+            if queued:
+                print("Queued price-drop alert:", product_url)
             else:
-                print("⚠️ Price-drop alert could not be sent.")
+                print("Price-drop alert already queued or sent:", product_url)
         else:
             print("Qualifying 80%+ price drop found, but Telegram is not configured.")
     # Do not clear an 80%+ alert from one listing. Another search result
     # for the same ASIN may still show the qualifying drop.
 
     tracking_data["products"][asin] = record
-    return True, coupon_alert_sent or price_drop_alert_sent
+    return True, False
 
 
 async def process_card(snapshot, search_url, page_number, index, search_index, metrics):
