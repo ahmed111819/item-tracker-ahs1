@@ -29,6 +29,7 @@ from urllib.parse import urljoin
 from playwright.async_api import async_playwright
 from fast_search_fetch import fetch_search_page
 from fast_telegram_queue import enqueue
+from search_assignment import assigned_search_urls
 from search_page_batch import SearchTiming, confirms_no_results, page_tasks
 from telegram_product_buttons import product_keyboard
 from deal_offer_rules import (
@@ -97,7 +98,9 @@ SEARCH_URLS = [
     "https://www.amazon.sa/s?i=electronics&rh=n%3A16966397031%2Cp_n_deal_type%3A26902957031%2Cp_98%3A16895730031&s=price-asc-rank&dc&fs=true",
 ]
 
-SEARCH_URLS = [url.strip() for url in SEARCH_URLS if url.strip()]
+SEARCH_URLS = assigned_search_urls(
+    "fast-test-bot1", [url.strip() for url in SEARCH_URLS if url.strip()],
+)
 
 HOME_URL = "https://www.amazon.sa/"
 

@@ -29,6 +29,7 @@ from urllib.parse import urljoin
 from playwright.async_api import async_playwright
 from fast_search_fetch import fetch_search_page, is_category_entry, is_search_results_url
 from fast_telegram_queue import enqueue
+from search_assignment import assigned_search_urls, restore_moved_search_history
 from search_page_batch import SearchTiming, confirms_no_results, page_tasks
 from telegram_product_buttons import product_keyboard
 from deal_offer_rules import (
@@ -76,7 +77,9 @@ SEARCH_URLS = [
     "https://www.amazon.sa/s?i=fashion&rh=n%3A16667011031%2Cp_98%3A16895730031%2Cp_90%3A16641876031%2Cp_n_deal_type%3A26902957031%2Cp_36%3A-10500&s=price-asc-rank&dc&ds=v1%3AwaOOOCPP0jLocYCMakVTArnxT2OjzSY7l27op9sZ%2FRA&qid=1794215818&rnid=16641811031&ref=sr_nr_p_6_1",
 ]
 
-SEARCH_URLS = [url.strip() for url in SEARCH_URLS if url.strip()]
+SEARCH_URLS = assigned_search_urls(
+    "fast-test-bot2", [url.strip() for url in SEARCH_URLS if url.strip()],
+)
 
 HOME_URL = "https://www.amazon.sa/"
 
@@ -462,6 +465,8 @@ def load_tracking():
 
 tracking_data = backend_state if STORAGE_BACKEND == "postgres" else load_tracking()
 del backend_state
+if STORAGE_BACKEND == "postgres":
+    restore_moved_search_history(BOT_ID, tracking_data, load_postgres_state)
 ACTIVE_PRODUCT_BLOCKS = load_product_blocks() if STORAGE_BACKEND == "postgres" else {}
 
 # Offers observed during this run. These sets are used to clear old alert
