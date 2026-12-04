@@ -1536,6 +1536,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
     category_entry = is_category_entry(search_url)
     category_pagination_url = resume.get("category_pagination_url") if resume else None
 
+    follow_next_links = bool(resume and resume.get("follow_next_links"))
     next_to_fetch = page_number
     overrides = {}
 
@@ -1553,7 +1554,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
     )
     async with page_tasks() as product_pages, page_tasks() as pending_pages:
         for number in range(page_number, MAX_PAGES_PER_SEARCH + 1):
-            window_size = 1 if category_entry and not category_pagination_url else PAGE_WORKERS_PER_SEARCH
+            window_size = 1 if follow_next_links or (category_entry and not category_pagination_url) else PAGE_WORKERS_PER_SEARCH
             window_end = min(number + window_size - 1, MAX_PAGES_PER_SEARCH)
             while next_to_fetch <= window_end:
                 override = previous_next_url if next_to_fetch == number else None
@@ -1578,13 +1579,30 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
                 previous_next_url and previous_next_url != used_next_url
                 and repeated_pages.repeated(listing_asins)
             )
-            if failed_page or needs_next_url:
-                if needs_next_url:
-                    reason = "repeated results on the estimated URL"
-                elif isinstance(result, Exception):
-                    reason = type(result).__name__
-                else:
-                    reason = result.get("failure_reason", "unconfirmed page")
+            if needs_next_url:
+                # A speculative URL returned an earlier listing. Drop speculative
+                # requests and continue using Amazon's own pagination for this link.
+                print(f"{BOT_ID} search {search_index}: repeated listing at page {number}; following Amazon's Next link.")
+                follow_next_links = True
+                for task in pending_pages.values():
+                    task.cancel()
+                await asyncio.gather(*pending_pages.values(), return_exceptions=True)
+                pending_pages.clear()
+                overrides.clear()
+                next_to_fetch = number + 1
+                try:
+                    result = await scan_one_page(
+                        context, search_url, number, search_index,
+                        page_url_override=previous_next_url, capture_only=True, **fast_options,
+                    )
+                except Exception as error:
+                    result = error
+                listing_asins = result.get("listing_asins", result.get("asins", set())) if isinstance(result, dict) else set()
+                failed_page = isinstance(result, Exception) or not result.get("success")
+
+            if failed_page:
+                reason = (type(result).__name__ if isinstance(result, Exception)
+                          else result.get("failure_reason", "unconfirmed page"))
                 final_state = {
                     "next_page": number,
                     "total_pages": reported_total_pages,
@@ -1592,6 +1610,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
                     "end_reason": "failed",
                     "failure_reason": reason,
                     "deferred_next_url": previous_next_url,
+                    "follow_next_links": follow_next_links,
                     "category_pagination_url": category_pagination_url,
                     "last_error_at": datetime.now().isoformat(),
                 }
@@ -1703,7 +1722,10 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
             f"products saved/updated: {products_saved}, alerts: {alerts_sent}, "
             f"unique ASINs seen this run: {len(seen_asins)}"
         )
-        record_event(BOT_ID, search_index, search_url, kind="finish", status=final_state["end_reason"])
+        record_event(
+            BOT_ID, search_index, search_url, kind="finish", status=final_state["end_reason"],
+            next_page=final_state.get("next_page"), failure_reason=final_state.get("failure_reason"),
+        )
         print(f"Search timing {BOT_ID}/{search_index}: {timings.summary()}")
         return pages_scanned, products_saved, alerts_sent
 

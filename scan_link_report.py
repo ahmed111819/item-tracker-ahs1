@@ -54,7 +54,8 @@ def new_page_metrics():
 
 def summarize(directory):
     links = {}
-    for path in sorted(directory.glob("bot*.jsonl")):
+    event_files = [*directory.glob("bot*.jsonl"), *directory.glob("fast-test-bot*.jsonl")]
+    for path in sorted(event_files):
         for line in path.read_text(encoding="utf-8").splitlines():
             try:
                 event = json.loads(line)
@@ -64,13 +65,14 @@ def summarize(directory):
             row = links.setdefault(key, dict(
                 pages={}, found={kind: set() for kind in OFFER_KINDS},
                 products=set(), unknown=set(), sent=dict.fromkeys(ALERT_KINDS, 0),
-                status="not_started", elapsed_seconds=0, start=None,
+                status="not_started", elapsed_seconds=0, start=None, next_page=None, failure_reason=None,
             ))
             kind = event["kind"]
             if kind == "start":
                 row.update(status="in_progress", start=event["at"])
             elif kind == "finish":
-                row["status"] = event["status"]
+                row.update(status=event["status"], next_page=event.get("next_page"),
+                           failure_reason=event.get("failure_reason"))
             elif kind == "page":
                 page = event["page"]
                 row["pages"][page] = row["pages"].get(page, False) or event["success"]
@@ -91,7 +93,8 @@ def summarize(directory):
                    **{f"found_{kind}": len(row["found"][kind]) for kind in OFFER_KINDS},
                    **{f"sent_{kind}": row["sent"][kind] for kind in ALERT_KINDS},
                    unrecognized_products=len(row["unknown"]),
-                   last_attempt_seconds=row["elapsed_seconds"])
+                   last_attempt_seconds=row["elapsed_seconds"],
+                   next_page=row["next_page"], failure_reason=row["failure_reason"])
 
 
 def render_report(directory, output):
@@ -99,7 +102,7 @@ def render_report(directory, output):
     output.mkdir(parents=True, exist_ok=True)
     fields = ["bot", "link_number", "url", "status", "pages_opened", "pages_failed",
               "unique_products", *(f"found_{k}" for k in OFFER_KINDS),
-              *(f"sent_{k}" for k in ALERT_KINDS), "unrecognized_products", "last_attempt_seconds"]
+              *(f"sent_{k}" for k in ALERT_KINDS), "unrecognized_products", "last_attempt_seconds", "next_page", "failure_reason"]
     with (output / "scan-links.csv").open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()

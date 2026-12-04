@@ -275,6 +275,27 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(states[BASE_URL]["completed"])
                 self.assertTrue(states[other]["completed"])
 
+    async def test_repeated_guessed_page_switches_to_confirmed_next_without_retry_round(self):
+        for bot in (1, 2, 3):
+            calls = []
+
+            async def fetch(context, url, number, index, **options):
+                override = options.get("page_url_override")
+                calls.append((number, override))
+                asin = "2" if number == 3 and not override else str(number)
+                result = page(number, asin=asin, end=number == 5)
+                result["next_href"] += "&source=next"
+                return result
+
+            scan, states, processed = search_loop(bot, fetch)
+            result = await scan(None, BASE_URL, 1)
+            self.assertEqual(result[0], 5)
+            self.assertEqual(processed, [1, 2, 3, 4, 5])
+            self.assertIn((3, None), calls)
+            for number in (3, 4, 5):
+                self.assertIn((number, f"{BASE_URL}&page={number}&source=next"), calls)
+            self.assertTrue(states[BASE_URL]["completed"])
+
     async def test_deferred_search_resumes_from_failed_page_and_scans_the_tail(self):
         for bot in (1, 2, 3):
             attempted = []
