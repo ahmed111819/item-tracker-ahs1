@@ -43,9 +43,10 @@ async def run_probe(args):
             try:
                 context = await browser.new_context(locale="ar-SA", timezone_id="Asia/Riyadh")
                 page = await context.new_page()
-                start = await page.goto(page_url(args.url, 1), wait_until="domcontentloaded", timeout=30000)
+                start = await page.goto("https://www.amazon.sa/", wait_until="domcontentloaded", timeout=30000)
                 if start is None or not start.ok:
-                    raise RuntimeError(f"Search window returned HTTP {start.status if start else '?'}")
+                    raise RuntimeError(f"Amazon home returned HTTP {start.status if start else '?'}")
+                print(f"Amazon home: HTTP {start.status}", flush=True)
                 started = perf_counter()
                 seen = set()
                 for number in range(1, args.pages + 1):
