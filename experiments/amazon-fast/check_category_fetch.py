@@ -7,17 +7,16 @@ from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Error, async_playwright
 
-from fast_search_fetch import fetch_search_page
+from fast_search_fetch import CATEGORY_NODES, fetch_search_page
 
 
-CATEGORY_NODES = ("16966424031", "16966426031", "16966428031")
 CARD_SELECTOR = '[data-component-type="s-search-result"][data-asin]'
 
 
 async def compare_categories(context, search_page):
     navigation = await context.new_page()
     all_match = True
-    for node in CATEGORY_NODES:
+    for node in sorted(CATEGORY_NODES):
         previous = None
         url = f"https://www.amazon.sa/b?node={node}"
         for number in (1, 2):
@@ -45,7 +44,7 @@ async def compare_categories(context, search_page):
 
                 phase = "fetch"
                 started = perf_counter()
-                snapshot = await fetch_search_page(search_page, url, category_nodes=CATEGORY_NODES)
+                snapshot = await fetch_search_page(search_page, url)
                 fast_seconds = perf_counter() - started
                 if not snapshot or snapshot["status"] != 200:
                     status = snapshot["status"] if snapshot else "unsupported"

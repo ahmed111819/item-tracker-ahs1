@@ -37,7 +37,7 @@ async def check():
             async def route(request):
                 if request.request.url.endswith("page=3"):
                     await request.fulfill(status=503, body="Unavailable")
-                elif request.request.url.endswith("page=2"):
+                elif request.request.url.endswith(("page=2", "node=16966424031")):
                     await request.fulfill(status=200, content_type="text/html; charset=utf-8", body=RESULTS)
                 else:
                     await request.fulfill(status=200, content_type="text/html", body="<html></html>")
@@ -63,11 +63,10 @@ async def check():
                 assert localized["cards"] == snapshot["cards"]
             failed = await fetch_search_page(page, "https://www.amazon.sa/s?page=3")
             assert failed["status"] == 503 and not failed["cards"]
-            category_nodes = ("16966424031",)
-            category_url = "https://www.amazon.sa/b?node=16966424031&page=2"
-            category = await fetch_search_page(page, category_url, category_nodes=category_nodes)
+            category_url = "https://www.amazon.sa/b?node=16966424031"
+            category = await fetch_search_page(page, category_url)
             assert category["cards"] == snapshot["cards"]
-            assert await fetch_search_page(page, category_url) is None
+            assert await fetch_search_page(page, category_url + "&page=2") is None
             assert await fetch_search_page(page, "https://www.amazon.sa/b/?node=123") is None
             assert await fetch_search_page(page, "https://www.amazon.sa/dp/B000000001") is None
         finally:

@@ -26,7 +26,7 @@ from postgres_storage import (
 from datetime import datetime
 from urllib.parse import urljoin
 from playwright.async_api import async_playwright
-from fast_search_fetch import fetch_search_page
+from fast_search_fetch import fetch_search_page, is_category_entry, is_search_results_url
 from fast_telegram_queue import enqueue
 from telegram_product_buttons import product_keyboard
 from deal_offer_rules import (
@@ -1491,20 +1491,31 @@ async def scan_one_search(context, search_url, search_index, fast_page=None):
     previous_next_url = None
     fast_options = {"fast_page": fast_page} if fast_page is not None else {}
 
+    category_entry = is_category_entry(search_url)
+    category_pagination_url = None
+
+    def page_override(number):
+        if number == page_number and previous_next_url:
+            return previous_next_url
+        if category_pagination_url:
+            return build_page_url(category_pagination_url, number)
+        return None
+
     while page_number <= MAX_PAGES_PER_SEARCH:
+        batch_size = 1 if category_entry and not category_pagination_url else PAGE_WORKERS_PER_SEARCH
         batch_end = min(
-            page_number + PAGE_WORKERS_PER_SEARCH - 1,
+            page_number + batch_size - 1,
             MAX_PAGES_PER_SEARCH,
         )
         batch_pages = list(range(page_number, batch_end + 1))
         print(
             f"Search {search_index}: scanning pages {page_number}-{batch_end} "
-            f"with up to {PAGE_WORKERS_PER_SEARCH} page workers."
+            f"with up to {batch_size} page workers."
         )
         batch_results = await asyncio.gather(
             *[
                 scan_one_page(context, search_url, number, search_index,
-                              page_url_override=previous_next_url if number == page_number else None,
+                              page_url_override=page_override(number),
                               **fast_options)
                 for number in batch_pages
             ],
@@ -1557,6 +1568,9 @@ async def scan_one_search(context, search_url, search_index, fast_page=None):
                 )
             seen_asins.update(result.get("asins", set()))
             previous_next_url = next_page_url(search_url, result.get("next_href"), number + 1)
+            if (category_entry and not category_pagination_url and previous_next_url
+                    and is_search_results_url(previous_next_url)):
+                category_pagination_url = previous_next_url
             if repeated_pages.observe(listing_asins):
                 tracking_data["scan_state"][search_url] = {
                     "next_page": number,

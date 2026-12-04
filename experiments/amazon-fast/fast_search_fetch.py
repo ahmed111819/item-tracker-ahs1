@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 SEARCH_PATH = re.compile(r"/(?:-/(?:ar|en)/)?s/?")
 CATEGORY_PATH = re.compile(r"/(?:-/(?:ar|en)/)?b/?")
+CATEGORY_NODES = frozenset(("16966424031", "16966426031", "16966428031"))
 
 
 _FETCH_SEARCH = r"""
@@ -76,7 +77,23 @@ async url => {
 """
 
 
-async def fetch_search_page(page, url, *, category_nodes=()):
+def is_category_entry(url):
+    target = urlsplit(url)
+    query = parse_qs(target.query)
+    nodes = query.get("node", [])
+    return bool(
+        target.scheme == "https" and target.hostname == "www.amazon.sa"
+        and CATEGORY_PATH.fullmatch(target.path)
+        and len(nodes) == 1 and nodes[0] in CATEGORY_NODES
+        and query.get("page", ["1"]) == ["1"]
+    )
+
+
+def is_search_results_url(url):
+    return SEARCH_PATH.fullmatch(urlsplit(url).path) is not None
+
+
+async def fetch_search_page(page, url):
     """Return a page snapshot, or None when the URL needs regular navigation."""
     target = urlsplit(url)
     origin = urlsplit(page.url)
@@ -84,8 +101,6 @@ async def fetch_search_page(page, url, *, category_nodes=()):
         return None
     if target.scheme != "https" or target.hostname != "www.amazon.sa":
         return None
-    if not SEARCH_PATH.fullmatch(target.path):
-        nodes = parse_qs(target.query).get("node", [])
-        if not (CATEGORY_PATH.fullmatch(target.path) and len(nodes) == 1 and nodes[0] in category_nodes):
-            return None
+    if not is_search_results_url(url) and not is_category_entry(url):
+        return None
     return await page.evaluate(_FETCH_SEARCH, url)

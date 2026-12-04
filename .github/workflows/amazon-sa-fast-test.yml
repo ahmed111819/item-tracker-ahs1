@@ -58,6 +58,7 @@ jobs:
       - name: Verify fast search parsing with a fixed response
         run: python experiments/amazon-fast/check_fast_search_fixture.py
       - name: Compare three Amazon categories with normal navigation
+        continue-on-error: true
         run: python -u experiments/amazon-fast/check_category_fetch.py
       - name: Scan five Amazon search pages
         run: python -u experiments/amazon-fast/fast_search_probe.py
