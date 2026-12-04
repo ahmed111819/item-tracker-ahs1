@@ -1,0 +1,82 @@
+"""Fetch Amazon search documents from an existing Amazon browser page."""
+
+from urllib.parse import urlsplit
+
+
+_FETCH_SEARCH = r"""
+async url => {
+    const response = await fetch(url, {signal: AbortSignal.timeout(20000)});
+    const result = {
+        status: response.status, url: response.url, title: '', body: '',
+        count_text: '', cards: [], next_href: '', next_exists: false,
+        next_disabled: false, next_state: 'unknown',
+    };
+    if (response.status !== 200) return result;
+
+    // Template contents are inert. This reads the returned markup without
+    // navigating or loading the scripts, images, and media in each result.
+    const template = document.createElement('template');
+    template.innerHTML = await response.text();
+    const root = template.content;
+    root.querySelectorAll('script, style, noscript, template').forEach(node => node.remove());
+    const read = node => (node?.textContent || '').replace(/\s+/g, ' ').trim();
+    result.title = read(root.querySelector('title'));
+    result.count_text = read(root.querySelector('.s-result-count, [data-component-type="s-result-info-bar"]'));
+
+    const next = root.querySelector('.s-pagination-next');
+    if (next) {
+        result.next_exists = true;
+        result.next_disabled = next.classList.contains('s-pagination-disabled')
+            || next.getAttribute('aria-disabled') === 'true' || next.disabled === true;
+        result.next_href = next.getAttribute('href') || '';
+        result.next_state = result.next_disabled ? 'disabled' : (result.next_href ? 'enabled' : 'unknown');
+    }
+    const cards = Array.from(root.querySelectorAll('[data-component-type="s-search-result"]'));
+    result.cards = cards.map(card => {
+        const currentOffer = card.querySelector('[data-cy="price-recipe"]') || card;
+        const otherOffers = Array.from(card.querySelectorAll('[data-cy="multi-offer-display"]'));
+        const nowOffers = otherOffers.filter(offer => /أمازون ناو|Amazon Now/i.test(read(offer)));
+        const extractPrices = offer => ({
+            price_text: read(offer.querySelector(
+                '.a-price:not([data-a-strike="true"]):not(.a-text-price) .a-offscreen')),
+            reference_price_text: read(offer.querySelector(
+                '[data-a-strike="true"] .a-offscreen, .a-text-price .a-offscreen')),
+        });
+        const amazonNow = nowOffers.map(offer => ({ ...extractPrices(offer), text: read(offer) }));
+        // The normal scanner classifies the regular offer. An Amazon Now
+        // price or shipping threshold must not leak into that classification.
+        nowOffers.forEach(offer => offer.remove());
+        const title = card.querySelector('h2, [data-cy="title-recipe"], .a-size-base-plus, .a-size-medium');
+        const image = card.querySelector('img.s-image') || card.querySelector('img');
+        let imageUrl = image && ['data-old-hires', 'src', 'data-src']
+            .map(attribute => image.getAttribute(attribute))
+            .find(value => value && /^https?:\/\//i.test(value));
+        if (!imageUrl && image) {
+            try {
+                imageUrl = Object.keys(JSON.parse(image.getAttribute('data-a-dynamic-image') || '{}'))
+                    .find(value => /^https?:\/\//i.test(value));
+            } catch (_) {}
+        }
+        return {
+            asin: card.getAttribute('data-asin'), title: read(title), text: read(card),
+            ...extractPrices(currentOffer), image_url: imageUrl || null, amazon_now: amazonNow,
+            promotion_links: Array.from(card.querySelectorAll('a[href*="/promotion/psp/"]'), link => ({
+                url: new URL(link.getAttribute('href'), response.url).href, label: read(link),
+            })),
+        };
+    });
+    if (!result.cards.some(card => card.asin)) result.body = read(root).slice(0, 5000);
+    return result;
+}
+"""
+
+
+async def fetch_search_page(page, url):
+    """Return a page snapshot, or None when the URL needs regular navigation."""
+    target = urlsplit(url)
+    origin = urlsplit(page.url)
+    if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
+        return None
+    if target.scheme != "https" or target.hostname != "www.amazon.sa" or target.path.rstrip("/") != "/s":
+        return None
+    return await page.evaluate(_FETCH_SEARCH, url)

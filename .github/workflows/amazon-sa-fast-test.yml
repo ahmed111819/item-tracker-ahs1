@@ -1,0 +1,325 @@
+name: Amazon.sa fast scanners (test)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/amazon-sa-fast-test.yml'
+      - 'experiments/amazon-fast/**'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Probe exports a sample CSV. Full uses the isolated test services.'
+        type: choice
+        options: [probe, full]
+        default: probe
+        required: true
+      continuous:
+        description: "Repeat: run all three bots, rest 10 minutes after completion, then start again"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: amazon-sa-deal-scanners-fast-test
+  cancel-in-progress: false
+
+
+env:
+  PYTHONPATH: ${{ github.workspace }}
+
+jobs:
+  probe:
+    if: github.event_name == 'push' || inputs.mode == 'probe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test scanner rules
+        run: |
+          python -m py_compile experiments/amazon-fast/*.py
+          python -m unittest discover -s tests -v
+      - name: Install Chromium runner
+        run: |
+          python -m pip install "playwright>=1.52,<2"
+          python -m playwright install --with-deps chromium
+      - name: Verify fast search parsing with a fixed response
+        run: python experiments/amazon-fast/check_fast_search_fixture.py
+      - name: Scan five Amazon search pages
+        run: python -u experiments/amazon-fast/fast_search_probe.py
+      - name: Upload sample product CSV
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: amazon-fast-search-probe
+          path: fast-search-probe.csv
+          if-no-files-found: ignore
+
+  scan:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.AMAZON_FAST_TEST_TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.AMAZON_FAST_TEST_TELEGRAM_CHAT_ID }}
+      TELEGRAM_MESSAGE_THREAD_ID: ${{ vars.AMAZON_FAST_TEST_TELEGRAM_THREAD_ID }}
+      DATABASE_URL: ${{ secrets.AMAZON_FAST_TEST_DATABASE_URL }}
+      STORAGE_BACKEND: postgres
+      CONTINUOUS_MODE: "false"
+      SCAN_REPORT_DIR: ${{ github.workspace }}/scan-report-events
+      UNKNOWN_OFFERS_DIR: ${{ github.workspace }}/unknown-offers
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout_scan
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check isolated test configuration
+        env:
+          ORACLE_TUNNEL_PRIVATE_KEY: ${{ secrets.AMAZON_FAST_TEST_ORACLE_TUNNEL_PRIVATE_KEY }}
+        run: |
+          for key in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID DATABASE_URL ORACLE_TUNNEL_PRIVATE_KEY; do
+            if [ -z "${!key}" ]; then
+              echo "Missing AMAZON_FAST_TEST_$key"
+              exit 1
+            fi
+          done
+          if ! [[ "$TELEGRAM_MESSAGE_THREAD_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Set AMAZON_FAST_TEST_TELEGRAM_THREAD_ID to the test Telegram topic ID."
+            exit 1
+          fi
+      - name: Verify deal classification rules
+        run: python -m unittest discover -s tests -v
+      - name: Open restricted SSH tunnel to Oracle PostgreSQL
+        env:
+          ORACLE_TUNNEL_PRIVATE_KEY: ${{ secrets.AMAZON_FAST_TEST_ORACLE_TUNNEL_PRIVATE_KEY }}
+        run: |
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$ORACLE_TUNNEL_PRIVATE_KEY" > "$HOME/.ssh/oracle_pg_key"
+          chmod 600 "$HOME/.ssh/oracle_pg_key"
+          printf '%s %s %s\n' "84.13.143.171" "ssh-ed25519" "AAAAC3NzaC1lZDI1NTE5AAAAIJxRb/5/4wQhsBq5BS8lRPEQNsvS0cAqM52Y7f/fFW8S" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          python -u ssh_tunnel.py start
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip -r requirements.txt
+      - name: Verify Oracle PostgreSQL before launching scanners
+        run: |
+          if ! python -c 'from postgres_storage import check_database_ready; check_database_ready()'; then
+            python ssh_tunnel.py status || true
+            exit 1
+          fi
+      - name: Run all three bots concurrently
+        id: scan_bots
+        env:
+          POSTGRES_REUSE_CONNECTIONS: "true"
+        shell: bash
+        run: |
+          python -u telegram_callbacks.py > "$RUNNER_TEMP/telegram_callbacks.log" 2>&1 &
+          callback_pid=$!
+          promotion_pid=
+          stop_promotion_reader() {
+            if [ -n "$promotion_pid" ]; then
+              touch "$SCAN_REPORT_DIR/promotion-page-results/stop"
+              wait "$promotion_pid" || true
+              cat "$RUNNER_TEMP/promotion_reader.log" || true
+              promotion_pid=
+            fi
+          }
+          cleanup() {
+            stop_promotion_reader
+            if kill -0 "$callback_pid" 2>/dev/null; then
+              kill "$callback_pid" 2>/dev/null || true
+            fi
+            wait "$callback_pid" 2>/dev/null || true
+            cat "$RUNNER_TEMP/telegram_callbacks.log" || true
+          }
+          trap cleanup EXIT
+
+          sleep 2
+          if ! kill -0 "$callback_pid" 2>/dev/null; then
+            cat "$RUNNER_TEMP/telegram_callbacks.log"
+            exit 1
+          fi
+
+          sudo tee /etc/apt/apt.conf.d/80-github-actions-retries >/dev/null <<'EOF'
+          Acquire::Retries "5";
+          Acquire::http::Timeout "30";
+          Acquire::https::Timeout "30";
+          EOF
+          python -m playwright install --with-deps chromium
+          mkdir -p "$SCAN_REPORT_DIR/promotion-page-results"
+          python -u promotion_digest.py --watch "$SCAN_REPORT_DIR" > "$RUNNER_TEMP/promotion_reader.log" 2>&1 &
+          promotion_pid=$!
+
+          run_bot() {
+            local script="$1"
+            local attempt=1
+            while [ "$attempt" -le 3 ]; do
+              echo "Starting $script (attempt $attempt/3)"
+              if python -u "$script"; then
+                return 0
+              else
+                status=$?
+              fi
+              echo "$script exited with status $status"
+              if [ "$attempt" -eq 3 ]; then
+                return "$status"
+              fi
+              attempt=$((attempt + 1))
+              sleep 20
+            done
+          }
+
+          run_bot experiments/amazon-fast/scanner_amazon_sa_bot1.py &
+          bot1_pid=$!
+          run_bot experiments/amazon-fast/scanner_amazon_sa_bot2.py &
+          bot2_pid=$!
+          run_bot experiments/amazon-fast/scanner_amazon_sa_bot3.py &
+          bot3_pid=$!
+
+          status=0
+          wait "$bot1_pid" || status=1
+          wait "$bot2_pid" || status=1
+          wait "$bot3_pid" || status=1
+          touch "$SCAN_REPORT_DIR/promotion-page-results/stop"
+
+          callback_was_running=0
+          callback_status=0
+          if kill -0 "$callback_pid" 2>/dev/null; then
+            callback_was_running=1
+            kill "$callback_pid" 2>/dev/null || true
+          fi
+          wait "$callback_pid" 2>/dev/null || callback_status=$?
+          if [ "$callback_was_running" -eq 0 ] && [ "$callback_status" -ne 0 ]; then
+            echo "Telegram callback listener exited unexpectedly."
+            status=1
+          fi
+          cat "$RUNNER_TEMP/telegram_callbacks.log"
+          python -u telegram_callbacks.py --cleanup-released || status=1
+          stop_promotion_reader
+          trap - EXIT
+          exit "$status"
+      - name: Summarize scanner links
+        id: scan_report
+        if: ${{ always() && steps.checkout_scan.outcome == 'success' }}
+        run: python scan_link_report.py scan-report-events scan-report
+      - name: Upload scanner link report
+        if: ${{ always() && steps.scan_report.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-link-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: scan-report/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Save unrecognized offer samples for review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unrecognized-offers-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ github.workspace }}/unknown-offers/*.jsonl
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Send Telegram promotion digest
+        if: ${{ !cancelled() && (steps.scan_bots.outcome == 'success' || steps.scan_bots.outcome == 'failure') }}
+        timeout-minutes: 7
+        env:
+          SCAN_OUTCOME: ${{ steps.scan_bots.outcome }}
+          GREEN_DEALS_DB_PASSWORD: ${{ secrets.AMAZON_FAST_TEST_GREEN_DEALS_DB_PASSWORD }}
+        run: python promotion_digest.py scan-report-events
+      - name: Close SSH tunnel and remove key
+        if: always()
+        run: |
+          python ssh_tunnel.py stop
+          if [ -s "$RUNNER_TEMP/oracle_pg_tunnel.log" ]; then
+            cat "$RUNNER_TEMP/oracle_pg_tunnel.log"
+          fi
+          ssh -S "$RUNNER_TEMP/oracle_pg_tunnel.sock" -O exit coupon-tunnel@84.13.143.171 2>/dev/null || true
+          rm -f "$HOME/.ssh/oracle_pg_key" "$HOME/.ssh/known_hosts" "$RUNNER_TEMP/oracle_pg_tunnel.sock"
+
+  start_next_run:
+    needs: scan
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'full' && inputs.continuous && needs.scan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.AMAZON_FAST_TEST_TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.AMAZON_FAST_TEST_TELEGRAM_CHAT_ID }}
+      DATABASE_URL: ${{ secrets.AMAZON_FAST_TEST_DATABASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Open restricted SSH tunnel to Oracle PostgreSQL
+        env:
+          ORACLE_TUNNEL_PRIVATE_KEY: ${{ secrets.AMAZON_FAST_TEST_ORACLE_TUNNEL_PRIVATE_KEY }}
+        run: |
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$ORACLE_TUNNEL_PRIVATE_KEY" > "$HOME/.ssh/oracle_pg_key"
+          chmod 600 "$HOME/.ssh/oracle_pg_key"
+          printf '%s %s %s\n' "84.13.143.171" "ssh-ed25519" "AAAAC3NzaC1lZDI1NTE5AAAAIJxRb/5/4wQhsBq5BS8lRPEQNsvS0cAqM52Y7f/fFW8S" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          python -u ssh_tunnel.py start
+      - name: Install callback listener dependencies
+        run: python -m pip install "requests>=2.32,<3" "psycopg[binary]>=3.2,<4"
+      - name: Mark the start of the 10-minute rest
+        id: rest_start
+        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - name: Listen for button presses during the 10-minute rest
+        shell: bash
+        run: |
+          python -u telegram_callbacks.py > "$RUNNER_TEMP/telegram_rest_callbacks.log" 2>&1 &
+          listener_pid=$!
+          cleanup() {
+            if kill -0 "$listener_pid" 2>/dev/null; then
+              kill "$listener_pid" 2>/dev/null || true
+            fi
+            wait "$listener_pid" 2>/dev/null || true
+            cat "$RUNNER_TEMP/telegram_rest_callbacks.log" || true
+          }
+          trap cleanup EXIT
+
+          sleep 2
+          if ! kill -0 "$listener_pid" 2>/dev/null; then
+            cat "$RUNNER_TEMP/telegram_rest_callbacks.log"
+            exit 1
+          fi
+
+          end_epoch=$((${{ steps.rest_start.outputs.epoch }} + 600))
+          while true; do
+            now_epoch=$(date +%s)
+            remaining=$((end_epoch - now_epoch))
+            if [ "$remaining" -le 0 ]; then
+              break
+            fi
+            if ! kill -0 "$listener_pid" 2>/dev/null; then
+              echo "Telegram callback listener exited unexpectedly."
+              cat "$RUNNER_TEMP/telegram_rest_callbacks.log"
+              exit 1
+            fi
+            sleep "$remaining"
+          done
+
+          kill "$listener_pid" 2>/dev/null || true
+          wait "$listener_pid" 2>/dev/null || true
+          cat "$RUNNER_TEMP/telegram_rest_callbacks.log"
+          trap - EXIT
+      - name: Queue the next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run amazon-sa-fast-test.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f mode=full -f continuous=true
+      - name: Close SSH tunnel and remove key
+        if: always()
+        run: |
+          python ssh_tunnel.py stop
+          ssh -S "$RUNNER_TEMP/oracle_pg_tunnel.sock" -O exit coupon-tunnel@84.13.143.171 2>/dev/null || true
+          rm -f "$HOME/.ssh/oracle_pg_key" "$HOME/.ssh/known_hosts" "$RUNNER_TEMP/oracle_pg_tunnel.sock"
