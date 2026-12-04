@@ -32,7 +32,8 @@ from fast_telegram_queue import enqueue
 from search_assignment import assigned_search_urls
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
 from search_retry_rounds import (
-    MAX_SEARCH_ATTEMPTS, mark_scan_phase, retry_unfinished_searches, wait_for_first_passes,
+    ACCESS_DENIED, ACCESS_PAUSED, MAX_SEARCH_ATTEMPTS, AccessDenials,
+    mark_scan_phase, retry_unfinished_searches, wait_for_first_passes,
 )
 from telegram_product_buttons import product_keyboard
 from deal_offer_rules import (
@@ -492,6 +493,7 @@ tracking_data = backend_state if STORAGE_BACKEND == "postgres" else load_trackin
 del backend_state
 ACTIVE_PRODUCT_BLOCKS = load_product_blocks() if STORAGE_BACKEND == "postgres" else {}
 PRODUCT_BLOCK_LOOKUP = ProductBlockLookup()
+AMAZON_ACCESS = AccessDenials()
 
 # Offers observed during this run. These sets are used to clear old alert
 # signatures only after every configured search has completed successfully.
@@ -1234,6 +1236,10 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
 
             try:
                 async with PAGE_SEMAPHORE if PAGE_SEMAPHORE is not None else nullcontext():
+                    stop_reason = AMAZON_ACCESS.stop_reason(search_url)
+                    if stop_reason:
+                        reason = "HTTP 403" if stop_reason == ACCESS_DENIED else "Amazon access paused for this run"
+                        return {**empty_result(success=False), "failure_reason": reason, "end_reason": stop_reason}
                     with timings.measure("fetch") if timings is not None else nullcontext():
                         load_started = time.monotonic()
                         fetched = None
@@ -1328,6 +1334,13 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
                         print("Product cards:", count)
                         print("Next button:", next_state)
 
+                        if status == 403:
+                            AMAZON_ACCESS.record(search_url)
+                            return {
+                                **empty_result(success=False), "failure_reason": "HTTP 403",
+                                "end_reason": ACCESS_DENIED,
+                            }
+
                         body_lower = body_text.lower()
                         is_amazon_error = (
                             "نعتذر" in body_text
@@ -1336,7 +1349,7 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
                             or "captcha" in body_lower
                             or "automated access" in body_lower
                             or "request was throttled" in body_lower
-                            or status in {403, 408, 425, 429, 503}
+                            or status in {408, 425, 429, 503}
                             or (status is not None and status >= 500)
                         )
 
@@ -1617,18 +1630,21 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
             if failed_page:
                 reason = (type(result).__name__ if isinstance(result, Exception)
                           else result.get("failure_reason", "unconfirmed page"))
+                end_reason = result.get("end_reason", "failed") if isinstance(result, dict) else "failed"
                 final_state = {
                     "next_page": number,
                     "total_pages": reported_total_pages,
                     "completed": False,
-                    "end_reason": "failed",
+                    "end_reason": end_reason,
                     "failure_reason": reason,
                     "deferred_next_url": previous_next_url,
                     "follow_next_links": follow_next_links,
                     "last_error_at": datetime.now().isoformat(),
                 }
                 report_page(search_index, search_url, number, {}, new_page_metrics())
-                if attempt < MAX_SEARCH_ATTEMPTS:
+                if end_reason in {ACCESS_DENIED, ACCESS_PAUSED}:
+                    print(f"{BOT_ID} search {search_index}: stopping at page {number} ({reason}).")
+                elif attempt < MAX_SEARCH_ATTEMPTS:
                     print(f"Search {search_index}: deferring page {number} ({reason}) to a later pass.")
                 else:
                     print(f"Search {search_index}: page {number} still unconfirmed ({reason}); link retry limit reached.")
@@ -1787,30 +1803,33 @@ async def scan_all_searches():
         total_products = 0
         total_alerts = 0
 
+        global PAGE_SEMAPHORE, PRODUCT_SEMAPHORE, PRODUCT_BLOCK_LOOKUP, AMAZON_ACCESS
+        AMAZON_ACCESS = AccessDenials()
+
         try:
             fast_page = None
-            print("Opening Amazon home...")
-            home_page = await context.new_page()
+            if not AMAZON_ACCESS.stopped():
+                print("Opening Amazon home...")
+                home_page = await context.new_page()
 
-            try:
-                home_response = await home_page.goto(
-                    HOME_URL,
-                    wait_until="domcontentloaded",
-                    timeout=60000,
-                )
-                print(
-                    "Home status:",
-                    home_response.status if home_response else None,
-                )
-                if os.environ.get("AMAZON_FAST_FETCH", "true").lower() == "true" and home_response and home_response.ok:
-                    fast_page = home_page
-            finally:
-                if fast_page is None:
-                    await home_page.close()
+                try:
+                    home_response = await home_page.goto(
+                        HOME_URL,
+                        wait_until="domcontentloaded",
+                        timeout=60000,
+                    )
+                    print(
+                        "Home status:",
+                        home_response.status if home_response else None,
+                    )
+                    if os.environ.get("AMAZON_FAST_FETCH", "true").lower() == "true" and home_response and home_response.ok:
+                        fast_page = home_page
+                finally:
+                    if fast_page is None:
+                        await home_page.close()
 
             # Keep a bounded pool of searches so page-1 requests from all
             # URLs do not queue ahead of later pages from active searches.
-            global PAGE_SEMAPHORE, PRODUCT_SEMAPHORE, PRODUCT_BLOCK_LOOKUP
             PRODUCT_BLOCK_LOOKUP = ProductBlockLookup()
             PAGE_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_PAGES)
             PRODUCT_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_PRODUCTS)
@@ -1907,9 +1926,9 @@ async def scan_all_searches():
                 mark_scan_phase(BOT_ID, "started")
                 await run_round(jobs, 1)
                 mark_scan_phase(BOT_ID, "ready")
-                if any(is_deferred(job) for job in jobs):
-                    await wait_for_first_passes()
-                    await retry_unfinished_searches(jobs, is_deferred, run_round)
+                if not AMAZON_ACCESS.stopped() and any(is_deferred(job) for job in jobs):
+                    await wait_for_first_passes(access_denials=AMAZON_ACCESS)
+                    await retry_unfinished_searches(jobs, is_deferred, run_round, access_denials=AMAZON_ACCESS)
                 print(f"{BOT_ID}: {product_pool.spooled_pages} page snapshots used temporary disk storage.")
             for search_index, result in enumerate(search_results, start=1):
                 if isinstance(result, Exception):
@@ -1971,6 +1990,9 @@ async def scan_all_searches():
             else:
                 print("Incomplete scan; preserving all previous alert history.")
 
+            if total_pages == 0 and AMAZON_ACCESS.stopped():
+                raise RuntimeError("Amazon denied access before any pages could be confirmed; previous checkpoint retained.")
+
             # Final flush keeps the latest local checkpoint even if the scan failed partially.
             save_tracking(force=True)
             if STORAGE_BACKEND == "postgres":
@@ -1978,9 +2000,7 @@ async def scan_all_searches():
             else:
                 print("Tracking file:", TRACKING_FILE)
             if total_pages == 0:
-                raise RuntimeError(
-                    "No Amazon pages were successfully scanned; treating this run as failed."
-                )
+                raise RuntimeError("No Amazon pages were successfully scanned; treating this run as failed.")
             print("=" * 60)
 
         finally:

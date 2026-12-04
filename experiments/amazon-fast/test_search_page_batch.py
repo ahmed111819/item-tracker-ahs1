@@ -15,7 +15,10 @@ from unittest.mock import patch
 from fast_product_blocks import ProductBlockLookup
 from fast_search_fetch import is_category_entry, is_search_results_url
 from scan_pagination import RepeatedPages, next_page_url
-from search_retry_rounds import MAX_SEARCH_ATTEMPTS, mark_scan_phase, retry_unfinished_searches, wait_for_first_passes
+from search_retry_rounds import (
+    ACCESS_DENIED, ACCESS_PAUSED, MAX_SEARCH_ATTEMPTS, AccessDenials,
+    mark_scan_phase, retry_unfinished_searches, wait_for_first_passes,
+)
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
 
 
@@ -44,7 +47,8 @@ def search_loop(bot, fetch, process=None):
         print=lambda *a, **k: None, BOT_ID=f"test-{bot}", is_category_entry=is_category_entry,
         is_search_results_url=is_search_results_url, page_tasks=page_tasks, finish_page=finish_page,
         report_page=lambda *a, **k: None, new_page_metrics=lambda: {},
-        SearchTiming=SearchTiming, MAX_SEARCH_ATTEMPTS=MAX_SEARCH_ATTEMPTS, PAGE_WORKERS_PER_SEARCH=8, MAX_PAGES_PER_SEARCH=200,
+        SearchTiming=SearchTiming, ACCESS_DENIED=ACCESS_DENIED, ACCESS_PAUSED=ACCESS_PAUSED,
+        MAX_SEARCH_ATTEMPTS=MAX_SEARCH_ATTEMPTS, PAGE_WORKERS_PER_SEARCH=8, MAX_PAGES_PER_SEARCH=200,
     )
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "search_loop", "exec"), namespace)
     async def scan(*args, product_pool=None, **kwargs):
@@ -188,7 +192,7 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
             timing = SearchTiming()
             namespace = dict(
                 asyncio=SimpleNamespace(sleep=pause), time=SimpleNamespace(monotonic=monotonic),
-                nullcontext=nullcontext, PAGE_SEMAPHORE=asyncio.Semaphore(1),
+                nullcontext=nullcontext, PAGE_SEMAPHORE=asyncio.Semaphore(1), AMAZON_ACCESS=AccessDenials(),
                 MAX_ATTEMPTS_PER_PAGE=2, RETRY_DELAYS_SECONDS=[30],
                 fetch_search_page=fetch, confirms_no_results=confirms_no_results,
                 print=lambda *a, **k: None,
@@ -306,7 +310,7 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(options["attempt_limit"], 1)
                 attempted.append((number, options.get("page_url_override")))
                 if failing and number == 3:
-                    return {"success": False, "failure_reason": "HTTP 403"}
+                    return {"success": False, "failure_reason": "HTTP 503"}
                 return page(number, end=number == 5)
 
             scan, states, processed = search_loop(bot, fetch)
@@ -367,6 +371,70 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                     if not waiting.done():
                         waiting.cancel()
                         await asyncio.gather(waiting, return_exceptions=True)
+
+    async def test_explicit_403_refuses_more_requests_for_the_same_link(self):
+        for bot in (1, 2, 3):
+            calls = []
+
+            async def fetch(fast_page, url):
+                calls.append(url)
+                return {
+                    "status": 403, "url": url, "title": "", "body": "", "cards": [],
+                    "next_state": "unknown", "next_href": "", "next_disabled": False, "next_exists": False,
+                }
+
+            source = ast.parse((HERE / f"scanner_amazon_sa_bot{bot}.py").read_text(encoding="utf-8"))
+            func = next(node for node in source.body if getattr(node, "name", None) == "_scan_one_page")
+            namespace = dict(
+                time=SimpleNamespace(monotonic=monotonic), nullcontext=nullcontext,
+                PAGE_SEMAPHORE=asyncio.Semaphore(1), AMAZON_ACCESS=AccessDenials(),
+                ACCESS_DENIED=ACCESS_DENIED, MAX_ATTEMPTS_PER_PAGE=4,
+                fetch_search_page=fetch, print=lambda *a, **k: None,
+            )
+            exec(compile(ast.Module(body=[func], type_ignores=[]), "page_attempt", "exec"), namespace)
+            load_page = namespace["_scan_one_page"]
+            first = await load_page(None, BASE_URL, 2, 1, "page-2", fast_page=object())
+            later = await load_page(None, BASE_URL, 3, 1, "page-3", fast_page=object())
+            self.assertEqual(calls, ["page-2"])
+            self.assertFalse(first["success"])
+            self.assertEqual([first["end_reason"], later["end_reason"]], [ACCESS_DENIED, ACCESS_DENIED])
+
+    async def test_three_different_denied_links_pause_all_scanners_and_retry_waits(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"FAST_SCAN_PHASE_DIR": directory}):
+            first, second, third = AccessDenials(), AccessDenials(), AccessDenials()
+            first.record("url-1")
+            second.record("url-1")
+            second.record("url-2")
+            self.assertFalse(third.stopped())
+            self.assertEqual(first.stop_reason("url-1"), ACCESS_DENIED)
+            retries = []
+
+            async def pause_during_wait(seconds):
+                self.assertLessEqual(seconds, 1)
+                third.record("url-3")
+
+            async def run_round(*args):
+                retries.append(args)
+
+            with patch("search_retry_rounds.asyncio.sleep", new=pause_during_wait):
+                await retry_unfinished_searches(["url-4"], lambda url: True, run_round, access_denials=first)
+
+            self.assertEqual(retries, [])
+            self.assertEqual(second.stop_reason("url-4"), ACCESS_PAUSED)
+
+    async def test_denied_link_keeps_the_successful_prefix_and_reports_the_stop(self):
+        async def fetch(context, url, number, index, **options):
+            if number == 3:
+                return {"success": False, "failure_reason": "HTTP 403", "end_reason": ACCESS_DENIED}
+            return page(number)
+
+        scan, states, processed = search_loop(1, fetch)
+        result = await scan(None, BASE_URL, 1)
+        self.assertEqual(result[0], 2)
+        self.assertEqual(processed, [1, 2])
+        self.assertEqual(states[BASE_URL]["end_reason"], ACCESS_DENIED)
+        self.assertEqual(states[BASE_URL]["next_page"], 3)
+        self.assertFalse(states[BASE_URL]["completed"])
 
     async def test_product_block_lookups_batch_live_reads(self):
         requests = []

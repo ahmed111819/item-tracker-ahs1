@@ -14,6 +14,8 @@ LABELS = {
     "not_started": "لم يبدأ", "in_progress": "غير مكتمل", "failed": "توقف عند خطأ",
     "AMAZON_NEXT_DISABLED": "اكتمل", "CONFIRMED_EMPTY_END_PAGE": "اكتمل",
     "MAX_PAGES_SAFETY_CAP": "بلغ حد الصفحات",
+    "AMAZON_ACCESS_DENIED": "أمازون رفض الطلب",
+    "AMAZON_ACCESS_PAUSED": "توقف الجلب بعد رفض أمازون",
     "REPEATED_RESULT_PAGES": "توقّف بسبب تكرار النتائج",
     "RECOVERED_PAGE_TAIL_UNSCANNED": "استعيدت الصفحة وبقية الرابط غير مكتملة",
 }
