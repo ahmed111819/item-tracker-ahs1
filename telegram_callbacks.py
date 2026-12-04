@@ -1,7 +1,7 @@
 """Handle Telegram commands and inline buttons for the three coupon scanners.
 
-GitHub Actions runs exactly one listener alongside the scanners, so the shared
-Telegram bot token never has competing getUpdates consumers.
+Multiple workflows can share a token. A PostgreSQL lock lets one listener
+at a time receive updates and commit the shared offset.
 """
 
 from __future__ import annotations
@@ -12,12 +12,15 @@ import os
 import re
 import signal
 import time
+from contextlib import contextmanager
 from functools import lru_cache
+from hashlib import sha256
 from typing import Any
 
 import requests
 
 from postgres_storage import (
+    _connect,
     assert_product_blocks_ready,
     clear_released_product_blocks,
     create_or_get_product_block,
@@ -225,10 +228,56 @@ def handle_callback(callback: dict[str, Any]) -> None:
         return
 
 
+@contextmanager
+def callback_polling_slot():
+    """Hold an advisory transaction lock throughout polling and offset updates."""
+    lock_id = int.from_bytes(sha256(TOKEN.encode("utf-8")).digest()[:8], "big", signed=True)
+    with _connect() as connection:
+        row = connection.execute("SELECT pg_try_advisory_xact_lock(%s) AS acquired", (lock_id,)).fetchone()
+        yield row["acquired"]
+
+
+def poll_callbacks(poll_seconds: int) -> None:
+    offset = get_telegram_update_offset()
+    result = telegram_call(
+        "getUpdates",
+        {
+            "offset": offset,
+            "timeout": poll_seconds,
+            "allowed_updates": ["callback_query", "message"],
+        },
+        timeout=poll_seconds + 10,
+    )
+    for update in result.get("result", []):
+        if STOP:
+            break
+        try:
+            callback = update.get("callback_query")
+            message = update.get("message")
+            if isinstance(callback, dict):
+                handle_callback(callback)
+            elif isinstance(message, dict):
+                handle_message(message)
+            next_offset = max(offset, int(update.get("update_id", offset)) + 1)
+            # Commit the offset only after handling the update.
+            # If PostgreSQL is temporarily unavailable, Telegram will
+            # redeliver this update and the idempotent DB action retries.
+            save_telegram_update_offset(next_offset)
+            offset = next_offset
+            if isinstance(callback, dict):
+                callback_id = str(callback.get("id") or "")
+                ACKED_CALLBACKS.discard(callback_id)
+        except Exception as exc:
+            print(f"Could not apply Telegram callback/update ({type(exc).__name__}); keeping it queued for retry.")
+            time.sleep(3)
+            break
+
+
 def main() -> None:
     global STOP
     parser = argparse.ArgumentParser()
     parser.add_argument("--cleanup-released", action="store_true")
+    parser.add_argument("--poll-seconds", type=int, choices=range(1, 21), default=20)
     args = parser.parse_args()
 
     if not TOKEN or not CHAT_ID:
@@ -240,48 +289,23 @@ def main() -> None:
         print(f"Cleared {removed} auto-released product block(s) after scanner completion.")
         return
 
-    recovered = recover_pending_product_blocks()
-    if recovered:
-        print(f"Recovered {recovered} unfinished automatic release(s).")
     signal.signal(signal.SIGTERM, stop_listener)
     signal.signal(signal.SIGINT, stop_listener)
-    offset = get_telegram_update_offset()
+    recovered_pending = False
     print("Telegram product-block callback listener started.")
 
     while not STOP:
         try:
-            result = telegram_call(
-                "getUpdates",
-                {
-                    "offset": offset,
-                    "timeout": 20,
-                    "allowed_updates": ["callback_query", "message"],
-                },
-                timeout=30,
-            )
-            for update in result.get("result", []):
-                if STOP:
-                    break
-                try:
-                    callback = update.get("callback_query")
-                    message = update.get("message")
-                    if isinstance(callback, dict):
-                        handle_callback(callback)
-                    elif isinstance(message, dict):
-                        handle_message(message)
-                    next_offset = max(offset, int(update.get("update_id", offset)) + 1)
-                    # Commit the offset only after handling the update.
-                    # If PostgreSQL is temporarily unavailable, Telegram will
-                    # redeliver this update and the idempotent DB action retries.
-                    save_telegram_update_offset(next_offset)
-                    offset = next_offset
-                    if isinstance(callback, dict):
-                        callback_id = str(callback.get("id") or "")
-                        ACKED_CALLBACKS.discard(callback_id)
-                except Exception as exc:
-                    print(f"Could not apply Telegram callback/update ({type(exc).__name__}); keeping it queued for retry.")
-                    time.sleep(3)
-                    break
+            with callback_polling_slot() as acquired:
+                if acquired:
+                    if not recovered_pending:
+                        recovered = recover_pending_product_blocks()
+                        if recovered:
+                            print(f"Recovered {recovered} unfinished automatic release(s).")
+                        recovered_pending = True
+                    poll_callbacks(args.poll_seconds)
+            if not acquired and not STOP:
+                time.sleep(2)
         except Exception as exc:
             if not STOP:
                 message = str(exc).lower()

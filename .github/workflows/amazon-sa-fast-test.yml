@@ -133,6 +133,9 @@ jobs:
         run: |
           promotion_pid=
           sender_pid=
+          callback_pid=
+          export FAST_SCAN_PHASE_DIR
+          FAST_SCAN_PHASE_DIR="$(mktemp -d "$RUNNER_TEMP/amazon-fast-phases.XXXXXX")"
           scan_done="$RUNNER_TEMP/amazon-fast-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.done"
           stop_promotion_reader() {
             if [ -n "$promotion_pid" ]; then
@@ -142,7 +145,20 @@ jobs:
               promotion_pid=
             fi
           }
+          stop_callback_listener() {
+            if [ -n "$callback_pid" ]; then
+              kill "$callback_pid" 2>/dev/null || true
+              local callback_status=0
+              wait "$callback_pid" || callback_status=$?
+              cat "$RUNNER_TEMP/telegram_fast_callbacks.log"
+              callback_pid=
+              if [ "$callback_status" -ne 0 ]; then
+                echo "::warning::Experimental Telegram callback listener exited with status $callback_status."
+              fi
+            fi
+          }
           cleanup() {
+            stop_callback_listener
             stop_promotion_reader
             if [ -n "$sender_pid" ]; then
               kill "$sender_pid" 2>/dev/null || true
@@ -151,6 +167,8 @@ jobs:
           }
           trap cleanup EXIT
 
+          python -u telegram_callbacks.py --poll-seconds 5 > "$RUNNER_TEMP/telegram_fast_callbacks.log" 2>&1 &
+          callback_pid=$!
           mkdir -p "$SCAN_REPORT_DIR/promotion-page-results"
           python -u promotion_digest.py --watch "$SCAN_REPORT_DIR" > "$RUNNER_TEMP/promotion_reader.log" 2>&1 &
           promotion_pid=$!
@@ -159,16 +177,20 @@ jobs:
 
           run_bot() {
             local script="$1"
+            local bot_id="$2"
             local attempt=1
+            local status
             while [ "$attempt" -le 3 ]; do
               echo "Starting $script (attempt $attempt/3)"
               if python -u "$script"; then
+                touch "$FAST_SCAN_PHASE_DIR/$bot_id.ready"
                 return 0
               else
                 status=$?
               fi
               echo "$script exited with status $status"
-              if [ "$attempt" -eq 3 ]; then
+              if [ "$attempt" -eq 3 ] || [ -e "$FAST_SCAN_PHASE_DIR/$bot_id.started" ]; then
+                touch "$FAST_SCAN_PHASE_DIR/$bot_id.ready"
                 return "$status"
               fi
               attempt=$((attempt + 1))
@@ -176,11 +198,11 @@ jobs:
             done
           }
 
-          run_bot experiments/amazon-fast/scanner_amazon_sa_bot1.py &
+          run_bot experiments/amazon-fast/scanner_amazon_sa_bot1.py fast-test-bot1 &
           bot1_pid=$!
-          run_bot experiments/amazon-fast/scanner_amazon_sa_bot2.py &
+          run_bot experiments/amazon-fast/scanner_amazon_sa_bot2.py fast-test-bot2 &
           bot2_pid=$!
-          run_bot experiments/amazon-fast/scanner_amazon_sa_bot3.py &
+          run_bot experiments/amazon-fast/scanner_amazon_sa_bot3.py fast-test-bot3 &
           bot3_pid=$!
 
           status=0
@@ -197,6 +219,7 @@ jobs:
           touch "$scan_done"
           wait "$sender_pid" || status=1
           sender_pid=
+          stop_callback_listener
           trap - EXIT
           exit "$status"
       - name: Summarize scanner links
@@ -237,12 +260,64 @@ jobs:
     permissions:
       contents: read
       actions: write
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      POSTGRES_REUSE_CONNECTIONS: "true"
     steps:
-      - name: Wait before repeating
-        run: sleep 300
+      - name: Start the five-minute rest
+        id: rest
+        run: echo "deadline=$(( $(date +%s) + 300 ))" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Open restricted SSH tunnel to Oracle PostgreSQL
+        env:
+          ORACLE_TUNNEL_PRIVATE_KEY: ${{ secrets.ORACLE_TUNNEL_PRIVATE_KEY }}
+        run: |
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$ORACLE_TUNNEL_PRIVATE_KEY" > "$HOME/.ssh/oracle_pg_key"
+          chmod 600 "$HOME/.ssh/oracle_pg_key"
+          printf '%s %s %s\n' "84.13.143.171" "ssh-ed25519" "AAAAC3NzaC1lZDI1NTE5AAAAIJxRb/5/4wQhsBq5BS8lRPEQNsvS0cAqM52Y7f/fFW8S" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          python -u ssh_tunnel.py start
+      - name: Install callback listener dependencies
+        run: python -m pip install "requests>=2.32,<3" "psycopg[binary]>=3.2,<4"
+      - name: Listen for Telegram buttons during the rest
+        env:
+          REST_DEADLINE: ${{ steps.rest.outputs.deadline }}
+        shell: bash
+        run: |
+          python -u telegram_callbacks.py --poll-seconds 5 > "$RUNNER_TEMP/telegram_fast_rest_callbacks.log" 2>&1 &
+          callback_pid=$!
+          stop_listener() {
+            kill "$callback_pid" 2>/dev/null || true
+            local callback_status=0
+            wait "$callback_pid" || callback_status=$?
+            cat "$RUNNER_TEMP/telegram_fast_rest_callbacks.log"
+            if [ "$callback_status" -ne 0 ]; then
+              echo "::warning::Telegram rest listener exited with status $callback_status."
+            fi
+          }
+          trap stop_listener EXIT
+          remaining=$((REST_DEADLINE - $(date +%s)))
+          if [ "$remaining" -gt 0 ]; then
+            sleep "$remaining"
+          fi
       - name: Queue the next run
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           jq -n --arg ref "$GITHUB_REF_NAME" '{ref:$ref,inputs:{mode:"full",continuous:true}}' |
             gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/amazon-sa-fast-test.yml/dispatches" --input -
+      - name: Close SSH tunnel and remove key
+        if: always()
+        run: |
+          python ssh_tunnel.py stop
+          if [ -s "$RUNNER_TEMP/oracle_pg_tunnel.log" ]; then
+            cat "$RUNNER_TEMP/oracle_pg_tunnel.log"
+          fi
+          ssh -S "$RUNNER_TEMP/oracle_pg_tunnel.sock" -O exit coupon-tunnel@84.13.143.171 2>/dev/null || true
+          rm -f "$HOME/.ssh/oracle_pg_key" "$HOME/.ssh/known_hosts" "$RUNNER_TEMP/oracle_pg_tunnel.sock"

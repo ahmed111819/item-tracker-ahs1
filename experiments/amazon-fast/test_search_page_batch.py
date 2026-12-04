@@ -7,6 +7,7 @@ import unittest
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,6 +15,7 @@ from unittest.mock import patch
 from fast_product_blocks import ProductBlockLookup
 from fast_search_fetch import is_category_entry, is_search_results_url
 from scan_pagination import RepeatedPages, next_page_url
+from search_retry_rounds import MAX_SEARCH_ATTEMPTS, mark_scan_phase, retry_unfinished_searches, wait_for_first_passes
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
 
 
@@ -42,14 +44,14 @@ def search_loop(bot, fetch, process=None):
         print=lambda *a, **k: None, BOT_ID=f"test-{bot}", is_category_entry=is_category_entry,
         is_search_results_url=is_search_results_url, page_tasks=page_tasks, finish_page=finish_page,
         report_page=lambda *a, **k: None, new_page_metrics=lambda: {},
-        SearchTiming=SearchTiming, PAGE_WORKERS_PER_SEARCH=8, MAX_PAGES_PER_SEARCH=200,
+        SearchTiming=SearchTiming, MAX_SEARCH_ATTEMPTS=MAX_SEARCH_ATTEMPTS, PAGE_WORKERS_PER_SEARCH=8, MAX_PAGES_PER_SEARCH=200,
     )
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "search_loop", "exec"), namespace)
-    async def scan(*args, product_pool=None):
+    async def scan(*args, product_pool=None, **kwargs):
         if product_pool is not None:
-            return await namespace["scan_one_search"](*args, product_pool=product_pool)
+            return await namespace["scan_one_search"](*args, product_pool=product_pool, **kwargs)
         async with ProductPagePool(workers=4, memory_pages=16) as product_pool:
-            finish = await namespace["scan_one_search"](*args, product_pool=product_pool)
+            finish = await namespace["scan_one_search"](*args, product_pool=product_pool, **kwargs)
             return await finish()
 
     return scan, state["scan_state"], processed
@@ -135,7 +137,7 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_repeated_pages_do_not_process_duplicate_or_surplus_products(self):
         async def fetch(context, url, number, index, **options):
-            return page(number, asin="same" if number >= 2 else "first")
+            return {**page(number, asin="same" if number >= 2 else "first"), "next_href": None}
 
         scan, states, processed = search_loop(2, fetch)
         await scan(None, BASE_URL, 1)
@@ -272,6 +274,78 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(processed, [1, 2, 3, 1, 2, 3])
                 self.assertTrue(states[BASE_URL]["completed"])
                 self.assertTrue(states[other]["completed"])
+
+    async def test_deferred_search_resumes_from_failed_page_and_scans_the_tail(self):
+        for bot in (1, 2, 3):
+            attempted = []
+            failing = True
+            canonical = "https://www.amazon.sa/s?k=test&page=3"
+
+            async def fetch(context, url, number, index, **options):
+                self.assertEqual(options["attempt_limit"], 1)
+                attempted.append((number, options.get("page_url_override")))
+                if failing and number == 3:
+                    return {"success": False, "failure_reason": "HTTP 403"}
+                return page(number, end=number == 5)
+
+            scan, states, processed = search_loop(bot, fetch)
+            prefix = await scan(None, BASE_URL, 1)
+            self.assertEqual(prefix[0], 2)
+            self.assertEqual(states[BASE_URL]["next_page"], 3)
+            self.assertEqual(states[BASE_URL]["deferred_next_url"], canonical)
+            self.assertEqual([number for number, _ in attempted].count(3), 1)
+
+            failing = False
+            attempted.clear()
+            suffix = await scan(None, BASE_URL, 1, attempt=2, resume=states[BASE_URL])
+            self.assertEqual(attempted[0], (3, canonical))
+            self.assertEqual(suffix[0], 3)
+            self.assertEqual(processed, [1, 2, 3, 4, 5])
+            self.assertEqual(states[BASE_URL]["total_pages"], 5)
+            self.assertTrue(states[BASE_URL]["completed"])
+
+    async def test_retry_rounds_only_revisit_failed_links_up_to_four_total_attempts(self):
+        deferred = {"stuck", "recoverable"}
+        waves = []
+        delays = []
+
+        async def fake_sleep(seconds):
+            delays.append(seconds)
+
+        async def run_round(links, attempt):
+            waves.append((links, attempt))
+            deferred.discard("recoverable")
+
+        with patch("search_retry_rounds.asyncio.sleep", new=fake_sleep):
+            await retry_unfinished_searches(
+                ["done", "stuck", "recoverable"], deferred.__contains__, run_round,
+            )
+        self.assertEqual(waves, [(["stuck", "recoverable"], 2), (["stuck"], 3), (["stuck"], 4)])
+        self.assertEqual(delays, [30, 60, 120])
+
+    async def test_retry_gate_waits_for_all_three_scanners(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"FAST_SCAN_PHASE_DIR": directory}):
+            mark_scan_phase("fast-test-bot1", "ready")
+            mark_scan_phase("fast-test-bot2", "ready")
+            checked = asyncio.Event()
+            continue_checking = asyncio.Event()
+
+            async def fake_sleep(seconds):
+                checked.set()
+                await continue_checking.wait()
+
+            with patch("search_retry_rounds.asyncio.sleep", new=fake_sleep):
+                waiting = asyncio.create_task(wait_for_first_passes())
+                try:
+                    await asyncio.wait_for(checked.wait(), timeout=1)
+                    self.assertFalse(waiting.done())
+                    mark_scan_phase("fast-test-bot3", "ready")
+                    continue_checking.set()
+                    await asyncio.wait_for(waiting, timeout=1)
+                finally:
+                    if not waiting.done():
+                        waiting.cancel()
+                        await asyncio.gather(waiting, return_exceptions=True)
 
     async def test_product_block_lookups_batch_live_reads(self):
         requests = []

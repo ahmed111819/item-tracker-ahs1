@@ -31,11 +31,14 @@ from fast_search_fetch import fetch_search_page, is_category_entry, is_search_re
 from fast_telegram_queue import enqueue
 from search_assignment import assigned_search_urls, restore_moved_search_history
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
+from search_retry_rounds import (
+    MAX_SEARCH_ATTEMPTS, mark_scan_phase, retry_unfinished_searches, wait_for_first_passes,
+)
 from telegram_product_buttons import product_keyboard
 from deal_offer_rules import (
     offer_payable_details, record_unrecognized, reviewed_promotion_details, select_qualifying_offer,
 )
-from scan_pagination import RepeatedPages, next_page_url, prioritized_searches, retry_failed_page
+from scan_pagination import RepeatedPages, next_page_url, prioritized_searches
 from promotion_digest import record_promotion_links
 from scan_link_report import classify_card_for_report, new_page_metrics, record_event
 from deal_parser_v2 import classify_deals, extract_reference_price as parse_reference_price, parse_price as parse_deal_price
@@ -105,7 +108,7 @@ PRODUCT_PAGE_WORKERS = 8
 PRODUCT_PAGES_IN_MEMORY = 24
 MAX_CONCURRENT_SEARCHES = 3
 MAX_PAGES_PER_SEARCH = 200
-MAX_ATTEMPTS_PER_PAGE = 4
+MAX_ATTEMPTS_PER_PAGE = 1
 MAX_CONCURRENT_PRODUCTS = 500
 VERBOSE_PRODUCT_LOGS = False
 RETRY_DELAYS_SECONDS = [30, 60, 120]
@@ -1507,23 +1510,28 @@ def report_page(search_index, search_url, page_number, result, metrics):
 # SCAN PAGES FOR ONE SEARCH IN SMALL PARALLEL BATCHES
 # ------------------------------------------------------------
 
-async def scan_one_search(context, search_url, search_index, fast_page=None, *, product_pool):
-    """Overlap page fetches and product processing while validating page order."""
-    # Start every new run from page 1 instead of resuming an old cursor.
-    tracking_data["scan_state"][search_url] = {"next_page": 1, "completed": False}
-    record_event(BOT_ID, search_index, search_url, kind="start")
-    page_number = 1
-    print(f"Starting search {search_index} at page 1 (fresh scan).")
+async def scan_one_search(context, search_url, search_index, fast_page=None, *,
+                          product_pool, attempt=1, resume=None, repeated_pages=None):
+    """Scan one pass without blocking other links on page retry timers."""
+    state = tracking_data["scan_state"]
+    if resume is None:
+        page_number = 1
+        state[search_url] = {"next_page": 1, "completed": False}
+        record_event(BOT_ID, search_index, search_url, kind="start")
+        print(f"Starting search {search_index} at page 1 (fresh scan).")
+    else:
+        page_number = resume["next_page"]
+        print(f"Search {search_index}: resuming at page {page_number} (attempt {attempt}/{MAX_SEARCH_ATTEMPTS}).")
 
     pages_scanned = 0
     products_saved = 0
     alerts_sent = 0
     seen_asins = set()
-    reported_total_pages = None
-    repeated_pages = RepeatedPages()
-    previous_next_url = None
+    reported_total_pages = resume.get("total_pages") if resume else None
+    repeated_pages = repeated_pages if repeated_pages is not None else RepeatedPages()
+    previous_next_url = next_page_url(search_url, resume.get("deferred_next_url"), page_number) if resume else None
     timings = SearchTiming()
-    fast_options = {"fast_page": fast_page, "timings": timings}
+    fast_options = {"fast_page": fast_page, "timings": timings, "attempt_limit": 1}
 
     def checkpoint():
         with timings.measure("checkpoint"):
@@ -1538,7 +1546,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *, 
         return result
 
     category_entry = is_category_entry(search_url)
-    category_pagination_url = None
+    category_pagination_url = resume.get("category_pagination_url") if resume else None
 
     next_to_fetch = page_number
     overrides = {}
@@ -1578,22 +1586,17 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *, 
             failed_page = isinstance(result, Exception) or not result.get("success")
             del pending_pages[number]
             used_next_url = overrides.pop(number)
-            if previous_next_url and previous_next_url != used_next_url and (
-                failed_page or repeated_pages.repeated(listing_asins)
-            ):
-                print(f"Search {search_index}: retrying page {number} using Amazon's Next link.")
-                try:
-                    result = await scan_one_page(
-                        context, search_url, number, search_index,
-                        page_url_override=previous_next_url, capture_only=True, **fast_options
-                    )
-                except Exception as error:
-                    result = error
-                listing_asins = result.get("listing_asins", result.get("asins", set())) if isinstance(result, dict) else set()
-
-            if isinstance(result, Exception) or not result.get("success"):
-                reason = (type(result).__name__ if isinstance(result, Exception)
-                          else result.get("failure_reason", "unconfirmed page"))
+            needs_next_url = (
+                previous_next_url and previous_next_url != used_next_url
+                and repeated_pages.repeated(listing_asins)
+            )
+            if failed_page or needs_next_url:
+                if needs_next_url:
+                    reason = "repeated results on the estimated URL"
+                elif isinstance(result, Exception):
+                    reason = type(result).__name__
+                else:
+                    reason = result.get("failure_reason", "unconfirmed page")
                 final_state = {
                     "next_page": number,
                     "total_pages": reported_total_pages,
@@ -1601,10 +1604,14 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *, 
                     "end_reason": "failed",
                     "failure_reason": reason,
                     "deferred_next_url": previous_next_url,
+                    "category_pagination_url": category_pagination_url,
                     "last_error_at": datetime.now().isoformat(),
                 }
                 report_page(search_index, search_url, number, {}, new_page_metrics())
-                print(f"Search {search_index}: deferring page {number} ({reason}) to the end of the scan.")
+                if attempt < MAX_SEARCH_ATTEMPTS:
+                    print(f"Search {search_index}: deferring page {number} ({reason}) to a later pass.")
+                else:
+                    print(f"Search {search_index}: page {number} still unconfirmed ({reason}); link retry limit reached.")
                 break
 
             product_pages[number] = product_pool.submit(
@@ -1793,27 +1800,31 @@ async def scan_all_searches():
                 print(f"SEARCH {search_index}/{len(SEARCH_URLS)}")
                 print(search_url)
                 print("Global concurrent page limit:", MAX_CONCURRENT_PAGES)
-                print("Attempts per page:", MAX_ATTEMPTS_PER_PAGE)
+                print("Max attempts per search:", MAX_SEARCH_ATTEMPTS)
                 print("=" * 60)
 
             search_results = [None] * len(SEARCH_URLS)
-            search_queue = asyncio.Queue()
 
             scan_states = tracking_data["scan_state"]
             previous_durations = tracking_data.get("search_duration_seconds", {})
             durations = {url: previous_durations[url] for url in SEARCH_URLS if url in previous_durations}
             tracking_data["search_duration_seconds"] = durations
-            for job in prioritized_searches(SEARCH_URLS, durations, scan_states):
-                search_queue.put_nowait(job)
-
-            worker_count = min(MAX_CONCURRENT_SEARCHES, len(SEARCH_URLS))
+            jobs = prioritized_searches(SEARCH_URLS, durations, scan_states)
+            fingerprints = {index: RepeatedPages() for index, _ in jobs}
+            worker_count = min(MAX_CONCURRENT_SEARCHES, len(jobs))
             print(f"{BOT_ID}: {worker_count} search workers, {MAX_CONCURRENT_PAGES} active page attempts max.")
-            for _ in range(worker_count):
-                search_queue.put_nowait(None)
+
+            def is_deferred(job):
+                index, url = job
+                return isinstance(search_results[index], tuple) and scan_states.get(url, {}).get("end_reason") == "failed"
 
             async def collect_search(finish_search, queue_index, queue_url, started):
                 try:
-                    search_results[queue_index] = await finish_search()
+                    result = await finish_search()
+                    previous = search_results[queue_index]
+                    search_results[queue_index] = (
+                        tuple(a + b for a, b in zip(previous, result)) if previous is not None else result
+                    )
                     elapsed = time.monotonic() - started
                     prior = durations.get(queue_url)
                     durations[queue_url] = (prior + elapsed) / 2 if isinstance(prior, (int, float)) and prior > 0 else elapsed
@@ -1821,7 +1832,7 @@ async def scan_all_searches():
                     search_results[queue_index] = error
                     record_event(BOT_ID, queue_index + 1, queue_url, kind="finish", status="failed")
 
-            async def search_worker(product_pool, finalizers):
+            async def search_worker(product_pool, finalizers, search_queue, attempt):
                 while True:
                     job = await search_queue.get()
                     try:
@@ -1837,7 +1848,9 @@ async def scan_all_searches():
                                 context,
                                 queue_url,
                                 search_index,
-                                fast_page=fast_page, product_pool=product_pool,
+                                fast_page=fast_page, product_pool=product_pool, attempt=attempt,
+                                resume=scan_states[queue_url] if attempt > 1 else None,
+                                repeated_pages=fingerprints[queue_index],
                             )
                             finalizers[queue_index] = asyncio.create_task(
                                 collect_search(finish_search, queue_index, queue_url, started)
@@ -1854,12 +1867,29 @@ async def scan_all_searches():
                 f"{PRODUCT_PAGES_IN_MEMORY} queued snapshots in memory before spilling to disk."
             )
             async with ProductPagePool(PRODUCT_PAGE_WORKERS, PRODUCT_PAGES_IN_MEMORY) as product_pool:
-                async with page_tasks() as finalizers, page_tasks() as workers:
-                    for index in range(worker_count):
-                        workers[index] = asyncio.create_task(search_worker(product_pool, finalizers))
-                    await asyncio.gather(*workers.values())
-                    print(f"{BOT_ID}: all search pages fetched; finishing queued product work.")
-                    await asyncio.gather(*finalizers.values())
+                async def run_round(round_jobs, attempt):
+                    search_queue = asyncio.Queue()
+                    active_workers = min(worker_count, len(round_jobs))
+                    for job in round_jobs:
+                        search_queue.put_nowait(job)
+                    for _ in range(active_workers):
+                        search_queue.put_nowait(None)
+
+                    async with page_tasks() as finalizers, page_tasks() as workers:
+                        for index in range(active_workers):
+                            workers[index] = asyncio.create_task(
+                                search_worker(product_pool, finalizers, search_queue, attempt)
+                            )
+                        await asyncio.gather(*workers.values())
+                        print(f"{BOT_ID}: all search pages fetched for pass {attempt}; finishing queued product work.")
+                        await asyncio.gather(*finalizers.values())
+
+                mark_scan_phase(BOT_ID, "started")
+                await run_round(jobs, 1)
+                mark_scan_phase(BOT_ID, "ready")
+                if any(is_deferred(job) for job in jobs):
+                    await wait_for_first_passes()
+                    await retry_unfinished_searches(jobs, is_deferred, run_round)
                 print(f"{BOT_ID}: {product_pool.spooled_pages} page snapshots used temporary disk storage.")
             for search_index, result in enumerate(search_results, start=1):
                 if isinstance(result, Exception):
@@ -1870,17 +1900,6 @@ async def scan_all_searches():
                     continue
 
                 pages, products, alerts = result
-                search_url = SEARCH_URLS[search_index - 1]
-                recovered = await retry_failed_page(
-                    scan_one_page, context, search_url, search_index, scan_states.get(search_url, {})
-                )
-                if recovered is not None:
-                    status, extra_pages, extra_products, extra_alerts = recovered
-                    record_event(BOT_ID, search_index, search_url, kind="finish", status=status)
-                    save_tracking()
-                    pages += extra_pages
-                    products += extra_products
-                    alerts += extra_alerts
                 total_pages += pages
                 total_products += products
                 total_alerts += alerts
