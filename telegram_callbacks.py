@@ -80,7 +80,10 @@ def answer(callback_id: str, text: str, show_alert: bool = False) -> None:
             timeout=5,
         )
     except Exception as exc:
-        print(exc)
+        if "query is too old" in str(exc).lower():
+            print("Telegram callback acknowledgment expired; continuing the button action.")
+        else:
+            print(exc)
 
 
 @lru_cache(maxsize=1)

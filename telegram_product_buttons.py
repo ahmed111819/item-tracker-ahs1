@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 
 import requests
 
@@ -43,17 +44,53 @@ def edit_product_keyboard(
     token: str, chat_id: str, message_id: int, asin: str,
     state: str, price: float | None = None,
 ) -> bool:
-    try:
-        response = _HTTP.post(
-            f"https://api.telegram.org/bot{token}/editMessageReplyMarkup",
-            json={
-                "chat_id": chat_id,
-                "message_id": int(message_id),
-                "reply_markup": product_keyboard(asin, state, price),
-            },
-            timeout=20,
-        )
-        result = response.json()
-        return bool(response.ok and result.get("ok"))
-    except Exception:
-        return False
+    payload = {
+        "chat_id": chat_id,
+        "message_id": int(message_id),
+        "reply_markup": product_keyboard(asin, state, price),
+    }
+    for attempt in range(3):
+        delay = 1
+        try:
+            response = _HTTP.post(
+                f"https://api.telegram.org/bot{token}/editMessageReplyMarkup",
+                json=payload,
+                timeout=8,
+            )
+        except (requests.Timeout, requests.ConnectionError) as error:
+            reason = type(error).__name__
+        except requests.RequestException as error:
+            print(f"Telegram keyboard edit failed: {type(error).__name__}.")
+            return False
+        else:
+            try:
+                result = response.json()
+            except ValueError:
+                result = {}
+            if not isinstance(result, dict):
+                result = {}
+            description = str(result.get("description") or "")
+            if response.ok and result.get("ok"):
+                return True
+            if response.status_code == 400 and "message is not modified" in description.lower():
+                return True
+
+            reason = f"HTTP {response.status_code}"
+            if description:
+                reason += f": {description[:160]}"
+            if response.status_code == 429:
+                parameters = result.get("parameters") or {}
+                retry_after = parameters.get("retry_after", delay) if isinstance(parameters, dict) else delay
+                if not isinstance(retry_after, (int, float)) or not 0 <= retry_after <= 10:
+                    print(f"Telegram keyboard edit deferred: {reason}.")
+                    return False
+                delay = retry_after
+            elif response.status_code < 500:
+                print(f"Telegram keyboard edit failed: {reason}.")
+                return False
+
+        if attempt < 2:
+            time.sleep(delay)
+
+    print(f"Telegram keyboard edit failed after 3 attempts: {reason}.")
+    return False

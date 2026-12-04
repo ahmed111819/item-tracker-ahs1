@@ -506,7 +506,7 @@ def save_tracking(force=False):
     _last_tracking_sync = now
     try:
         if STORAGE_BACKEND == "postgres":
-            compressed_size = save_postgres_state(BOT_ID, tracking_data)
+            compressed_size = save_postgres_state(BOT_ID, tracking_data, attempts=4)
             print(f"📦 PostgreSQL state row updated: {compressed_size:,} compressed bytes.")
         elif STORAGE_BACKEND == "supabase":
             supabase_upsert_bot_state(tracking_data)

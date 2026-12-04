@@ -48,3 +48,16 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertEqual(writer,reader)
         self.assertFalse(writer.rsplit('/', 1)[-1].startswith('.'),
                          'The artifact uploader excludes hidden directories by default.')
+
+
+    def test_experimental_workflow_restarts_failed_continuous_scans_without_ignoring_cancellation(self):
+        source = Path(".github/workflows/amazon-sa-fast-test.yml").read_text(encoding="utf-8")
+        rest = source.split("  start_next_run:\n", 1)[1]
+        job_condition = next(line for line in rest.splitlines() if line.startswith("    if:"))
+        self.assertIn("always() && !cancelled()", job_condition)
+        self.assertIn("inputs.continuous", job_condition)
+        self.assertIn("needs.scan.result == 'failure'", job_condition)
+        self.assertIn("$(date +%s) + 300", rest)
+        dispatch = rest.split("      - name: Queue the next run", 1)[1]
+        self.assertIn("always() && !cancelled() && steps.rest.outcome == 'success'", dispatch)
+        self.assertLess(dispatch.index('sleep "$remaining"'), dispatch.index("gh api --method POST"))

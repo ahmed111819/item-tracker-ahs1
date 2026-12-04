@@ -254,7 +254,7 @@ jobs:
 
   start_next_run:
     needs: scan
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'full' && inputs.continuous && needs.scan.result == 'success' }}
+    if: ${{ always() && !cancelled() && github.event_name == 'workflow_dispatch' && inputs.mode == 'full' && inputs.continuous && (needs.scan.result == 'success' || needs.scan.result == 'failure') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -307,9 +307,15 @@ jobs:
             sleep "$remaining"
           fi
       - name: Queue the next run
+        if: ${{ always() && !cancelled() && steps.rest.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          REST_DEADLINE: ${{ steps.rest.outputs.deadline }}
         run: |
+          remaining=$((REST_DEADLINE - $(date +%s)))
+          if [ "$remaining" -gt 0 ]; then
+            sleep "$remaining"
+          fi
           jq -n --arg ref "$GITHUB_REF_NAME" '{ref:$ref,inputs:{mode:"full",continuous:true}}' |
             gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/amazon-sa-fast-test.yml/dispatches" --input -
       - name: Close SSH tunnel and remove key

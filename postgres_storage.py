@@ -58,16 +58,17 @@ def log_tunnel_on_first_retry(error: Exception) -> None:
           flush=True)
 
 
-def _open_connection(url, connect_timeout):
-    for attempt in range(len(_CONNECT_RETRY_DELAYS) + 1):
+def _open_connection(url, connect_timeout, *, retry_connection=True):
+    delays = _CONNECT_RETRY_DELAYS if retry_connection else ()
+    for attempt in range(len(delays) + 1):
         try:
             return psycopg.connect(url, connect_timeout=connect_timeout, row_factory=dict_row)
         except psycopg.OperationalError as error:
             sqlstate = getattr(error, "sqlstate", None) or ""
-            if sqlstate.startswith(("28", "3D")) or attempt == len(_CONNECT_RETRY_DELAYS):
+            if sqlstate.startswith(("28", "3D")) or attempt == len(delays):
                 raise
             log_tunnel_on_first_retry(error)
-            delay = _CONNECT_RETRY_DELAYS[attempt]
+            delay = delays[attempt]
             print(f"PostgreSQL connection unavailable; retrying in {delay} seconds.")
             time.sleep(delay)
 
@@ -84,12 +85,12 @@ def _take_idle_connection(url):
 
 
 @contextmanager
-def _connect(*, connect_timeout: int = 15):
+def _connect(*, connect_timeout: int = 15, retry_connection: bool = True):
     """Lease one connection and retry only before handing it to the caller."""
     url = _database_url()
     with _CONNECTION_SLOTS:
         if os.getenv("POSTGRES_REUSE_CONNECTIONS") != "true":
-            with _open_connection(url, connect_timeout) as connection:
+            with _open_connection(url, connect_timeout, retry_connection=retry_connection) as connection:
                 yield connection
             return
 
@@ -105,7 +106,7 @@ def _connect(*, connect_timeout: int = 15):
                         connection.close()
                         connection = None
                 if connection is None:
-                    connection = _open_connection(url, connect_timeout)
+                    connection = _open_connection(url, connect_timeout, retry_connection=retry_connection)
                     transaction.enter_context(connection.transaction())
                 yield connection
         except BaseException:
@@ -157,13 +158,32 @@ def load_state(bot_id: str, *, allow_missing: bool = False) -> dict[str, Any]:
     return value
 
 
-def save_state(bot_id: str, payload: dict[str, Any]) -> int:
-    """Overwrite the single state row and return compressed byte count."""
+def save_state(bot_id: str, payload: dict[str, Any], *, attempts: int = 1) -> int:
+    """Overwrite one scanner's snapshot, optionally retrying the same packed write."""
+    if not 1 <= attempts <= len(_CONNECT_RETRY_DELAYS) + 1:
+        raise ValueError("Invalid number of tracking-state save attempts.")
     packed = gzip.compress(
         json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
         compresslevel=6,
     )
-    with _connect() as conn:
+    for attempt in range(1, attempts + 1):
+        try:
+            if attempts == 1:
+                _write_state_snapshot(_connect(), bot_id, packed)
+            else:
+                _write_state_snapshot(_connect(connect_timeout=8, retry_connection=False), bot_id, packed)
+            return len(packed)
+        except psycopg.OperationalError as error:
+            sqlstate = getattr(error, "sqlstate", None) or ""
+            if attempt == attempts or sqlstate.startswith(("28", "3D")):
+                raise
+            delay = _CONNECT_RETRY_DELAYS[attempt - 1]
+            print(f"{bot_id}: state save attempt {attempt}/{attempts} failed ({type(error).__name__}); retrying in {delay}s.")
+            time.sleep(delay)
+
+
+def _write_state_snapshot(connection, bot_id, packed):
+    with connection as conn:
         conn.execute(
             """
             INSERT INTO public.bot_state (bot_id, payload_gzip, updated_at)
@@ -174,7 +194,6 @@ def save_state(bot_id: str, payload: dict[str, Any]) -> int:
             """,
             (bot_id, packed),
         )
-    return len(packed)
 
 
 def reserve_alert(
@@ -525,4 +544,3 @@ def import_tracking_file(path: str | Path, bot_id: str = "bot1") -> int:
             (bot_id,),
         ).fetchone()
     return int(row["size"])
-

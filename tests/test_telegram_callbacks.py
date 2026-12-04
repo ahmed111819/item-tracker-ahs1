@@ -85,3 +85,44 @@ class TelegramCallbackTests(unittest.TestCase):
             callbacks.main()
         poller.assert_called_once_with(5)
         self.assertEqual(unlocks, [False, True])
+
+
+class TelegramKeyboardTests(unittest.TestCase):
+    def setUp(self):
+        driver = SimpleNamespace(
+            Session=Mock(), Timeout=type("Timeout", (Exception,), {}),
+            ConnectionError=type("ConnectionError", (Exception,), {}),
+            RequestException=type("RequestException", (Exception,), {}),
+        )
+        spec = importlib.util.spec_from_file_location("keyboard_under_test", ROOT / "telegram_product_buttons.py")
+        self.keyboard = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"requests": driver}):
+            spec.loader.exec_module(self.keyboard)
+
+    @staticmethod
+    def response(status, **result):
+        return SimpleNamespace(status_code=status, ok=status == 200, json=lambda: result)
+
+    def test_keyboard_already_in_requested_state_counts_as_success(self):
+        post = self.keyboard._HTTP.post
+        post.return_value = self.response(400, description="Bad Request: message is not modified")
+        self.assertTrue(self.keyboard.edit_product_keyboard("test-token", "-100123", 900, "B012345678", "blocked"))
+        post.assert_called_once()
+
+    def test_keyboard_retries_transient_errors_and_honors_telegram_delay(self):
+        post = self.keyboard._HTTP.post
+        post.side_effect = [
+            self.response(502), self.response(429, parameters={"retry_after": 2}), self.response(200, ok=True),
+        ]
+        with patch.object(self.keyboard.time, "sleep") as sleep:
+            self.assertTrue(self.keyboard.edit_product_keyboard("test-token", "-100123", 900, "B012345678", "blocked"))
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+        self.assertEqual(post.call_count, 3)
+
+    def test_missing_telegram_message_is_a_permanent_error(self):
+        post = self.keyboard._HTTP.post
+        post.return_value = self.response(400, description="Bad Request: message to edit not found")
+        with patch.object(self.keyboard.time, "sleep") as sleep:
+            self.assertFalse(self.keyboard.edit_product_keyboard("test-token", "-100123", 900, "B012345678", "blocked"))
+        post.assert_called_once()
+        sleep.assert_not_called()

@@ -77,6 +77,32 @@ class PostgresReconnectTests(unittest.TestCase):
             self.driver.connect.assert_called_once()
             self.connection.execute.assert_called_once()
 
+    def test_state_save_retries_a_lost_commit_with_identical_compressed_bytes(self):
+        self.driver.connect.return_value = self.connection
+        self.connection.__exit__.side_effect = [ConnectionErrorForTest(), False]
+        with patch.object(self.storage, "_database_url", return_value="private-url"), patch.object(
+            self.storage.time, "sleep"
+        ) as sleep, patch.object(self.storage.gzip, "compress", wraps=self.storage.gzip.compress) as compress:
+            saved = self.storage.save_state("fast-test-bot2", {"products": {}}, attempts=4)
+
+        self.assertEqual(self.driver.connect.call_count, 2)
+        first, second = self.connection.execute.call_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(len(first.args[1][1]), saved)
+        compress.assert_called_once()
+        sleep.assert_called_once_with(2)
+
+    def test_experimental_state_save_opens_at_most_four_new_connections(self):
+        self.driver.connect.side_effect = ConnectionErrorForTest()
+        with patch.object(self.storage, "_database_url", return_value="private-url"), patch.object(
+            self.storage.time, "sleep"
+        ) as sleep, self.assertRaises(ConnectionErrorForTest):
+            self.storage.save_state("fast-test-bot2", {"products": {}}, attempts=4)
+
+        self.assertEqual(self.driver.connect.call_count, 4)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5, 10])
+        self.assertTrue(all(call.kwargs["connect_timeout"] == 8 for call in self.driver.connect.call_args_list))
+
     def test_readiness_executes_a_query_after_retrying_a_connection(self):
         self.driver.connect.side_effect = [ConnectionErrorForTest(), self.connection]
         with patch.object(self.storage, "_database_url", return_value="private-url"), patch.object(
