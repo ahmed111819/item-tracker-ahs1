@@ -118,13 +118,17 @@ jobs:
           fi
       - name: Initialize experimental tracking state
         run: python -u experiments/amazon-fast/seed_fast_scanner_state.py
-      - name: Run all three bots concurrently
+      - name: Scan and deliver Telegram alerts concurrently
         id: scan_bots
         env:
           POSTGRES_REUSE_CONNECTIONS: "true"
+          FAST_TELEGRAM_QUEUE: "true"
+          GREEN_DEALS_DB_PASSWORD: ${{ secrets.GREEN_DEALS_DB_PASSWORD }}
         shell: bash
         run: |
           promotion_pid=
+          sender_pid=
+          scan_done="$RUNNER_TEMP/amazon-fast-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.done"
           stop_promotion_reader() {
             if [ -n "$promotion_pid" ]; then
               touch "$SCAN_REPORT_DIR/promotion-page-results/stop"
@@ -133,11 +137,20 @@ jobs:
               promotion_pid=
             fi
           }
-          trap stop_promotion_reader EXIT
+          cleanup() {
+            stop_promotion_reader
+            if [ -n "$sender_pid" ]; then
+              kill "$sender_pid" 2>/dev/null || true
+              wait "$sender_pid" 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
 
           mkdir -p "$SCAN_REPORT_DIR/promotion-page-results"
           python -u promotion_digest.py --watch "$SCAN_REPORT_DIR" > "$RUNNER_TEMP/promotion_reader.log" 2>&1 &
           promotion_pid=$!
+          python -u experiments/amazon-fast/fast_telegram_queue.py --scan-done "$scan_done" &
+          sender_pid=$!
 
           run_bot() {
             local script="$1"
@@ -169,9 +182,16 @@ jobs:
           wait "$bot1_pid" || status=1
           wait "$bot2_pid" || status=1
           wait "$bot3_pid" || status=1
-          touch "$SCAN_REPORT_DIR/promotion-page-results/stop"
-
           stop_promotion_reader
+
+          scan_outcome=success
+          if [ "$status" -ne 0 ]; then
+            scan_outcome=failure
+          fi
+          SCAN_OUTCOME="$scan_outcome" timeout 420s python -u promotion_digest.py "$SCAN_REPORT_DIR" || status=1
+          touch "$scan_done"
+          wait "$sender_pid" || status=1
+          sender_pid=
           trap - EXIT
           exit "$status"
       - name: Summarize scanner links
@@ -194,20 +214,6 @@ jobs:
           path: ${{ github.workspace }}/unknown-offers/*.jsonl
           if-no-files-found: ignore
           retention-days: 7
-      - name: Queue Telegram promotion digest
-        if: ${{ !cancelled() && (steps.scan_bots.outcome == 'success' || steps.scan_bots.outcome == 'failure') }}
-        timeout-minutes: 7
-        env:
-          SCAN_OUTCOME: ${{ steps.scan_bots.outcome }}
-          FAST_TELEGRAM_QUEUE: "true"
-          GREEN_DEALS_DB_PASSWORD: ${{ secrets.GREEN_DEALS_DB_PASSWORD }}
-        run: python promotion_digest.py scan-report-events
-      - name: Deliver queued Telegram alerts by discount
-        if: ${{ !cancelled() && (steps.scan_bots.outcome == 'success' || steps.scan_bots.outcome == 'failure') }}
-        timeout-minutes: 12
-        env:
-          POSTGRES_REUSE_CONNECTIONS: "true"
-        run: python -u experiments/amazon-fast/fast_telegram_queue.py
       - name: Close SSH tunnel and remove key
         if: always()
         run: |

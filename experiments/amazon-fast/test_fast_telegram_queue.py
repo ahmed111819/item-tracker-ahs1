@@ -2,6 +2,7 @@ import json
 import sys
 import unittest
 from contextlib import nullcontext
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -37,11 +38,18 @@ class TelegramQueueTests(unittest.TestCase):
 
     def update(self, key, state, **details):
         self.updates.append((key, state, details))
+        current = self.pending[key]["details"]
+        current.update(details, delivery=state)
         return True
 
-    def run_queue(self, rows, replies, **kwargs):
+    def read_pending(self):
+        return [row for row in self.pending.values()
+                if row["details"].get("delivery", "pending") == "pending"]
+
+    def run_queue(self, rows, replies, *, read_pending=None, **kwargs):
+        self.pending = {row["alert_key"]: deepcopy(row) for row in rows}
         self.responses = iter(replies)
-        return deliver(rows, self.send, self.update, now=lambda: self.clock,
+        return deliver(read_pending or self.read_pending, self.send, self.update, now=lambda: self.clock,
                        sleep=self.sleep, **kwargs)
 
     def test_highest_discount_first_with_stable_ties_and_paced_digest(self):
@@ -84,6 +92,22 @@ class TelegramQueueTests(unittest.TestCase):
             self.run_queue([message("high", 80)], [response(403)])
         self.assertIn(("high", "pending", {}), self.updates)
 
+    def test_live_sender_waits_for_products_and_rechecks_priority_before_each_send(self):
+        arrivals = [(2, message("first", 42)), (5, message("medium", 50)),
+                    (7, message("high", 95)), (20, message("digest", -1))]
+
+        def read_pending():
+            while arrivals and arrivals[0][0] <= self.clock:
+                _, row = arrivals.pop(0)
+                self.pending[row["alert_key"]] = row
+            return self.read_pending()
+
+        count = self.run_queue([], [response(200, ok=True)] * 4, read_pending=read_pending,
+                               scan_done=lambda: self.clock >= 20)
+        self.assertEqual(count, 4)
+        self.assertEqual([call[:2] for call in self.requests],
+                         [("first", 3), ("high", 8), ("medium", 13), ("digest", 21)])
+
 
 class SharedRegistryTests(unittest.TestCase):
     alert = "B000000001|coupon|example"
@@ -110,7 +134,7 @@ class SharedRegistryTests(unittest.TestCase):
         connection, storage = self.connect(pending, {"reserved": False}, {"sent": True}, None)
         send = Mock()
         with storage:
-            count = deliver([{"alert_key": self.queued, **pending}], send, update_delivery)
+            count = deliver(lambda: [{"alert_key": self.queued, **pending}], send, update_delivery)
         self.assertEqual(count, 0)
         send.assert_not_called()
         self.assertEqual(json.loads(connection.execute.call_args.args[1][2]), {
