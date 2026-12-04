@@ -34,7 +34,7 @@ class SearchTiming:
 
     def __init__(self):
         self.started = monotonic()
-        self.seconds = dict.fromkeys(("fetch", "retry_wait", "products", "checkpoint"), 0.0)
+        self.seconds = dict.fromkeys(("fetch", "retry_wait", "product_queue", "products", "checkpoint"), 0.0)
 
     @contextmanager
     def measure(self, phase):
@@ -48,3 +48,52 @@ class SearchTiming:
         elapsed = monotonic() - self.started
         phases = ", ".join(f"{phase}={seconds:.2f}s" for phase, seconds in self.seconds.items())
         return f"elapsed={elapsed:.2f}s, cumulative overlapping phase times: {phases}"
+
+
+class ProductPagePool:
+    """Process confirmed pages from every search through one bounded queue."""
+
+    def __init__(self, workers, queue_size):
+        self.worker_count = workers
+        self.queue = asyncio.Queue(maxsize=queue_size)
+        self.workers = []
+
+    async def __aenter__(self):
+        self.workers = [asyncio.create_task(self._worker()) for _ in range(self.worker_count)]
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        try:
+            if exc_type is None:
+                await self.queue.join()
+        finally:
+            for worker in self.workers:
+                worker.cancel()
+            await asyncio.gather(*self.workers, return_exceptions=True)
+            while not self.queue.empty():
+                completion, _, _ = self.queue.get_nowait()
+                completion.cancel()
+                self.queue.task_done()
+
+    async def submit(self, process, *args):
+        completion = asyncio.get_running_loop().create_future()
+        await self.queue.put((completion, process, args))
+        return completion
+
+    async def _worker(self):
+        while True:
+            completion, process, args = await self.queue.get()
+            try:
+                if completion.cancelled():
+                    continue
+                result = await process(*args)
+                if not completion.done():
+                    completion.set_result(result)
+            except asyncio.CancelledError:
+                completion.cancel()
+                raise
+            except Exception as error:
+                if not completion.done():
+                    completion.set_exception(error)
+            finally:
+                self.queue.task_done()

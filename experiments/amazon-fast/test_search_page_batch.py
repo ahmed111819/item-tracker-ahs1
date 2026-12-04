@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 from fast_search_fetch import is_category_entry, is_search_results_url
 from scan_pagination import RepeatedPages, next_page_url
-from search_page_batch import SearchTiming, confirms_no_results, page_tasks
+from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
 
 
 HERE = Path(__file__).parent
@@ -34,16 +34,20 @@ def search_loop(bot, fetch, process=None):
                 await process(number)
 
     namespace = dict(
-        re=re, asyncio=asyncio, datetime=datetime,
+        re=re, asyncio=asyncio, datetime=datetime, time=SimpleNamespace(monotonic=monotonic),
         RepeatedPages=RepeatedPages, next_page_url=next_page_url, scan_one_page=fetch,
         tracking_data=state, record_event=lambda *a, **k: None, save_tracking=lambda: None,
         print=lambda *a, **k: None, BOT_ID=f"test-{bot}", is_category_entry=is_category_entry,
         is_search_results_url=is_search_results_url, page_tasks=page_tasks, finish_page=finish_page,
         report_page=lambda *a, **k: None, new_page_metrics=lambda: {},
-        SearchTiming=SearchTiming, PAGE_WORKERS_PER_SEARCH=8, PRODUCT_PAGES_PER_SEARCH=4, MAX_PAGES_PER_SEARCH=200,
+        SearchTiming=SearchTiming, PAGE_WORKERS_PER_SEARCH=8, MAX_PAGES_PER_SEARCH=200,
     )
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "search_loop", "exec"), namespace)
-    return namespace["scan_one_search"], state["scan_state"], processed
+    async def scan(*args):
+        async with ProductPagePool(workers=4, queue_size=16) as product_pool:
+            return await namespace["scan_one_search"](*args, product_pool=product_pool)
+
+    return scan, state["scan_state"], processed
 
 
 def page(number, *, asin=None, end=False, empty=False):
@@ -88,10 +92,12 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
     async def test_refills_fetches_while_four_pages_are_processing(self):
         for bot in (1, 2, 3):
             next_requests_started = asyncio.Event()
+            processing_ready = asyncio.Event()
             active = peak = 0
 
             async def fetch(context, url, number, index, **options):
                 if number == 12:
+                    await processing_ready.wait()
                     next_requests_started.set()
                 await asyncio.sleep(0)
                 return page(number, end=number == 12)
@@ -100,6 +106,8 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                 nonlocal active, peak
                 active += 1
                 peak = max(peak, active)
+                if active == 4:
+                    processing_ready.set()
                 await next_requests_started.wait()
                 active -= 1
 
@@ -198,6 +206,35 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                 if not waiting.done():
                     waiting.cancel()
                     await asyncio.gather(waiting, return_exceptions=True)
+
+    async def test_shared_product_pool_applies_backpressure_and_drains_all_pages(self):
+        first_started = asyncio.Event()
+        allow_processing = asyncio.Event()
+
+        async def process(number):
+            if number == 1:
+                first_started.set()
+                await allow_processing.wait()
+            return number
+
+        async with ProductPagePool(workers=1, queue_size=1) as pool:
+            first = await pool.submit(process, 1)
+            await asyncio.wait_for(first_started.wait(), timeout=1)
+            second = await pool.submit(process, 2)
+            pending_submit = asyncio.create_task(pool.submit(process, 3))
+            try:
+                await asyncio.sleep(0)
+                self.assertFalse(pending_submit.done())
+                self.assertFalse(first.done())
+                self.assertFalse(second.done())
+                allow_processing.set()
+                third = await asyncio.wait_for(pending_submit, timeout=1)
+                self.assertEqual(await asyncio.gather(first, second, third), [1, 2, 3])
+            finally:
+                allow_processing.set()
+                if not pending_submit.done():
+                    pending_submit.cancel()
+                    await asyncio.gather(pending_submit, return_exceptions=True)
 
     def test_reliable_empty_signals_in_both_languages(self):
         self.assertTrue(confirms_no_results("No results found"))

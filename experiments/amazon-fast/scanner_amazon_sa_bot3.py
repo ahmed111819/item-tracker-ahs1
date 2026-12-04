@@ -30,7 +30,7 @@ from playwright.async_api import async_playwright
 from fast_search_fetch import fetch_search_page, is_category_entry, is_search_results_url
 from fast_telegram_queue import enqueue
 from search_assignment import assigned_search_urls, restore_moved_search_history
-from search_page_batch import SearchTiming, confirms_no_results, page_tasks
+from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
 from telegram_product_buttons import product_keyboard
 from deal_offer_rules import (
     offer_payable_details, record_unrecognized, reviewed_promotion_details, select_qualifying_offer,
@@ -101,7 +101,8 @@ MIN_PRICE_DROP_PERCENT = 50.0
 
 MAX_CONCURRENT_PAGES = 8
 PAGE_WORKERS_PER_SEARCH = 8
-PRODUCT_PAGES_PER_SEARCH = 4
+PRODUCT_PAGE_WORKERS = 8
+PRODUCT_PAGE_QUEUE_SIZE = 24
 MAX_CONCURRENT_SEARCHES = 3
 MAX_PAGES_PER_SEARCH = 200
 MAX_ATTEMPTS_PER_PAGE = 4
@@ -1505,7 +1506,7 @@ def report_page(search_index, search_url, page_number, result, metrics):
 # SCAN PAGES FOR ONE SEARCH IN SMALL PARALLEL BATCHES
 # ------------------------------------------------------------
 
-async def scan_one_search(context, search_url, search_index, fast_page=None):
+async def scan_one_search(context, search_url, search_index, fast_page=None, *, product_pool):
     """Overlap page fetches and product processing while validating page order."""
     # Start every new run from page 1 instead of resuming an old cursor.
     record_event(BOT_ID, search_index, search_url, kind="start")
@@ -1526,31 +1527,31 @@ async def scan_one_search(context, search_url, search_index, fast_page=None):
         with timings.measure("checkpoint"):
             save_tracking()
 
-    async def process_page(number, result, process_products):
+    async def process_page(number, result, process_products, queued_at):
+        timings.seconds["product_queue"] += time.monotonic() - queued_at
         with timings.measure("products"):
             await finish_page(
                 search_url, number, search_index, result, process_products=process_products,
             )
+        return result
 
     category_entry = is_category_entry(search_url)
     category_pagination_url = None
 
     next_to_fetch = page_number
     overrides = {}
-    product_results = {}
 
     async def collect_products(number, product_pages):
         nonlocal products_saved, alerts_sent
-        await product_pages[number]
+        result = await product_pages[number]
         del product_pages[number]
-        result = product_results.pop(number)
         products_saved += result.get("products_saved", 0)
         alerts_sent += result.get("alerts_sent", 0)
         seen_asins.update(result.get("asins", set()))
 
     print(
         f"Search {search_index}: up to {PAGE_WORKERS_PER_SEARCH} concurrent page fetches "
-        f"and {PRODUCT_PAGES_PER_SEARCH} pages of product processing."
+        "with independent product processing workers."
     )
     async with page_tasks() as product_pages, page_tasks() as pending_pages:
         for number in range(page_number, MAX_PAGES_PER_SEARCH + 1):
@@ -1566,9 +1567,6 @@ async def scan_one_search(context, search_url, search_index, fast_page=None):
                     page_url_override=override, capture_only=True, **fast_options,
                 ))
                 next_to_fetch += 1
-
-            if len(product_pages) >= PRODUCT_PAGES_PER_SEARCH:
-                await collect_products(next(iter(product_pages)), product_pages)
 
             try:
                 result = await pending_pages[number]
@@ -1607,10 +1605,14 @@ async def scan_one_search(context, search_url, search_index, fast_page=None):
                 print(f"Search {search_index}: deferring page {number} ({reason}) to the end of the scan.")
                 break
 
-            product_pages[number] = asyncio.create_task(
-                process_page(number, result, not repeated_pages.repeated(listing_asins))
+            product_pages[number] = await product_pool.submit(
+                process_page, number, result, not repeated_pages.repeated(listing_asins), time.monotonic(),
             )
-            product_results[number] = result
+            while product_pages:
+                oldest = next(iter(product_pages))
+                if not product_pages[oldest].done():
+                    break
+                await collect_products(oldest, product_pages)
             pages_scanned += int(not result.get("empty"))
             if result.get("total_pages") is not None:
                 reported_total_pages = result["total_pages"]
@@ -1794,7 +1796,7 @@ async def scan_all_searches():
             for _ in range(worker_count):
                 search_queue.put_nowait(None)
 
-            async def search_worker():
+            async def search_worker(product_pool):
                 while True:
                     job = await search_queue.get()
                     try:
@@ -1810,7 +1812,7 @@ async def scan_all_searches():
                                 context,
                                 queue_url,
                                 search_index,
-                                fast_page=fast_page,
+                                fast_page=fast_page, product_pool=product_pool,
                             )
                             elapsed = time.monotonic() - started
                             prior = durations.get(queue_url)
@@ -1821,13 +1823,15 @@ async def scan_all_searches():
                     finally:
                         search_queue.task_done()
 
-            workers = [
-                asyncio.create_task(search_worker())
-                for _ in range(worker_count)
-            ]
-
-            await search_queue.join()
-            await asyncio.gather(*workers)
+            print(
+                f"{BOT_ID}: {PRODUCT_PAGE_WORKERS} product page workers and "
+                f"{PRODUCT_PAGE_QUEUE_SIZE} queued pages max."
+            )
+            async with ProductPagePool(PRODUCT_PAGE_WORKERS, PRODUCT_PAGE_QUEUE_SIZE) as product_pool:
+                async with page_tasks() as workers:
+                    for index in range(worker_count):
+                        workers[index] = asyncio.create_task(search_worker(product_pool))
+                    await asyncio.gather(*workers.values())
             for search_index, result in enumerate(search_results, start=1):
                 if isinstance(result, Exception):
                     print(
