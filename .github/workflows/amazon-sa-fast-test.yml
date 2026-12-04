@@ -15,7 +15,7 @@ on:
         default: probe
         required: true
       continuous:
-        description: "Repeat the experimental run after a 10-minute rest"
+        description: "Repeat the experimental run after a 5-minute rest"
         required: false
         type: boolean
         default: false
@@ -238,7 +238,7 @@ jobs:
       actions: write
     steps:
       - name: Wait before repeating
-        run: sleep 600
+        run: sleep 300
       - name: Queue the next run
         env:
           GH_TOKEN: ${{ github.token }}
