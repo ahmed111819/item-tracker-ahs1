@@ -1,7 +1,10 @@
 """Own the tasks used for search prefetch and product processing."""
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
+import json
+from contextlib import asynccontextmanager, contextmanager, suppress
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 
 
@@ -51,14 +54,18 @@ class SearchTiming:
 
 
 class ProductPagePool:
-    """Process confirmed pages from every search through one bounded queue."""
+    """Keep fetching while the product workers drain a disk-backed queue."""
 
-    def __init__(self, workers, queue_size):
+    def __init__(self, workers, memory_pages):
         self.worker_count = workers
-        self.queue = asyncio.Queue(maxsize=queue_size)
+        self.memory_pages = memory_pages
+        self.queue = asyncio.Queue()
         self.workers = []
+        self.spool = None
+        self.spooled_pages = 0
 
     async def __aenter__(self):
+        self.spool = TemporaryDirectory(prefix="amazon-product-pages-")
         self.workers = [asyncio.create_task(self._worker()) for _ in range(self.worker_count)]
         return self
 
@@ -71,24 +78,38 @@ class ProductPagePool:
                 worker.cancel()
             await asyncio.gather(*self.workers, return_exceptions=True)
             while not self.queue.empty():
-                completion, _, _ = self.queue.get_nowait()
+                completion, *_ = self.queue.get_nowait()
                 completion.cancel()
                 self.queue.task_done()
+            self.spool.cleanup()
 
-    async def submit(self, process, *args):
+    def submit(self, process, number, result, process_products, queued_at):
         completion = asyncio.get_running_loop().create_future()
-        await self.queue.put((completion, process, args))
+        snapshot_path = None
+        if not process_products:
+            result.pop("card_snapshots", None)
+        elif self.queue.qsize() >= self.memory_pages and result.get("card_snapshots"):
+            self.spooled_pages += 1
+            snapshot_path = Path(self.spool.name) / f"{self.spooled_pages}.json"
+            with snapshot_path.open("w", encoding="utf-8") as stream:
+                json.dump(result["card_snapshots"], stream, ensure_ascii=False, separators=(",", ":"))
+            del result["card_snapshots"]
+
+        self.queue.put_nowait((completion, process, number, result, process_products, queued_at, snapshot_path))
         return completion
 
     async def _worker(self):
         while True:
-            completion, process, args = await self.queue.get()
+            completion, process, number, result, process_products, queued_at, snapshot_path = await self.queue.get()
             try:
                 if completion.cancelled():
                     continue
-                result = await process(*args)
+                if snapshot_path is not None:
+                    with snapshot_path.open(encoding="utf-8") as stream:
+                        result["card_snapshots"] = json.load(stream)
+                processed = await process(number, result, process_products, queued_at)
                 if not completion.done():
-                    completion.set_result(result)
+                    completion.set_result(processed)
             except asyncio.CancelledError:
                 completion.cancel()
                 raise
@@ -96,4 +117,7 @@ class ProductPagePool:
                 if not completion.done():
                     completion.set_exception(error)
             finally:
+                if snapshot_path is not None:
+                    with suppress(OSError):
+                        snapshot_path.unlink(missing_ok=True)
                 self.queue.task_done()

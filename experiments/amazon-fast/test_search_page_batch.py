@@ -43,9 +43,12 @@ def search_loop(bot, fetch, process=None):
         SearchTiming=SearchTiming, PAGE_WORKERS_PER_SEARCH=8, MAX_PAGES_PER_SEARCH=200,
     )
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "search_loop", "exec"), namespace)
-    async def scan(*args):
-        async with ProductPagePool(workers=4, queue_size=16) as product_pool:
+    async def scan(*args, product_pool=None):
+        if product_pool is not None:
             return await namespace["scan_one_search"](*args, product_pool=product_pool)
+        async with ProductPagePool(workers=4, memory_pages=16) as product_pool:
+            finish = await namespace["scan_one_search"](*args, product_pool=product_pool)
+            return await finish()
 
     return scan, state["scan_state"], processed
 
@@ -207,34 +210,66 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                     waiting.cancel()
                     await asyncio.gather(waiting, return_exceptions=True)
 
-    async def test_shared_product_pool_applies_backpressure_and_drains_all_pages(self):
+    async def test_product_pool_spills_full_queue_without_blocking_submission(self):
         first_started = asyncio.Event()
         allow_processing = asyncio.Event()
 
-        async def process(number):
+        async def process(number, result, process_products, queued_at):
+            self.assertEqual(result["card_snapshots"], [{"asin": str(number)}])
             if number == 1:
                 first_started.set()
                 await allow_processing.wait()
             return number
 
-        async with ProductPagePool(workers=1, queue_size=1) as pool:
-            first = await pool.submit(process, 1)
-            await asyncio.wait_for(first_started.wait(), timeout=1)
-            second = await pool.submit(process, 2)
-            pending_submit = asyncio.create_task(pool.submit(process, 3))
+        async with ProductPagePool(workers=1, memory_pages=1) as pool:
+            spool = Path(pool.spool.name)
+            first = pool.submit(process, 1, {"card_snapshots": [{"asin": "1"}]}, True, 0)
             try:
-                await asyncio.sleep(0)
-                self.assertFalse(pending_submit.done())
+                await asyncio.wait_for(first_started.wait(), timeout=1)
+                second = pool.submit(process, 2, {"card_snapshots": [{"asin": "2"}]}, True, 0)
+                third = pool.submit(process, 3, {"card_snapshots": [{"asin": "3"}]}, True, 0)
                 self.assertFalse(first.done())
                 self.assertFalse(second.done())
-                allow_processing.set()
-                third = await asyncio.wait_for(pending_submit, timeout=1)
-                self.assertEqual(await asyncio.gather(first, second, third), [1, 2, 3])
+                self.assertFalse(third.done())
+                self.assertEqual(pool.spooled_pages, 1)
+                self.assertEqual(len(list(spool.iterdir())), 1)
             finally:
                 allow_processing.set()
-                if not pending_submit.done():
-                    pending_submit.cancel()
-                    await asyncio.gather(pending_submit, return_exceptions=True)
+            self.assertEqual(await asyncio.gather(first, second, third), [1, 2, 3])
+        self.assertFalse(spool.exists())
+
+    async def test_next_search_fetches_before_previous_search_finishes_processing(self):
+        for bot in (1, 2, 3):
+            allow_processing = asyncio.Event()
+            fetched = []
+
+            async def fetch(context, url, number, index, **options):
+                fetched.append((url, number))
+                result = page(number, end=number == 3)
+                result["card_snapshots"] = [{"asin": str(number)}]
+                return result
+
+            async def process(number):
+                await allow_processing.wait()
+
+            scan, states, processed = search_loop(bot, fetch, process)
+            other = f"{BASE_URL}-other"
+            async with ProductPagePool(workers=1, memory_pages=1) as pool:
+                try:
+                    first = await asyncio.wait_for(scan(None, BASE_URL, 1, product_pool=pool), timeout=1)
+                    second = await asyncio.wait_for(scan(None, other, 2, product_pool=pool), timeout=1)
+                    self.assertTrue(all((other, number) in fetched for number in range(1, 4)))
+                    self.assertEqual(processed, [1])
+                    self.assertFalse(states[BASE_URL]["completed"])
+                    self.assertFalse(states[other]["completed"])
+                    self.assertGreater(pool.spooled_pages, 0)
+                finally:
+                    allow_processing.set()
+                results = await asyncio.gather(first(), second())
+                self.assertEqual([result[0] for result in results], [3, 3])
+                self.assertEqual(processed, [1, 2, 3, 1, 2, 3])
+                self.assertTrue(states[BASE_URL]["completed"])
+                self.assertTrue(states[other]["completed"])
 
     def test_reliable_empty_signals_in_both_languages(self):
         self.assertTrue(confirms_no_results("No results found"))

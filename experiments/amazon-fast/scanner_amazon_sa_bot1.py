@@ -111,7 +111,7 @@ MIN_PRICE_DROP_PERCENT = 50.0
 MAX_CONCURRENT_PAGES = 8
 PAGE_WORKERS_PER_SEARCH = 8
 PRODUCT_PAGE_WORKERS = 8
-PRODUCT_PAGE_QUEUE_SIZE = 24
+PRODUCT_PAGES_IN_MEMORY = 24
 MAX_CONCURRENT_SEARCHES = 4
 MAX_PAGES_PER_SEARCH = 200
 MAX_ATTEMPTS_PER_PAGE = 4
@@ -1516,6 +1516,7 @@ def report_page(search_index, search_url, page_number, result, metrics):
 async def scan_one_search(context, search_url, search_index, fast_page=None, *, product_pool):
     """Overlap page fetches and product processing while validating page order."""
     # Start every new run from page 1 instead of resuming an old cursor.
+    tracking_data["scan_state"][search_url] = {"next_page": 1, "completed": False}
     record_event(BOT_ID, search_index, search_url, kind="start")
     page_number = 1
     print(f"Starting search {search_index} at page 1 (fresh scan).")
@@ -1594,7 +1595,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *, 
             if isinstance(result, Exception) or not result.get("success"):
                 reason = (type(result).__name__ if isinstance(result, Exception)
                           else result.get("failure_reason", "unconfirmed page"))
-                tracking_data["scan_state"][search_url] = {
+                final_state = {
                     "next_page": number,
                     "total_pages": reported_total_pages,
                     "completed": False,
@@ -1607,12 +1608,13 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *, 
                 print(f"Search {search_index}: deferring page {number} ({reason}) to the end of the scan.")
                 break
 
-            product_pages[number] = await product_pool.submit(
+            product_pages[number] = product_pool.submit(
                 process_page, number, result, not repeated_pages.repeated(listing_asins), time.monotonic(),
             )
             while product_pages:
                 oldest = next(iter(product_pages))
-                if not product_pages[oldest].done():
+                pending = product_pages[oldest]
+                if not pending.done() or pending.cancelled() or pending.exception() is not None:
                     break
                 await collect_products(oldest, product_pages)
             pages_scanned += int(not result.get("empty"))
@@ -1624,7 +1626,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *, 
                 )
             previous_next_url = next_page_url(search_url, result.get("next_href"), number + 1)
             if repeated_pages.observe(listing_asins):
-                tracking_data["scan_state"][search_url] = {
+                final_state = {
                     "next_page": number,
                     "total_pages": reported_total_pages,
                     "completed": False,
@@ -1635,7 +1637,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *, 
                 break
 
             if result.get("empty"):
-                tracking_data["scan_state"][search_url] = {
+                final_state = {
                     "next_page": None,
                     "total_pages": number - 1,
                     "completed": True,
@@ -1648,7 +1650,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *, 
                 break
 
             if result.get("end_confirmed"):
-                tracking_data["scan_state"][search_url] = {
+                final_state = {
                     "next_page": None,
                     "total_pages": number,
                     "completed": True,
@@ -1670,7 +1672,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *, 
                 checkpoint()
 
         else:
-            tracking_data["scan_state"][search_url] = {
+            final_state = {
                 "next_page": None,
                 "total_pages": MAX_PAGES_PER_SEARCH,
                 "completed": False,
@@ -1682,22 +1684,33 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *, 
                 f"{MAX_PAGES_PER_SEARCH}; stopped at the configured limit."
             )
 
-        # Stop waiting for speculative fetches as soon as the end is known.
         for task in pending_pages.values():
             task.cancel()
-        while product_pages:
-            await collect_products(next(iter(product_pages)), product_pages)
-        checkpoint()
+        await asyncio.gather(*pending_pages.values(), return_exceptions=True)
+        pending_pages.clear()
+        remaining_products = product_pages.copy()
+        product_pages.clear()
 
-    print(
-        f"Search {search_index} totals — pages: {pages_scanned}, "
-        f"products saved/updated: {products_saved}, alerts: {alerts_sent}, "
-        f"unique ASINs seen this run: {len(seen_asins)}"
-    )
-    status = tracking_data["scan_state"].get(search_url, {}).get("end_reason", "failed")
-    record_event(BOT_ID, search_index, search_url, kind="finish", status=status)
-    print(f"Search timing {BOT_ID}/{search_index}: {timings.summary()}")
-    return pages_scanned, products_saved, alerts_sent
+    print(f"Search {search_index}: finished fetching; {len(remaining_products)} product pages to collect.")
+
+    async def finish_search():
+        async with page_tasks() as outstanding:
+            outstanding.update(remaining_products)
+            await asyncio.gather(*outstanding.values(), return_exceptions=True)
+            while outstanding:
+                await collect_products(next(iter(outstanding)), outstanding)
+        tracking_data["scan_state"][search_url] = final_state
+        checkpoint()
+        print(
+            f"Search {search_index} totals — pages: {pages_scanned}, "
+            f"products saved/updated: {products_saved}, alerts: {alerts_sent}, "
+            f"unique ASINs seen this run: {len(seen_asins)}"
+        )
+        record_event(BOT_ID, search_index, search_url, kind="finish", status=final_state["end_reason"])
+        print(f"Search timing {BOT_ID}/{search_index}: {timings.summary()}")
+        return pages_scanned, products_saved, alerts_sent
+
+    return finish_search
 
 
 # ------------------------------------------------------------
@@ -1795,7 +1808,17 @@ async def scan_all_searches():
             for _ in range(worker_count):
                 search_queue.put_nowait(None)
 
-            async def search_worker(product_pool):
+            async def collect_search(finish_search, queue_index, queue_url, started):
+                try:
+                    search_results[queue_index] = await finish_search()
+                    elapsed = time.monotonic() - started
+                    prior = durations.get(queue_url)
+                    durations[queue_url] = (prior + elapsed) / 2 if isinstance(prior, (int, float)) and prior > 0 else elapsed
+                except Exception as error:
+                    search_results[queue_index] = error
+                    record_event(BOT_ID, queue_index + 1, queue_url, kind="finish", status="failed")
+
+            async def search_worker(product_pool, finalizers):
                 while True:
                     job = await search_queue.get()
                     try:
@@ -1807,15 +1830,15 @@ async def scan_all_searches():
 
                         started = time.monotonic()
                         try:
-                            search_results[queue_index] = await scan_one_search(
+                            finish_search = await scan_one_search(
                                 context,
                                 queue_url,
                                 search_index,
                                 fast_page=fast_page, product_pool=product_pool,
                             )
-                            elapsed = time.monotonic() - started
-                            prior = durations.get(queue_url)
-                            durations[queue_url] = (prior + elapsed) / 2 if isinstance(prior, (int, float)) and prior > 0 else elapsed
+                            finalizers[queue_index] = asyncio.create_task(
+                                collect_search(finish_search, queue_index, queue_url, started)
+                            )
                         except Exception as e:
                             search_results[queue_index] = e
                             record_event(BOT_ID, search_index, queue_url, kind="finish", status="failed")
@@ -1824,13 +1847,16 @@ async def scan_all_searches():
 
             print(
                 f"{BOT_ID}: {PRODUCT_PAGE_WORKERS} product page workers and "
-                f"{PRODUCT_PAGE_QUEUE_SIZE} queued pages max."
+                f"{PRODUCT_PAGES_IN_MEMORY} queued snapshots in memory before spilling to disk."
             )
-            async with ProductPagePool(PRODUCT_PAGE_WORKERS, PRODUCT_PAGE_QUEUE_SIZE) as product_pool:
-                async with page_tasks() as workers:
+            async with ProductPagePool(PRODUCT_PAGE_WORKERS, PRODUCT_PAGES_IN_MEMORY) as product_pool:
+                async with page_tasks() as finalizers, page_tasks() as workers:
                     for index in range(worker_count):
-                        workers[index] = asyncio.create_task(search_worker(product_pool))
+                        workers[index] = asyncio.create_task(search_worker(product_pool, finalizers))
                     await asyncio.gather(*workers.values())
+                    print(f"{BOT_ID}: all search pages fetched; finishing queued product work.")
+                    await asyncio.gather(*finalizers.values())
+                print(f"{BOT_ID}: {product_pool.spooled_pages} page snapshots used temporary disk storage.")
             for search_index, result in enumerate(search_results, start=1):
                 if isinstance(result, Exception):
                     print(
