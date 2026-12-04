@@ -1,10 +1,11 @@
 """Fetch Amazon search documents from an existing Amazon browser page."""
 
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
 SEARCH_PATH = re.compile(r"/(?:-/(?:ar|en)/)?s/?")
+CATEGORY_PATH = re.compile(r"/(?:-/(?:ar|en)/)?b/?")
 
 
 _FETCH_SEARCH = r"""
@@ -75,12 +76,16 @@ async url => {
 """
 
 
-async def fetch_search_page(page, url):
+async def fetch_search_page(page, url, *, category_nodes=()):
     """Return a page snapshot, or None when the URL needs regular navigation."""
     target = urlsplit(url)
     origin = urlsplit(page.url)
     if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
         return None
-    if target.scheme != "https" or target.hostname != "www.amazon.sa" or not SEARCH_PATH.fullmatch(target.path):
+    if target.scheme != "https" or target.hostname != "www.amazon.sa":
         return None
+    if not SEARCH_PATH.fullmatch(target.path):
+        nodes = parse_qs(target.query).get("node", [])
+        if not (CATEGORY_PATH.fullmatch(target.path) and len(nodes) == 1 and nodes[0] in category_nodes):
+            return None
     return await page.evaluate(_FETCH_SEARCH, url)
