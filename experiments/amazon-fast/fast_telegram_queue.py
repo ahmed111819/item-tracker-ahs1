@@ -6,11 +6,22 @@ import json
 import math
 import os
 import time
+import uuid
 from contextlib import suppress
 
 PREFIX = "fast-test|"
+TELEGRAM_SENDER_ID = "fast-test-telegram"
+SHARED_RESERVATION_SECONDS = 1800
 MIN_INTERVAL = 5
 DRAIN_SECONDS = 600
+
+
+def shared_alert_key(queue_key):
+    """Return the key used by the original scanners for this product alert."""
+    if not queue_key.startswith(PREFIX):
+        raise ValueError("Experimental queue key is missing its prefix.")
+    key = queue_key.removeprefix(PREFIX)
+    return None if key.startswith("digest|") else key
 
 
 def enqueue(key, *, priority, text, image_url=None, keyboard=None):
@@ -25,12 +36,17 @@ def enqueue(key, *, priority, text, image_url=None, keyboard=None):
         "image_url": image_url,
         "keyboard": keyboard,
     }, ensure_ascii=False, allow_nan=False)
+    queue_key = PREFIX + key
     with _connect() as connection:
         result = connection.execute(
             """
             INSERT INTO public.alert_registry
                 (alert_key, status, bot_id, reserved_at, details, updated_at)
-            VALUES (%s, 'reserved', 'fast-test-telegram', now(), %s::jsonb, now())
+            SELECT %s, 'reserved', %s, now(), %s::jsonb, now()
+            WHERE NOT EXISTS (
+                SELECT 1 FROM public.alert_registry
+                WHERE alert_key = %s AND status = 'sent'
+            )
             ON CONFLICT (alert_key) DO UPDATE
             SET details = EXCLUDED.details, updated_at = now()
             WHERE alert_registry.status = 'reserved'
@@ -38,7 +54,7 @@ def enqueue(key, *, priority, text, image_url=None, keyboard=None):
               AND alert_registry.reserved_at < now() - interval '30 minutes'
             RETURNING alert_key
             """,
-            (PREFIX + key, payload),
+            (queue_key, TELEGRAM_SENDER_ID, payload, shared_alert_key(queue_key)),
         ).fetchone()
     return result is not None
 
@@ -67,29 +83,64 @@ def pending_messages():
 def update_delivery(key, delivery, **details):
     from postgres_storage import _connect
 
-    payload = json.dumps({"delivery": delivery, **details})
+    shared_key = shared_alert_key(key)
     with _connect() as connection:
-        if delivery == "sent":
-            result = connection.execute(
-                """
-                UPDATE public.alert_registry
-                SET status = 'sent', sent_at = now(), details = %s::jsonb, updated_at = now()
-                WHERE alert_key = %s AND status = 'reserved'
-                  AND details->>'delivery' = 'sending'
-                """,
-                (payload, key),
-            )
-        else:
-            result = connection.execute(
-                """
-                UPDATE public.alert_registry
-                SET details = details || %s::jsonb, updated_at = now()
-                WHERE alert_key = %s AND status = 'reserved'
-                  AND details->>'delivery' = %s
-                """,
-                (payload, key, "pending" if delivery == "sending" else "sending"),
-            )
-        return result.rowcount == 1
+        row = connection.execute(
+            """
+            SELECT details FROM public.alert_registry
+            WHERE alert_key = %s AND status = 'reserved'
+            FOR UPDATE
+            """,
+            (key,),
+        ).fetchone()
+        if row is None:
+            return False
+        current = dict(row["details"])
+        if current.get("delivery") != ("pending" if delivery == "sending" else "sending"):
+            return False
+
+        if delivery == "sending" and shared_key:
+            token = str(uuid.uuid4())
+            reserved = connection.execute(
+                "SELECT public.reserve_alert(%s, %s, %s, now(), %s) AS reserved",
+                (shared_key, TELEGRAM_SENDER_ID, token, SHARED_RESERVATION_SECONDS),
+            ).fetchone()["reserved"]
+            if not reserved:
+                already_sent = connection.execute(
+                    "SELECT 1 FROM public.alert_registry WHERE alert_key = %s AND status = 'sent'",
+                    (shared_key,),
+                ).fetchone()
+                if already_sent:
+                    write_delivery(connection, key, "suppressed", {"reason": "shared_alert_already_sent"})
+                return False
+            current["shared_reservation"] = token
+        elif delivery != "sending" and shared_key and delivery != "uncertain":
+            token = current.pop("shared_reservation")
+            finished = connection.execute(
+                "SELECT public.finish_alert(%s, %s, %s, %s, now()) AS finished",
+                (shared_key, TELEGRAM_SENDER_ID, token, delivery == "sent"),
+            ).fetchone()["finished"]
+            if not finished:
+                raise RuntimeError("Shared Telegram alert reservation changed before finalization.")
+
+        payload = details if delivery == "sent" else {**current, **details}
+        write_delivery(connection, key, delivery, payload)
+        return True
+
+
+def write_delivery(connection, key, delivery, details):
+    sent = delivery == "sent"
+    connection.execute(
+        """
+        UPDATE public.alert_registry
+        SET status = CASE WHEN %s THEN 'sent' ELSE status END,
+            sent_at = CASE WHEN %s THEN now() ELSE sent_at END,
+            details = %s::jsonb,
+            updated_at = now()
+        WHERE alert_key = %s
+        """,
+        (sent, sent, json.dumps({**details, "delivery": delivery}), key),
+    )
 
 
 def telegram_payload(details, chat, thread, photo):

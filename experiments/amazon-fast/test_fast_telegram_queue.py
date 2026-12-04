@@ -1,7 +1,11 @@
+import json
+import sys
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from fast_telegram_queue import deliver
+from fast_telegram_queue import deliver, enqueue, update_delivery
 
 
 def response(status, **payload):
@@ -79,6 +83,81 @@ class TelegramQueueTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
             self.run_queue([message("high", 80)], [response(403)])
         self.assertIn(("high", "pending", {}), self.updates)
+
+
+class SharedRegistryTests(unittest.TestCase):
+    alert = "B000000001|coupon|example"
+    queued = "fast-test|" + alert
+
+    def connect(self, *answers):
+        connection = Mock()
+        connection.execute.side_effect = [
+            SimpleNamespace(fetchone=lambda row=row: row) for row in answers
+        ]
+        storage = SimpleNamespace(_connect=lambda: nullcontext(connection))
+        return connection, patch.dict(sys.modules, {"postgres_storage": storage})
+
+    def test_enqueue_checks_the_original_key_and_skips_sent_alerts(self):
+        connection, storage = self.connect(None)
+        with storage:
+            self.assertFalse(enqueue(self.alert, priority=70, text="Test"))
+        query, parameters = connection.execute.call_args.args
+        self.assertIn("status = 'sent'", query)
+        self.assertEqual((parameters[0], parameters[-1]), (self.queued, self.alert))
+
+    def test_sent_original_alert_is_suppressed_before_telegram(self):
+        pending = {"details": {"delivery": "pending", "priority": 70, "image_url": None}}
+        connection, storage = self.connect(pending, {"reserved": False}, {"sent": True}, None)
+        send = Mock()
+        with storage:
+            count = deliver([{"alert_key": self.queued, **pending}], send, update_delivery)
+        self.assertEqual(count, 0)
+        send.assert_not_called()
+        self.assertEqual(json.loads(connection.execute.call_args.args[1][2]), {
+            "reason": "shared_alert_already_sent", "delivery": "suppressed",
+        })
+
+    def test_original_reservation_in_progress_leaves_test_alert_pending(self):
+        pending = {"details": {"delivery": "pending"}}
+        connection, storage = self.connect(pending, {"reserved": False}, None)
+        with storage:
+            self.assertFalse(update_delivery(self.queued, "sending"))
+        self.assertEqual(connection.execute.call_count, 3)
+        self.assertIn("reserve_alert", connection.execute.call_args_list[1].args[0])
+
+    def test_success_marks_the_same_shared_key_sent(self):
+        pending = {"details": {"delivery": "pending"}}
+        connection, storage = self.connect(pending, {"reserved": True}, None)
+        with storage:
+            self.assertTrue(update_delivery(self.queued, "sending"))
+        claim_args = connection.execute.call_args_list[1].args[1]
+        self.assertEqual(claim_args[0], self.alert)
+        sending = {"details": json.loads(connection.execute.call_args.args[1][2])}
+        self.assertEqual(sending["details"]["shared_reservation"], claim_args[2])
+
+        connection, storage = self.connect(sending, {"finished": True}, None)
+        with storage:
+            self.assertTrue(update_delivery(self.queued, "sent", message_id=123))
+        finish_query, finish_args = connection.execute.call_args_list[1].args
+        self.assertIn("finish_alert", finish_query)
+        self.assertEqual(finish_args, (self.alert, claim_args[1], claim_args[2], True))
+        self.assertEqual(json.loads(connection.execute.call_args.args[1][2]),
+                         {"message_id": 123, "delivery": "sent"})
+
+    def test_retry_releases_shared_claim_but_keeps_the_test_queue_entry(self):
+        sending = {"details": {"delivery": "sending", "shared_reservation": "lease", "text": "test"}}
+        connection, storage = self.connect(sending, {"finished": True}, None)
+        with storage:
+            self.assertTrue(update_delivery(self.queued, "pending", retry_at=22))
+        self.assertFalse(connection.execute.call_args_list[1].args[1][-1])
+        self.assertEqual(json.loads(connection.execute.call_args.args[1][2]),
+                         {"text": "test", "retry_at": 22, "delivery": "pending"})
+
+    def test_digest_does_not_reserve_a_product_alert_key(self):
+        connection, storage = self.connect({"details": {"delivery": "pending"}}, None)
+        with storage:
+            self.assertTrue(update_delivery("fast-test|digest|1|2", "sending"))
+        self.assertEqual(connection.execute.call_count, 2)
 
 
 if __name__ == "__main__":
