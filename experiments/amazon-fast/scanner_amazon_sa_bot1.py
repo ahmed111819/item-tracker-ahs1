@@ -17,7 +17,6 @@ import random
 import time
 from postgres_storage import (
     assert_storage_ready,
-    load_product_blocks,
     load_state as load_postgres_state,
     save_state as save_postgres_state,
 )
@@ -26,7 +25,7 @@ from contextlib import nullcontext
 from datetime import datetime
 from urllib.parse import urljoin
 from playwright.async_api import async_playwright
-from fast_product_blocks import ProductBlockLookup
+from fast_product_alerts import ProductAlert, ProductAlertBuffer, inspect_product_alerts
 from fast_search_fetch import fetch_search_page
 from fast_telegram_queue import enqueue
 from search_assignment import assigned_search_urls
@@ -491,8 +490,7 @@ def load_tracking():
 
 tracking_data = backend_state if STORAGE_BACKEND == "postgres" else load_tracking()
 del backend_state
-ACTIVE_PRODUCT_BLOCKS = load_product_blocks() if STORAGE_BACKEND == "postgres" else {}
-PRODUCT_BLOCK_LOOKUP = ProductBlockLookup()
+PRODUCT_ALERTS = None
 AMAZON_ACCESS = AccessDenials()
 
 # Offers observed during this run. These sets are used to clear old alert
@@ -1080,108 +1078,29 @@ async def process_card_locked(search_url, page_number, index, search_index, snap
         if price_drop["discount_percent"] >= MIN_PRICE_DROP_PERCENT:
             candidate_price_drop_signature = f"{price_drop['discount_percent']:.2f}%"
 
-    # The original listener owns the shared temporary-block lifecycle.
-    # Read the block here, leaving release and button updates to that listener/scan.
-    active_block = None
-    if STORAGE_BACKEND == "postgres" and (
-        asin in ACTIVE_PRODUCT_BLOCKS
-        or candidate_coupon_signature is not None
-        or candidate_price_drop_signature is not None
-    ):
-        active_block = await PRODUCT_BLOCK_LOOKUP.get(asin)
-
-    if active_block:
-        if candidate_coupon_signature:
-            RUN_COUPON_SIGNATURES.setdefault(asin, set()).add(candidate_coupon_signature)
-            record["last_alert_signature"] = candidate_coupon_signature
-        if candidate_price_drop_signature:
-            RUN_PRICE_DROP_SIGNATURES.setdefault(asin, set()).add(candidate_price_drop_signature)
-            record["last_price_drop_80_signature"] = candidate_price_drop_signature
-        tracking_data["products"][asin] = record
-        return True, False
-
-    if not offer:
-        # Do not clear alert history from a single listing. The same ASIN may
-        # appear in another search link with the coupon visible. Expiry is
-        # determined once after the complete scan, below.
-        pass
-    else:
-        if VERBOSE_PRODUCT_LOGS:
-            print("Offer:", offer["description"])
-        coupon_discount = offer.get("discount_percent")
-        if coupon_discount is None:
-            if VERBOSE_PRODUCT_LOGS:
-                print("Offer saved; discount cannot be verified from the card.")
-        else:
-            offer_description = str(offer.get("description", "")).lower()
-            is_coupon_offer = (
-                "coupon" in offer_description
-                or offer.get("type") in {"you_pay_coupon", "cash_coupon", "percent_coupon"}
-            )
-            offer_threshold = (
-                MIN_DISCOUNT_PERCENT
-                if is_coupon_offer
-                else MIN_PROMOTION_DISCOUNT_PERCENT
-            )
-            if coupon_discount < offer_threshold:
-                if VERBOSE_PRODUCT_LOGS:
-                    offer_kind = "coupon" if is_coupon_offer else "promotion"
-                    print(
-                        f"{offer_kind.title()} discount: {coupon_discount:.2f}% "
-                        f"(below {offer_threshold:.0f}%)."
-                    )
-            else:
-                coupon_signature = (
-                    f"{current_price}|{offer['type']}|{offer.get('pay_price')}|"
-                    f"{offer.get('saving')}|{offer.get('discount_percent')}|{offer.get('quantity')}"
-                )
-                RUN_COUPON_SIGNATURES.setdefault(asin, set()).add(coupon_signature)
-                if coupon_signature == previous_coupon_alert:
-                    if VERBOSE_PRODUCT_LOGS:
-                        print("Same coupon/offer already alerted.")
-                elif TELEGRAM_READY:
-                    offer_kind = "coupon" if is_coupon_offer else "promotion"
-                    print(f"🔥 Qualifying {offer_kind} ({coupon_discount:.2f}%): Search {search_index}, page {page_number}, product {index}")
-                    tracking_data["products"][asin] = record
-                    queued = await asyncio.to_thread(
-                        queue_telegram_alert,
-                        f"{asin}|coupon|{coupon_signature}",
-                        title, asin, current_price or 0, offer, image_url
-                    )
-                    if queued:
-                        print("Queued coupon/offer alert:", product_url)
-                    else:
-                        print("Coupon/offer alert already queued or sent:", product_url)
-                else:
-                    print("Qualifying offer found, but Telegram is not configured.")
-
-    price_drop_discount = price_drop.get("discount_percent") if price_drop else None
-    if price_drop and price_drop_discount is not None and price_drop_discount >= MIN_PRICE_DROP_PERCENT:
-        price_drop_signature = f"{price_drop_discount:.2f}%"
-        RUN_PRICE_DROP_SIGNATURES.setdefault(asin, set()).add(price_drop_signature)
-        if price_drop_signature == previous_80_alert:
-            if VERBOSE_PRODUCT_LOGS:
-                print("Same price-drop threshold already alerted.")
-        elif TELEGRAM_READY:
-            print(f"🚨 Price drop ({price_drop_discount:.2f}%): Search {search_index}, page {page_number}, product {index}")
-            price_drop_alert = {**price_drop, "type": "price_drop_80"}
-            tracking_data["products"][asin] = record
-            queued = await asyncio.to_thread(
-                queue_telegram_alert,
-                f"{asin}|price_drop_80|{price_drop_signature}",
-                title, asin, current_price or 0, price_drop_alert, image_url
-            )
-            if queued:
-                print("Queued price-drop alert:", product_url)
-            else:
-                print("Price-drop alert already queued or sent:", product_url)
-        else:
-            print("Qualifying 80%+ price drop found, but Telegram is not configured.")
-    # Do not clear an 80%+ alert from one listing. Another search result
-    # for the same ASIN may still show the qualifying drop.
-
     tracking_data["products"][asin] = record
+    check_alerts = STORAGE_BACKEND == "postgres" or TELEGRAM_READY
+    if candidate_coupon_signature:
+        RUN_COUPON_SIGNATURES.setdefault(asin, set()).add(candidate_coupon_signature)
+        if check_alerts and candidate_coupon_signature != previous_coupon_alert:
+            PRODUCT_ALERTS.submit(ProductAlert(
+                asin, "coupon", candidate_coupon_signature, title, current_price or 0, offer, image_url,
+            ))
+    if candidate_price_drop_signature:
+        RUN_PRICE_DROP_SIGNATURES.setdefault(asin, set()).add(candidate_price_drop_signature)
+        if check_alerts and candidate_price_drop_signature != previous_80_alert:
+            PRODUCT_ALERTS.submit(ProductAlert(
+                asin, "price_drop_80", candidate_price_drop_signature, title, current_price or 0,
+                {**price_drop, "type": "price_drop_80"}, image_url,
+            ))
     return True, False
+
+
+def remember_blocked_alert(candidate):
+    record = tracking_data["products"].get(candidate.asin)
+    if record is not None:
+        field = ("last_alert_signature" if candidate.kind == "coupon" else "last_price_drop_80_signature")
+        record[field] = candidate.signature
 
 
 async def process_card(snapshot, search_url, page_number, index, search_index, metrics):
@@ -1803,7 +1722,7 @@ async def scan_all_searches():
         total_products = 0
         total_alerts = 0
 
-        global PAGE_SEMAPHORE, PRODUCT_SEMAPHORE, PRODUCT_BLOCK_LOOKUP, AMAZON_ACCESS
+        global PAGE_SEMAPHORE, PRODUCT_SEMAPHORE, PRODUCT_ALERTS, AMAZON_ACCESS
         AMAZON_ACCESS = AccessDenials()
 
         try:
@@ -1830,7 +1749,6 @@ async def scan_all_searches():
 
             # Keep a bounded pool of searches so page-1 requests from all
             # URLs do not queue ahead of later pages from active searches.
-            PRODUCT_BLOCK_LOOKUP = ProductBlockLookup()
             PAGE_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_PAGES)
             PRODUCT_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_PRODUCTS)
 
@@ -1905,7 +1823,14 @@ async def scan_all_searches():
                 f"{MAX_CONCURRENT_PRODUCTS} active products max, and "
                 f"{PRODUCT_PAGES_IN_MEMORY} queued snapshots in memory before spilling to disk."
             )
-            async with ProductPagePool(PRODUCT_PAGE_WORKERS, PRODUCT_PAGES_IN_MEMORY) as product_pool:
+            PRODUCT_ALERTS = ProductAlertBuffer(
+                queue_telegram_alert, remember_blocked_alert, can_send=TELEGRAM_READY,
+                inspect=inspect_product_alerts if STORAGE_BACKEND == "postgres" else None,
+            )
+            async with (
+                PRODUCT_ALERTS,
+                ProductPagePool(PRODUCT_PAGE_WORKERS, PRODUCT_PAGES_IN_MEMORY) as product_pool,
+            ):
                 async def run_round(round_jobs, attempt):
                     search_queue = asyncio.Queue()
                     active_workers = min(worker_count, len(round_jobs))
@@ -1948,16 +1873,13 @@ async def scan_all_searches():
             print("Pages scanned this run:", total_pages)
             print("Product appearances saved:", total_products)
             print("Telegram alerts sent:", total_alerts)
-            print(
-                f"{BOT_ID}: {PRODUCT_BLOCK_LOOKUP.requests} live product block checks in "
-                f"{PRODUCT_BLOCK_LOOKUP.queries} SQL batches "
-                f"({PRODUCT_BLOCK_LOOKUP.query_seconds:.2f}s total SQL batch time)."
-            )
+            print(f"{BOT_ID} alerts: {PRODUCT_ALERTS.summary()}")
 
             # Only a fully successful scan can confirm that a previous offer
             # has ended. Failed/incomplete searches must preserve alert state.
             all_searches_complete = (
-                all(not isinstance(result, Exception) for result in search_results)
+                not PRODUCT_ALERTS.failures
+                and all(not isinstance(result, Exception) for result in search_results)
                 and all(
                     tracking_data["scan_state"].get(url, {}).get("completed", False)
                     for url in SEARCH_URLS
@@ -2001,6 +1923,8 @@ async def scan_all_searches():
                 print("Tracking file:", TRACKING_FILE)
             if total_pages == 0:
                 raise RuntimeError("No Amazon pages were successfully scanned; treating this run as failed.")
+            if PRODUCT_ALERTS.failures:
+                raise RuntimeError("Some qualifying product alerts could not be checked or queued.")
             print("=" * 60)
 
         finally:

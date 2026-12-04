@@ -12,7 +12,7 @@ from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from fast_product_blocks import ProductBlockLookup
+from fast_product_alerts import ProductAlert, ProductAlertBuffer
 from fast_search_fetch import is_category_entry, is_search_results_url
 from scan_pagination import RepeatedPages, next_page_url
 from search_retry_rounds import (
@@ -436,44 +436,68 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(states[BASE_URL]["next_page"], 3)
         self.assertFalse(states[BASE_URL]["completed"])
 
-    async def test_product_block_lookups_batch_live_reads(self):
-        requests = []
-        rows = {"blocked": {"asin": "blocked", "status": "active"}}
+    async def test_alert_buffer_batches_candidates_without_waiting_in_the_producer(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        inspections = []
+        enqueued = []
+        remembered = []
 
-        def load(asins):
-            requests.append(asins)
-            return {asin: rows[asin] for asin in asins if asin in rows}
+        def inspect(batch):
+            inspections.append([candidate.key for candidate in batch])
+            return {
+                candidate.key: {"blocked": candidate.asin == "blocked", "duplicate": candidate.asin == "sent"}
+                for candidate in batch
+            }
+
+        def enqueue(key, *args):
+            enqueued.append(key)
+            return True
+
+        async def in_test_thread(function, *args):
+            if function is inspect:
+                started.set()
+                await release.wait()
+            return function(*args)
+
+        def candidate(asin):
+            return ProductAlert(asin, "coupon", "sig", "Product", 20, {}, None)
+
+        with patch("fast_product_alerts.asyncio.to_thread", new=in_test_thread):
+            async with ProductAlertBuffer(
+                enqueue, remembered.append, inspect=inspect, coalesce_seconds=0,
+            ) as buffer:
+                buffer.submit(candidate("blocked"))
+                buffer.submit(candidate("sent"))
+                buffer.submit(candidate("new"))
+                buffer.submit(candidate("new"))
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=1)
+                    buffer.submit(candidate("later"))
+                    self.assertEqual(enqueued, [])
+                finally:
+                    release.set()
+
+        self.assertEqual(inspections, [["blocked|coupon|sig", "sent|coupon|sig", "new|coupon|sig"], ["later|coupon|sig"]])
+        self.assertEqual([alert.asin for alert in remembered], ["blocked"])
+        self.assertEqual(enqueued, ["new|coupon|sig", "later|coupon|sig"])
+        self.assertEqual((buffer.sql_batches, buffer.duplicates, buffer.blocked, buffer.enqueued), (2, 2, 1, 2))
+
+    async def test_alert_buffer_skips_sending_if_registry_check_failed(self):
+        def inspect(batch):
+            raise OSError("database not ready")
 
         async def in_test_thread(function, *args):
             return function(*args)
 
-        lookup = ProductBlockLookup(load=load)
-        with patch("fast_product_blocks.asyncio.to_thread", new=in_test_thread):
-            found = await asyncio.gather(
-                lookup.get("blocked"), lookup.get("unblocked"), lookup.get("blocked"),
-            )
-            self.assertEqual(found, [rows["blocked"], None, rows["blocked"]])
-            self.assertEqual(requests, [("blocked", "unblocked")])
-            self.assertEqual((lookup.requests, lookup.queries), (3, 1))
-            rows.clear()
-            self.assertIsNone(await lookup.get("blocked"))
-        self.assertEqual(requests[-1], ("blocked",))
-
-    async def test_product_block_lookup_propagates_database_errors_and_can_retry(self):
-        def load(asins):
-            if "broken" in asins:
-                raise OSError("database unavailable")
-            return {}
-
-        async def in_test_thread(function, *args):
-            return function(*args)
-
-        lookup = ProductBlockLookup(load=load)
-        with patch("fast_product_blocks.asyncio.to_thread", new=in_test_thread):
-            errors = await asyncio.gather(lookup.get("broken"), lookup.get("other"), return_exceptions=True)
-            self.assertTrue(all(isinstance(error, OSError) for error in errors))
-            self.assertIsNone(await lookup.get("other"))
-        self.assertEqual((lookup.requests, lookup.queries), (3, 2))
+        enqueued = []
+        with patch("fast_product_alerts.asyncio.to_thread", new=in_test_thread):
+            async with ProductAlertBuffer(
+                enqueued.append, lambda candidate: None, inspect=inspect, coalesce_seconds=0,
+            ) as buffer:
+                buffer.submit(ProductAlert("new", "coupon", "sig", "Product", 20, {}, None))
+        self.assertEqual(enqueued, [])
+        self.assertEqual(buffer.failures, 1)
 
     def test_reliable_empty_signals_in_both_languages(self):
         self.assertTrue(confirms_no_results("No results found"))

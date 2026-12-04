@@ -177,6 +177,21 @@ class SharedRegistryTests(unittest.TestCase):
         self.assertEqual(json.loads(connection.execute.call_args.args[1][2]),
                          {"text": "test", "retry_at": 22, "delivery": "pending"})
 
+    def test_product_blocked_after_enqueue_is_suppressed_before_sending(self):
+        pending = {"details": {"delivery": "pending", "priority": 70, "image_url": None},
+                   "product_blocked": True}
+        connection, storage = self.connect(pending, None)
+        send = Mock()
+        with storage:
+            count = deliver(lambda: [{"alert_key": self.queued, **pending}], send, update_delivery)
+        self.assertEqual(count, 0)
+        send.assert_not_called()
+        self.assertIn("public.product_blocks", connection.execute.call_args_list[0].args[0])
+        self.assertEqual(connection.execute.call_args_list[0].args[1], ("B000000001", self.queued))
+        self.assertEqual(json.loads(connection.execute.call_args.args[1][2]), {
+            "reason": "product_blocked", "delivery": "suppressed",
+        })
+
     def test_digest_does_not_reserve_a_product_alert_key(self):
         connection, storage = self.connect({"details": {"delivery": "pending"}}, None)
         with storage:

@@ -88,14 +88,17 @@ def update_delivery(key, delivery, **details):
     from postgres_storage import _connect
 
     shared_key = shared_alert_key(key)
+    asin = shared_key.split("|", 1)[0] if shared_key and delivery == "sending" else None
     with _connect() as connection:
         row = connection.execute(
             """
-            SELECT details FROM public.alert_registry
+            SELECT details,
+                EXISTS (SELECT 1 FROM public.product_blocks WHERE asin = %s) AS product_blocked
+            FROM public.alert_registry
             WHERE alert_key = %s AND status = 'reserved'
             FOR UPDATE
             """,
-            (key,),
+            (asin, key),
         ).fetchone()
         if row is None:
             return False
@@ -104,6 +107,9 @@ def update_delivery(key, delivery, **details):
             return False
 
         if delivery == "sending" and shared_key:
+            if row.get("product_blocked"):
+                write_delivery(connection, key, "suppressed", {"reason": "product_blocked"})
+                return False
             token = str(uuid.uuid4())
             reserved = connection.execute(
                 "SELECT public.reserve_alert(%s, %s, %s, now(), %s) AS reserved",
