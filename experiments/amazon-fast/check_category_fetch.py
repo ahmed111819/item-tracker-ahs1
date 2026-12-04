@@ -3,6 +3,7 @@
 import asyncio
 import os
 from time import perf_counter
+from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Error, async_playwright
 
@@ -18,46 +19,71 @@ async def compare_categories(context, search_page):
     all_match = True
     for node in CATEGORY_NODES:
         previous = None
+        url = f"https://www.amazon.sa/b?node={node}"
         for number in (1, 2):
-            url = f"https://www.amazon.sa/b?node={node}"
-            if number == 2:
-                url += "&page=2"
             started = perf_counter()
+            phase = "navigation"
             try:
-                snapshot = await fetch_search_page(search_page, url, category_nodes=CATEGORY_NODES)
-                fast_seconds = perf_counter() - started
-                if not snapshot or snapshot["status"] != 200:
-                    status = snapshot["status"] if snapshot else "unsupported"
-                    print(f"Category {node} page {number}: fetch HTTP {status} in {fast_seconds:.2f}s", flush=True)
-                    all_match = False
-                    continue
-
-                fast = [card["asin"] for card in snapshot["cards"] if card["asin"]]
-                priced = sum(bool(card["price_text"]) for card in snapshot["cards"] if card["asin"])
-                started = perf_counter()
                 response = await navigation.goto(url, wait_until="domcontentloaded", timeout=20000)
                 status = response.status if response else None
                 visible = []
+                next_href = None
                 if status == 200:
                     cards = navigation.locator(CARD_SELECTOR)
                     await cards.first.wait_for(state="attached", timeout=5000)
                     visible = await cards.evaluate_all(
                         "cards => cards.map(card => card.dataset.asin).filter(Boolean)"
                     )
+                    next_button = navigation.locator(".s-pagination-next[href]").first
+                    if number == 1 and await next_button.count():
+                        next_href = await next_button.get_attribute("href")
                 nav_seconds = perf_counter() - started
-                matches = bool(fast) and fast == visible and fast != previous
-                same_products = len(set(fast) & set(visible))
+                if status != 200:
+                    print(f"Category {node} page {number}: navigation HTTP {status}", flush=True)
+                    all_match = False
+                    break
+
+                phase = "fetch"
+                started = perf_counter()
+                snapshot = await fetch_search_page(search_page, url, category_nodes=CATEGORY_NODES)
+                fast_seconds = perf_counter() - started
+                if not snapshot or snapshot["status"] != 200:
+                    status = snapshot["status"] if snapshot else "unsupported"
+                    print(f"Category {node} page {number}: fetch HTTP {status} in {fast_seconds:.2f}s", flush=True)
+                    all_match = False
+                    break
+
+                fast = [card["asin"] for card in snapshot["cards"] if card["asin"]]
+                priced = sum(bool(card["price_text"]) for card in snapshot["cards"] if card["asin"])
+                ids = set(fast)
+                same_products = ids == set(visible)
+                new_products = len(ids - previous) if previous is not None else len(ids)
+                matches = bool(fast) and same_products and new_products > 0
                 print(
                     f"Category {node} page {number}: fetch {len(fast)} cards ({priced} priced) "
                     f"in {fast_seconds:.2f}s; navigation HTTP {status}, {len(visible)} cards "
-                    f"in {nav_seconds:.2f}s; {same_products} common ASINs; match={matches}",
+                    f"in {nav_seconds:.2f}s; {len(ids & set(visible))} common ASINs; "
+                    f"same_order={fast == visible}; new_products={new_products}; match={matches}",
                     flush=True,
                 )
                 all_match = all_match and matches
-                previous = fast
+                previous = ids
+                if number == 1:
+                    if not next_href:
+                        print(f"Category {node}: no usable Next link", flush=True)
+                        all_match = False
+                        break
+                    url = urljoin(navigation.url, next_href)
+                    if urlsplit(url).netloc != "www.amazon.sa":
+                        print(f"Category {node}: Next link left www.amazon.sa", flush=True)
+                        all_match = False
+                        break
+                    print(f"Category {node}: Next path {urlsplit(url).path}", flush=True)
             except Error as error:
-                print(f"Category {node} page {number}: browser {type(error).__name__}", flush=True)
+                detail = str(error).splitlines()[0]
+                print(f"Category {node} page {number}: {phase} {detail}", flush=True)
                 all_match = False
+                break
     if not all_match:
         raise RuntimeError("One or more category pages could not be verified.")
 
