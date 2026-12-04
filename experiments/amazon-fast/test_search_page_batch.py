@@ -9,7 +9,9 @@ from datetime import datetime
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from fast_product_blocks import ProductBlockLookup
 from fast_search_fetch import is_category_entry, is_search_results_url
 from scan_pagination import RepeatedPages, next_page_url
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
@@ -270,6 +272,45 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(processed, [1, 2, 3, 1, 2, 3])
                 self.assertTrue(states[BASE_URL]["completed"])
                 self.assertTrue(states[other]["completed"])
+
+    async def test_product_block_lookups_batch_live_reads(self):
+        requests = []
+        rows = {"blocked": {"asin": "blocked", "status": "active"}}
+
+        def load(asins):
+            requests.append(asins)
+            return {asin: rows[asin] for asin in asins if asin in rows}
+
+        async def in_test_thread(function, *args):
+            return function(*args)
+
+        lookup = ProductBlockLookup(load=load)
+        with patch("fast_product_blocks.asyncio.to_thread", new=in_test_thread):
+            found = await asyncio.gather(
+                lookup.get("blocked"), lookup.get("unblocked"), lookup.get("blocked"),
+            )
+            self.assertEqual(found, [rows["blocked"], None, rows["blocked"]])
+            self.assertEqual(requests, [("blocked", "unblocked")])
+            self.assertEqual((lookup.requests, lookup.queries), (3, 1))
+            rows.clear()
+            self.assertIsNone(await lookup.get("blocked"))
+        self.assertEqual(requests[-1], ("blocked",))
+
+    async def test_product_block_lookup_propagates_database_errors_and_can_retry(self):
+        def load(asins):
+            if "broken" in asins:
+                raise OSError("database unavailable")
+            return {}
+
+        async def in_test_thread(function, *args):
+            return function(*args)
+
+        lookup = ProductBlockLookup(load=load)
+        with patch("fast_product_blocks.asyncio.to_thread", new=in_test_thread):
+            errors = await asyncio.gather(lookup.get("broken"), lookup.get("other"), return_exceptions=True)
+            self.assertTrue(all(isinstance(error, OSError) for error in errors))
+            self.assertIsNone(await lookup.get("other"))
+        self.assertEqual((lookup.requests, lookup.queries), (3, 2))
 
     def test_reliable_empty_signals_in_both_languages(self):
         self.assertTrue(confirms_no_results("No results found"))

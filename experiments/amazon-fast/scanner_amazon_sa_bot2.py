@@ -17,7 +17,6 @@ import random
 import time
 from postgres_storage import (
     assert_storage_ready,
-    get_product_block,
     load_product_blocks,
     load_state as load_postgres_state,
     save_state as save_postgres_state,
@@ -27,6 +26,7 @@ from contextlib import nullcontext
 from datetime import datetime
 from urllib.parse import urljoin
 from playwright.async_api import async_playwright
+from fast_product_blocks import ProductBlockLookup
 from fast_search_fetch import fetch_search_page, is_category_entry, is_search_results_url
 from fast_telegram_queue import enqueue
 from search_assignment import assigned_search_urls, restore_moved_search_history
@@ -94,7 +94,7 @@ PRODUCT_PAGES_IN_MEMORY = 24
 MAX_CONCURRENT_SEARCHES = 3
 MAX_PAGES_PER_SEARCH = 200
 MAX_ATTEMPTS_PER_PAGE = 4
-MAX_CONCURRENT_PRODUCTS = 50
+MAX_CONCURRENT_PRODUCTS = 500
 VERBOSE_PRODUCT_LOGS = False
 RETRY_DELAYS_SECONDS = [30, 60, 120]
 
@@ -469,6 +469,7 @@ del backend_state
 if STORAGE_BACKEND == "postgres":
     restore_moved_search_history(BOT_ID, tracking_data, load_postgres_state)
 ACTIVE_PRODUCT_BLOCKS = load_product_blocks() if STORAGE_BACKEND == "postgres" else {}
+PRODUCT_BLOCK_LOOKUP = ProductBlockLookup()
 
 # Offers observed during this run. These sets are used to clear old alert
 # signatures only after every configured search has completed successfully.
@@ -1063,7 +1064,7 @@ async def process_card_locked(search_url, page_number, index, search_index, snap
         or candidate_coupon_signature is not None
         or candidate_price_drop_signature is not None
     ):
-        active_block = await asyncio.to_thread(get_product_block, asin)
+        active_block = await PRODUCT_BLOCK_LOOKUP.get(asin)
 
     if active_block:
         if candidate_coupon_signature:
@@ -1770,7 +1771,8 @@ async def scan_all_searches():
 
             # Keep a bounded pool of searches so page-1 requests from all
             # URLs do not queue ahead of later pages from active searches.
-            global PAGE_SEMAPHORE, PRODUCT_SEMAPHORE
+            global PAGE_SEMAPHORE, PRODUCT_SEMAPHORE, PRODUCT_BLOCK_LOOKUP
+            PRODUCT_BLOCK_LOOKUP = ProductBlockLookup()
             PAGE_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_PAGES)
             PRODUCT_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_PRODUCTS)
 
@@ -1836,6 +1838,7 @@ async def scan_all_searches():
 
             print(
                 f"{BOT_ID}: {PRODUCT_PAGE_WORKERS} product page workers and "
+                f"{MAX_CONCURRENT_PRODUCTS} active products max, and "
                 f"{PRODUCT_PAGES_IN_MEMORY} queued snapshots in memory before spilling to disk."
             )
             async with ProductPagePool(PRODUCT_PAGE_WORKERS, PRODUCT_PAGES_IN_MEMORY) as product_pool:
@@ -1875,6 +1878,11 @@ async def scan_all_searches():
             print("Pages scanned this run:", total_pages)
             print("Product appearances saved:", total_products)
             print("Telegram alerts sent:", total_alerts)
+            print(
+                f"{BOT_ID}: {PRODUCT_BLOCK_LOOKUP.requests} live product block checks in "
+                f"{PRODUCT_BLOCK_LOOKUP.queries} SQL batches "
+                f"({PRODUCT_BLOCK_LOOKUP.query_seconds:.2f}s total SQL batch time)."
+            )
 
             # Only a fully successful scan can confirm that a previous offer
             # has ended. Failed/incomplete searches must preserve alert state.
