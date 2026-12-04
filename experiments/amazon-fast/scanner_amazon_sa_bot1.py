@@ -23,12 +23,13 @@ from postgres_storage import (
     save_state as save_postgres_state,
 )
 
+from contextlib import nullcontext
 from datetime import datetime
 from urllib.parse import urljoin
 from playwright.async_api import async_playwright
 from fast_search_fetch import fetch_search_page
 from fast_telegram_queue import enqueue
-from search_page_batch import confirms_no_results, page_tasks
+from search_page_batch import SearchTiming, confirms_no_results, page_tasks
 from telegram_product_buttons import product_keyboard
 from deal_offer_rules import (
     offer_payable_details, record_unrecognized, reviewed_promotion_details, select_qualifying_offer,
@@ -107,7 +108,7 @@ MIN_PRICE_DROP_PERCENT = 50.0
 MAX_CONCURRENT_PAGES = 8
 PAGE_WORKERS_PER_SEARCH = 8
 PRODUCT_PAGES_PER_SEARCH = 4
-MAX_CONCURRENT_SEARCHES = 3
+MAX_CONCURRENT_SEARCHES = 4
 MAX_PAGES_PER_SEARCH = 200
 MAX_ATTEMPTS_PER_PAGE = 4
 MAX_CONCURRENT_PRODUCTS = 50
@@ -1189,7 +1190,8 @@ async def process_card(snapshot, search_url, page_number, index, search_index, m
 # SCAN ONE PAGE
 # ------------------------------------------------------------
 
-async def _scan_one_page(context, search_url, page_number, search_index, page_url_override=None, attempt_limit=None, fast_page=None):
+async def _scan_one_page(context, search_url, page_number, search_index, page_url_override=None,
+                         attempt_limit=None, fast_page=None, timings=None):
     """Scan one page. A disabled Next button is strong end-of-results evidence.
 
     A 503, CAPTCHA, error page, or unconfirmed empty page is never treated as
@@ -1223,174 +1225,176 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
             print("URL:", page_url)
 
             try:
-                load_started = time.monotonic()
-                fetched = None
-                if fast_page is not None:
-                    fetched = await fetch_search_page(fast_page, page_url)
-                if fetched is not None:
-                    status = fetched["status"]
-                    title = fetched["title"]
-                    title_lower = title.lower()
-                    likely_error_title = any(marker in title_lower for marker in (
-                        "نعتذر", "sorry", "robot check", "captcha",
-                    ))
-                    if (status == 200 and not likely_error_title and not fetched["next_disabled"]
-                            and not confirms_no_results(fetched["body"])
-                            and not any(card["asin"] for card in fetched["cards"])):
-                        # Some pages need client rendering before the result grid appears.
+                async with PAGE_SEMAPHORE if PAGE_SEMAPHORE is not None else nullcontext():
+                    with timings.measure("fetch") if timings is not None else nullcontext():
+                        load_started = time.monotonic()
                         fetched = None
-
-                if fetched is not None:
-                    count = len(fetched["cards"])
-                    body_text = fetched["body"]
-                    next_state = fetched["next_state"]
-                    next_href = fetched["next_href"]
-                    next_disabled = fetched["next_disabled"]
-                    next_exists = fetched["next_exists"]
-                    final_url = fetched["url"]
-                else:
-                    if page is None:
-                        page = await context.new_page()
-                    cards = page.locator('[data-component-type="s-search-result"]')
-                    response = await page.goto(
-                        page_url,
-                        wait_until="commit",
-                        timeout=60000,
-                    )
-                    status = response.status if response else None
-                    title = await page.title()
-                    body_text = ""
-                    title_lower = title.lower()
-                    likely_error_title = (
-                        "نعتذر" in title
-                        or "sorry" in title_lower
-                        or "robot check" in title_lower
-                        or "captcha" in title_lower
-                    )
-
-                    if status != 200 or likely_error_title:
-                        try:
-                            body_text = (await page.locator("body").inner_text(timeout=2500))[:1500]
-                        except Exception:
-                            pass
-                        count = 0
-                    else:
-                        try:
-                            await cards.first.wait_for(timeout=9000)
-                        except Exception:
-                            pass
-                        count = await cards.count()
-                        try:
-                            body_text = (await page.locator("body").inner_text(timeout=2500))[:5000]
-                        except Exception:
-                            body_text = ""
-
-                    # Inspect Next only on a page that loaded without an HTTP error.
-                    next_state = "unknown"
-                    next_href = ""
-                    next_disabled = False
-                    next_exists = False
-                    if status == 200 and not likely_error_title:
-                        try:
-                            next_button = page.locator(".s-pagination-next").first
-                            if await next_button.count() > 0:
-                                next_exists = True
-                                next_class = (await next_button.get_attribute("class") or "").lower()
-                                next_aria = (await next_button.get_attribute("aria-disabled") or "").lower()
-                                next_href = (await next_button.get_attribute("href") or "").strip()
-                                next_disabled = (
-                                    "s-pagination-disabled" in next_class
-                                    or next_aria == "true"
-                                    or (not next_href and "s-pagination-disabled" in next_class)
-                                )
-                                next_state = "disabled" if next_disabled else ("enabled" if next_href else "unknown")
-                        except Exception:
-                            pass
-
-                    final_url = page.url
-
-                transport = "fetch" if fetched is not None else "navigation"
-                print(f"HTTP status: {status} | {transport} {time.monotonic() - load_started:.2f}s")
-                print("Final URL:", final_url)
-                print("Page title:", title)
-                print("Product cards:", count)
-                print("Next button:", next_state)
-
-                body_lower = body_text.lower()
-                is_amazon_error = (
-                    "نعتذر" in body_text
-                    or "sorry" in body_lower
-                    or "robot check" in body_lower
-                    or "captcha" in body_lower
-                    or "automated access" in body_lower
-                    or "request was throttled" in body_lower
-                    or status in {403, 408, 425, 429, 503}
-                    or (status is not None and status >= 500)
-                )
-
-                if status != 200:
-                    last_failure = f"HTTP {status}"
-                elif is_amazon_error or likely_error_title:
-                    last_failure = "Amazon error page"
-                else:
-                    last_failure = "HTTP 200 without confirmed product results"
-
-                if status == 200 and count > 0 and not (is_amazon_error or likely_error_title):
-                    total_pages = None
-                    if page_number == 1:
+                        if fast_page is not None:
+                            fetched = await fetch_search_page(fast_page, page_url)
                         if fetched is not None:
-                            total_pages = estimate_total_page_count([fetched["count_text"]])
+                            status = fetched["status"]
+                            title = fetched["title"]
+                            title_lower = title.lower()
+                            likely_error_title = any(marker in title_lower for marker in (
+                                "نعتذر", "sorry", "robot check", "captcha",
+                            ))
+                            if (status == 200 and not likely_error_title and not fetched["next_disabled"]
+                                    and not confirms_no_results(fetched["body"])
+                                    and not any(card["asin"] for card in fetched["cards"])):
+                                # Some pages need client rendering before the result grid appears.
+                                fetched = None
+
+                        if fetched is not None:
+                            count = len(fetched["cards"])
+                            body_text = fetched["body"]
+                            next_state = fetched["next_state"]
+                            next_href = fetched["next_href"]
+                            next_disabled = fetched["next_disabled"]
+                            next_exists = fetched["next_exists"]
+                            final_url = fetched["url"]
                         else:
-                            total_pages = await extract_total_page_count(page)
-                    try:
-                        card_snapshots = (
-                            fetched["cards"] if fetched is not None
-                            else await cards.evaluate_all(CARD_SNAPSHOT_JS)
+                            if page is None:
+                                page = await context.new_page()
+                            cards = page.locator('[data-component-type="s-search-result"]')
+                            response = await page.goto(
+                                page_url,
+                                wait_until="commit",
+                                timeout=60000,
+                            )
+                            status = response.status if response else None
+                            title = await page.title()
+                            body_text = ""
+                            title_lower = title.lower()
+                            likely_error_title = (
+                                "نعتذر" in title
+                                or "sorry" in title_lower
+                                or "robot check" in title_lower
+                                or "captcha" in title_lower
+                            )
+
+                            if status != 200 or likely_error_title:
+                                try:
+                                    body_text = (await page.locator("body").inner_text(timeout=2500))[:1500]
+                                except Exception:
+                                    pass
+                                count = 0
+                            else:
+                                try:
+                                    await cards.first.wait_for(timeout=9000)
+                                except Exception:
+                                    pass
+                                count = await cards.count()
+                                try:
+                                    body_text = (await page.locator("body").inner_text(timeout=2500))[:5000]
+                                except Exception:
+                                    body_text = ""
+
+                            # Inspect Next only on a page that loaded without an HTTP error.
+                            next_state = "unknown"
+                            next_href = ""
+                            next_disabled = False
+                            next_exists = False
+                            if status == 200 and not likely_error_title:
+                                try:
+                                    next_button = page.locator(".s-pagination-next").first
+                                    if await next_button.count() > 0:
+                                        next_exists = True
+                                        next_class = (await next_button.get_attribute("class") or "").lower()
+                                        next_aria = (await next_button.get_attribute("aria-disabled") or "").lower()
+                                        next_href = (await next_button.get_attribute("href") or "").strip()
+                                        next_disabled = (
+                                            "s-pagination-disabled" in next_class
+                                            or next_aria == "true"
+                                            or (not next_href and "s-pagination-disabled" in next_class)
+                                        )
+                                        next_state = "disabled" if next_disabled else ("enabled" if next_href else "unknown")
+                                except Exception:
+                                    pass
+
+                            final_url = page.url
+
+                        transport = "fetch" if fetched is not None else "navigation"
+                        print(f"HTTP status: {status} | {transport} {time.monotonic() - load_started:.2f}s")
+                        print("Final URL:", final_url)
+                        print("Page title:", title)
+                        print("Product cards:", count)
+                        print("Next button:", next_state)
+
+                        body_lower = body_text.lower()
+                        is_amazon_error = (
+                            "نعتذر" in body_text
+                            or "sorry" in body_lower
+                            or "robot check" in body_lower
+                            or "captcha" in body_lower
+                            or "automated access" in body_lower
+                            or "request was throttled" in body_lower
+                            or status in {403, 408, 425, 429, 503}
+                            or (status is not None and status >= 500)
                         )
-                    except Exception as e:
-                        raise RuntimeError(
-                            f"Could not extract product cards: {type(e).__name__}: {e}"
-                        ) from e
 
-                    return {
-                        "page_number": page_number,
-                        "success": True,
-                        "empty": False,
-                        "end_confirmed": next_disabled,
-                        "next_state": next_state,
-                        "next_href": next_href,
-                        "next_exists": next_exists,
-                        "asins": set(),
-                        "card_snapshots": card_snapshots,
-                        "listing_asins": {str(card["asin"]) for card in card_snapshots if card.get("asin")},
-                        "total_pages": total_pages,
-                        "products_saved": 0,
-                        "alerts_sent": 0,
-                    }
+                        if status != 200:
+                            last_failure = f"HTTP {status}"
+                        elif is_amazon_error or likely_error_title:
+                            last_failure = "Amazon error page"
+                        else:
+                            last_failure = "HTTP 200 without confirmed product results"
 
-                # An empty page is only terminal if Amazon clearly confirms it.
-                explicit_no_results = confirms_no_results(body_text)
+                        if status == 200 and count > 0 and not (is_amazon_error or likely_error_title):
+                            total_pages = None
+                            if page_number == 1:
+                                if fetched is not None:
+                                    total_pages = estimate_total_page_count([fetched["count_text"]])
+                                else:
+                                    total_pages = await extract_total_page_count(page)
+                            try:
+                                card_snapshots = (
+                                    fetched["cards"] if fetched is not None
+                                    else await cards.evaluate_all(CARD_SNAPSHOT_JS)
+                                )
+                            except Exception as e:
+                                raise RuntimeError(
+                                    f"Could not extract product cards: {type(e).__name__}: {e}"
+                                ) from e
 
-                if status == 200 and count == 0 and not is_amazon_error:
-                    if next_disabled or explicit_no_results:
-                        print("Confirmed empty/end page; no product cards.")
-                        result = empty_result(
-                            success=True,
-                            empty=True,
-                            end_confirmed=True,
-                            total_pages=0 if page_number == 1 else None,
-                        )
-                        result["next_state"] = next_state
-                        return result
+                            return {
+                                "page_number": page_number,
+                                "success": True,
+                                "empty": False,
+                                "end_confirmed": next_disabled,
+                                "next_state": next_state,
+                                "next_href": next_href,
+                                "next_exists": next_exists,
+                                "asins": set(),
+                                "card_snapshots": card_snapshots,
+                                "listing_asins": {str(card["asin"]) for card in card_snapshots if card.get("asin")},
+                                "total_pages": total_pages,
+                                "products_saved": 0,
+                                "alerts_sent": 0,
+                            }
 
-                    print(
-                        "HTTP 200 but no product cards and no reliable end marker. "
-                        "This is NOT considered end-of-results; retrying."
-                    )
-                else:
-                    print("Amazon error or incomplete results; this is NOT end-of-results.")
-                    if body_text:
-                        print(body_text[:500])
+                        # An empty page is only terminal if Amazon clearly confirms it.
+                        explicit_no_results = confirms_no_results(body_text)
+
+                        if status == 200 and count == 0 and not is_amazon_error:
+                            if next_disabled or explicit_no_results:
+                                print("Confirmed empty/end page; no product cards.")
+                                result = empty_result(
+                                    success=True,
+                                    empty=True,
+                                    end_confirmed=True,
+                                    total_pages=0 if page_number == 1 else None,
+                                )
+                                result["next_state"] = next_state
+                                return result
+
+                            print(
+                                "HTTP 200 but no product cards and no reliable end marker. "
+                                "This is NOT considered end-of-results; retrying."
+                            )
+                        else:
+                            print("Amazon error or incomplete results; this is NOT end-of-results.")
+                            if body_text:
+                                print(body_text[:500])
 
             except Exception as e:
                 last_failure = type(e).__name__
@@ -1401,7 +1405,8 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
                     min(attempt - 1, len(RETRY_DELAYS_SECONDS) - 1)
                 ]
                 print(f"Retrying page after {delay} seconds...")
-                await asyncio.sleep(delay)
+                with timings.measure("retry_wait") if timings is not None else nullcontext():
+                    await asyncio.sleep(delay)
 
         print(
             f"❌ Page {page_number} could not be confirmed after "
@@ -1414,24 +1419,19 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
             await page.close()
 
 
-# Global cap shared by all search URLs. The page worker acquires one slot
-# for fetching and retrying one page. Product parsing has its own cap.
+# Global cap shared by all search URLs. Each attempt releases its slot
+# before waiting to retry. Product parsing has its own cap.
 PAGE_SEMAPHORE = None
 PRODUCT_SEMAPHORE = None
 
 
 async def scan_one_page(context, search_url, page_number, search_index, page_url_override=None,
-                        attempt_limit=None, fast_page=None, capture_only=False):
+                        attempt_limit=None, fast_page=None, capture_only=False, timings=None):
     try:
-        if PAGE_SEMAPHORE is None:
-            result = await _scan_one_page(
-                context, search_url, page_number, search_index, page_url_override, attempt_limit, fast_page
-            )
-        else:
-            async with PAGE_SEMAPHORE:
-                result = await _scan_one_page(
-                    context, search_url, page_number, search_index, page_url_override, attempt_limit, fast_page
-                )
+        result = await _scan_one_page(
+            context, search_url, page_number, search_index, page_url_override,
+            attempt_limit, fast_page, timings,
+        )
     except Exception:
         if not capture_only:
             report_page(search_index, search_url, page_number, {}, new_page_metrics())
@@ -1523,7 +1523,18 @@ async def scan_one_search(context, search_url, search_index, fast_page=None):
     reported_total_pages = None
     repeated_pages = RepeatedPages()
     previous_next_url = None
-    fast_options = {"fast_page": fast_page} if fast_page is not None else {}
+    timings = SearchTiming()
+    fast_options = {"fast_page": fast_page, "timings": timings}
+
+    def checkpoint():
+        with timings.measure("checkpoint"):
+            save_tracking()
+
+    async def process_page(number, result, process_products):
+        with timings.measure("products"):
+            await finish_page(
+                search_url, number, search_index, result, process_products=process_products,
+            )
 
     next_to_fetch = page_number
     overrides = {}
@@ -1596,10 +1607,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None):
                 break
 
             product_pages[number] = asyncio.create_task(
-                finish_page(
-                    search_url, number, search_index, result,
-                    process_products=not repeated_pages.repeated(listing_asins),
-                )
+                process_page(number, result, not repeated_pages.repeated(listing_asins))
             )
             product_results[number] = result
             pages_scanned += int(not result.get("empty"))
@@ -1654,7 +1662,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None):
                     "total_pages": reported_total_pages,
                     "completed": False,
                 }
-                save_tracking()
+                checkpoint()
 
         else:
             tracking_data["scan_state"][search_url] = {
@@ -1674,7 +1682,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None):
             task.cancel()
         while product_pages:
             await collect_products(next(iter(product_pages)), product_pages)
-        save_tracking()
+        checkpoint()
 
     print(
         f"Search {search_index} totals — pages: {pages_scanned}, "
@@ -1683,6 +1691,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None):
     )
     status = tracking_data["scan_state"].get(search_url, {}).get("end_reason", "failed")
     record_event(BOT_ID, search_index, search_url, kind="finish", status=status)
+    print(f"Search timing {BOT_ID}/{search_index}: {timings.summary()}")
     return pages_scanned, products_saved, alerts_sent
 
 
@@ -1777,6 +1786,7 @@ async def scan_all_searches():
                 search_queue.put_nowait(job)
 
             worker_count = min(MAX_CONCURRENT_SEARCHES, len(SEARCH_URLS))
+            print(f"{BOT_ID}: {worker_count} search workers, {MAX_CONCURRENT_PAGES} active page attempts max.")
             for _ in range(worker_count):
                 search_queue.put_nowait(None)
 

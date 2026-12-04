@@ -4,12 +4,15 @@ import ast
 import asyncio
 import re
 import unittest
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
+from types import SimpleNamespace
 
 from fast_search_fetch import is_category_entry, is_search_results_url
 from scan_pagination import RepeatedPages, next_page_url
-from search_page_batch import confirms_no_results, page_tasks
+from search_page_batch import SearchTiming, confirms_no_results, page_tasks
 
 
 HERE = Path(__file__).parent
@@ -37,7 +40,7 @@ def search_loop(bot, fetch, process=None):
         print=lambda *a, **k: None, BOT_ID=f"test-{bot}", is_category_entry=is_category_entry,
         is_search_results_url=is_search_results_url, page_tasks=page_tasks, finish_page=finish_page,
         report_page=lambda *a, **k: None, new_page_metrics=lambda: {},
-        PAGE_WORKERS_PER_SEARCH=8, PRODUCT_PAGES_PER_SEARCH=4, MAX_PAGES_PER_SEARCH=200,
+        SearchTiming=SearchTiming, PAGE_WORKERS_PER_SEARCH=8, PRODUCT_PAGES_PER_SEARCH=4, MAX_PAGES_PER_SEARCH=200,
     )
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "search_loop", "exec"), namespace)
     return namespace["scan_one_search"], state["scan_state"], processed
@@ -138,6 +141,63 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempts, list(range(1, 201)))
         self.assertEqual(processed, attempts)
         self.assertEqual(states[BASE_URL]["end_reason"], "MAX_PAGES_SAFETY_CAP")
+
+    async def test_retry_wait_releases_the_shared_fetch_slot(self):
+        for bot in (1, 2, 3):
+            retry_wait = asyncio.Event()
+            allow_retry = asyncio.Event()
+            attempts = []
+
+            async def fetch(fast_page, url):
+                attempts.append(url)
+                throttled = len(attempts) == 1
+                return {
+                    "status": 503 if throttled else 200,
+                    "title": "Search",
+                    "body": "",
+                    "cards": [] if throttled else [{"asin": url}],
+                    "next_state": "enabled",
+                    "next_href": "",
+                    "next_disabled": False,
+                    "next_exists": True,
+                    "url": url,
+                }
+
+            async def pause(seconds):
+                self.assertEqual(seconds, 30)
+                retry_wait.set()
+                await allow_retry.wait()
+
+            source = ast.parse((HERE / f"scanner_amazon_sa_bot{bot}.py").read_text(encoding="utf-8"))
+            func = next(node for node in source.body if getattr(node, "name", None) == "_scan_one_page")
+            timing = SearchTiming()
+            namespace = dict(
+                asyncio=SimpleNamespace(sleep=pause), time=SimpleNamespace(monotonic=monotonic),
+                nullcontext=nullcontext, PAGE_SEMAPHORE=asyncio.Semaphore(1),
+                MAX_ATTEMPTS_PER_PAGE=2, RETRY_DELAYS_SECONDS=[30],
+                fetch_search_page=fetch, confirms_no_results=confirms_no_results,
+                print=lambda *a, **k: None,
+            )
+            exec(compile(ast.Module(body=[func], type_ignores=[]), "page_attempt", "exec"), namespace)
+            load_page = namespace["_scan_one_page"]
+            waiting = asyncio.create_task(load_page(
+                None, BASE_URL, 2, 1, "page-2", fast_page=object(), timings=timing,
+            ))
+            try:
+                await asyncio.wait_for(retry_wait.wait(), timeout=1)
+                fresh = await asyncio.wait_for(load_page(
+                    None, BASE_URL, 3, 2, "page-3", fast_page=object(), timings=timing,
+                ), timeout=1)
+                self.assertTrue(fresh["success"])
+                self.assertEqual(attempts, ["page-2", "page-3"])
+                allow_retry.set()
+                retried = await asyncio.wait_for(waiting, timeout=1)
+                self.assertTrue(retried["success"])
+                self.assertEqual(attempts, ["page-2", "page-3", "page-2"])
+            finally:
+                if not waiting.done():
+                    waiting.cancel()
+                    await asyncio.gather(waiting, return_exceptions=True)
 
     def test_reliable_empty_signals_in_both_languages(self):
         self.assertTrue(confirms_no_results("No results found"))
