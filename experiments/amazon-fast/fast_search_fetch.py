@@ -1,5 +1,6 @@
 """Fetch Amazon search documents from an existing Amazon browser page."""
 
+import asyncio
 import re
 from urllib.parse import parse_qs, urlsplit
 
@@ -93,7 +94,50 @@ def is_search_results_url(url):
     return SEARCH_PATH.fullmatch(urlsplit(url).path) is not None
 
 
+class FastSearchSession:
+    # Recover one interrupted evaluation after the existing tab navigates.
+
+    def __init__(self, page):
+        self.page = page
+        self.lock = asyncio.Lock()
+        self.generation = 0
+
+    async def fetch(self, url):
+        generation = self.generation
+        try:
+            return await _fetch_search_page(self.page, url)
+        except Exception as error:
+            message = str(error).lower()
+            if not any(marker in message for marker in (
+                "execution context was destroyed", "cannot find context with specified id",
+            )):
+                raise
+
+        async with self.lock:
+            if generation == self.generation:
+                await self.page.wait_for_load_state("domcontentloaded", timeout=5000)
+                current = urlsplit(self.page.url)
+                if (
+                    current.scheme != "https" or current.hostname != "www.amazon.sa"
+                    or current.path.lower().startswith(("/errors/validatecaptcha", "/ap/signin"))
+                ):
+                    raise RuntimeError("Amazon fetch tab navigated away from the search session.")
+                title = (await asyncio.wait_for(self.page.title(), timeout=5)).lower()
+                if any(marker in title for marker in ("robot check", "captcha", "نعتذر", "sorry", "access denied")):
+                    raise RuntimeError("Amazon fetch tab is displaying an access error.")
+                self.generation += 1
+                print("Amazon fetch tab recovered after navigation.")
+
+        return await _fetch_search_page(self.page, url)
+
+
 async def fetch_search_page(page, url):
+    if isinstance(page, FastSearchSession):
+        return await page.fetch(url)
+    return await _fetch_search_page(page, url)
+
+
+async def _fetch_search_page(page, url):
     """Return a page snapshot, or None when the URL needs regular navigation."""
     target = urlsplit(url)
     origin = urlsplit(page.url)

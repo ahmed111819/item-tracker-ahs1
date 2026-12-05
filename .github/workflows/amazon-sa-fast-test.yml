@@ -175,34 +175,11 @@ jobs:
           python -u experiments/amazon-fast/fast_telegram_queue.py --scan-done "$scan_done" &
           sender_pid=$!
 
-          run_bot() {
-            local script="$1"
-            local bot_id="$2"
-            local attempt=1
-            local status
-            while [ "$attempt" -le 3 ]; do
-              echo "Starting $script (attempt $attempt/3)"
-              if python -u "$script"; then
-                touch "$FAST_SCAN_PHASE_DIR/$bot_id.ready"
-                return 0
-              else
-                status=$?
-              fi
-              echo "$script exited with status $status"
-              if [ "$attempt" -eq 3 ] || [ -e "$FAST_SCAN_PHASE_DIR/$bot_id.started" ]; then
-                touch "$FAST_SCAN_PHASE_DIR/$bot_id.ready"
-                return "$status"
-              fi
-              attempt=$((attempt + 1))
-              sleep 20
-            done
-          }
-
-          run_bot experiments/amazon-fast/scanner_amazon_sa_bot1.py fast-test-bot1 &
+          python -u experiments/amazon-fast/run_fast_scanner.py experiments/amazon-fast/scanner_amazon_sa_bot1.py fast-test-bot1 &
           bot1_pid=$!
-          run_bot experiments/amazon-fast/scanner_amazon_sa_bot2.py fast-test-bot2 &
+          python -u experiments/amazon-fast/run_fast_scanner.py experiments/amazon-fast/scanner_amazon_sa_bot2.py fast-test-bot2 &
           bot2_pid=$!
-          run_bot experiments/amazon-fast/scanner_amazon_sa_bot3.py fast-test-bot3 &
+          python -u experiments/amazon-fast/run_fast_scanner.py experiments/amazon-fast/scanner_amazon_sa_bot3.py fast-test-bot3 &
           bot3_pid=$!
 
           status=0

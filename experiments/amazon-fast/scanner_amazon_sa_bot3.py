@@ -26,7 +26,7 @@ from datetime import datetime
 from urllib.parse import urljoin
 from playwright.async_api import async_playwright
 from fast_product_alerts import ProductAlert, ProductAlertBuffer, inspect_product_alerts
-from fast_search_fetch import fetch_search_page, is_category_entry, is_search_results_url
+from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_entry, is_search_results_url
 from fast_telegram_queue import enqueue
 from search_assignment import assigned_search_urls, restore_moved_search_history
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
@@ -378,9 +378,12 @@ def supabase_upsert_bot_state(payload):
 
 def load_tracking_from_backend():
     if STORAGE_BACKEND == "postgres":
+        started = time.monotonic()
+        print(f"{BOT_ID}: checking PostgreSQL tracking readiness.")
         assert_storage_ready(BOT_ID)
+        print(f"{BOT_ID}: downloading PostgreSQL tracking state.")
         payload = load_postgres_state(BOT_ID)
-        print(f"✅ Loaded {BOT_ID} tracking state from PostgreSQL.")
+        print(f"✅ Loaded {BOT_ID} tracking state from PostgreSQL in {time.monotonic() - started:.2f}s.")
         return payload
 
     if STORAGE_BACKEND == "supabase":
@@ -606,7 +609,6 @@ def supabase_import_legacy_registry():
 
 def initialize_central_registry():
     if STORAGE_BACKEND == "postgres":
-        assert_storage_ready(BOT_ID)
         print("✅ PostgreSQL tracking state and imported Telegram registry are ready.")
         return
     supabase_import_legacy_registry()
@@ -1744,7 +1746,7 @@ async def scan_all_searches():
                         home_response.status if home_response else None,
                     )
                     if os.environ.get("AMAZON_FAST_FETCH", "true").lower() == "true" and home_response and home_response.ok:
-                        fast_page = home_page
+                        fast_page = FastSearchSession(home_page)
                 finally:
                     if fast_page is None:
                         await home_page.close()

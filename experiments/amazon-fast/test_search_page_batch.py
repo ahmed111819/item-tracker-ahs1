@@ -3,6 +3,7 @@
 import ast
 import asyncio
 import re
+import subprocess
 import unittest
 from contextlib import nullcontext
 from datetime import datetime
@@ -10,10 +11,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fast_product_alerts import ProductAlert, ProductAlertBuffer
-from fast_search_fetch import is_category_entry, is_search_results_url
+from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_entry, is_search_results_url
+from run_fast_scanner import wait_for_start
 from scan_pagination import RepeatedPages, next_page_url
 from search_retry_rounds import (
     ACCESS_DENIED, ACCESS_PAUSED, MAX_SEARCH_ATTEMPTS, AccessDenials,
@@ -498,6 +500,83 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                 buffer.submit(ProductAlert("new", "coupon", "sig", "Product", 20, {}, None))
         self.assertEqual(enqueued, [])
         self.assertEqual(buffer.failures, 1)
+
+    async def test_concurrent_fetches_share_one_recovery_from_navigation(self):
+        moved = asyncio.Event()
+        peers_failed = asyncio.Event()
+        pending_errors = 0
+        waits = []
+
+        async def evaluate(script, url):
+            nonlocal pending_errors
+            if not moved.is_set():
+                pending_errors += 1
+                if pending_errors == 2:
+                    peers_failed.set()
+                raise RuntimeError("Page.evaluate: Execution context was destroyed, most likely because of a navigation.")
+            return {"status": 200, "url": url}
+
+        async def ready(*args, **kwargs):
+            waits.append((args, kwargs))
+            await peers_failed.wait()
+            moved.set()
+
+        async def title():
+            return "Amazon.sa"
+
+        page = SimpleNamespace(
+            url="https://www.amazon.sa/", evaluate=evaluate, wait_for_load_state=ready, title=title,
+        )
+        session = FastSearchSession(page)
+        urls = [BASE_URL, BASE_URL + "&page=2"]
+        results = await asyncio.wait_for(
+            asyncio.gather(*(fetch_search_page(session, url) for url in urls)), timeout=1,
+        )
+        self.assertEqual(results, [{"status": 200, "url": url} for url in urls])
+        self.assertEqual(len(waits), 1)
+        self.assertEqual(session.generation, 1)
+
+    async def test_denied_response_never_restarts_fetch_session(self):
+        calls = []
+
+        async def evaluate(script, url):
+            calls.append(url)
+            return {"status": 403}
+
+        page = SimpleNamespace(url="https://www.amazon.sa/", evaluate=evaluate)
+        result = await fetch_search_page(FastSearchSession(page), BASE_URL)
+        self.assertEqual(result, {"status": 403})
+        self.assertEqual(calls, [BASE_URL])
+
+    async def test_recovery_does_not_fetch_from_a_captcha_document(self):
+        async def evaluate(script, url):
+            raise RuntimeError("Page.evaluate: Execution context was destroyed.")
+
+        async def ready(*args, **kwargs):
+            page.url = "https://www.amazon.sa/errors/validateCaptcha"
+
+        page = SimpleNamespace(url="https://www.amazon.sa/", evaluate=evaluate, wait_for_load_state=ready)
+        with self.assertRaisesRegex(RuntimeError, "navigated away"):
+            await fetch_search_page(FastSearchSession(page), BASE_URL)
+
+    def test_initialization_timeout_terminates_only_unstarted_scanner(self):
+        marker = Mock()
+        marker.exists.return_value = False
+        scanner = Mock()
+        scanner.wait.side_effect = [subprocess.TimeoutExpired("scanner", 1), 0]
+        with patch("run_fast_scanner.time.monotonic", side_effect=[0, 119, 120]):
+            self.assertEqual(wait_for_start(scanner, marker, "fast-test-bot1"), 1)
+        scanner.terminate.assert_called_once()
+        scanner.kill.assert_not_called()
+
+    def test_initialized_scanner_has_no_startup_deadline(self):
+        marker = Mock()
+        marker.exists.return_value = True
+        scanner = Mock()
+        scanner.wait.return_value = 0
+        self.assertEqual(wait_for_start(scanner, marker, "fast-test-bot1"), 0)
+        scanner.wait.assert_called_once_with()
+        scanner.terminate.assert_not_called()
 
     def test_reliable_empty_signals_in_both_languages(self):
         self.assertTrue(confirms_no_results("No results found"))
