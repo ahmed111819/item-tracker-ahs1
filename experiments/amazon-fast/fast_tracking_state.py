@@ -7,6 +7,8 @@ import sys
 import zlib
 from time import monotonic
 
+from retry_policy import RETRY_DELAYS_SECONDS
+
 
 CHUNK_BYTES = 8 * 1024 * 1024
 READ_TIMEOUT = 20
@@ -212,7 +214,7 @@ def _write_with_selector(bot_id, packed):
 
 
 async def _write_snapshot(bot_id, packed):
-    writer = SnapshotReader(*snapshot_connection(30000), timeout=40, retry_delays=(2, 5, 10))
+    writer = SnapshotReader(*snapshot_connection(30000), timeout=40, retry_delays=RETRY_DELAYS_SECONDS)
     try:
         await writer.read(SAVE_SNAPSHOT, (bot_id, packed), f"{bot_id} snapshot save")
     finally:
