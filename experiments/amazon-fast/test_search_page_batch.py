@@ -37,7 +37,7 @@ HERE = Path(__file__).parent
 BASE_URL = "https://www.amazon.sa/s?k=test"
 
 
-def search_loop(bot, fetch, process=None):
+def search_loop(bot, fetch, process=None, *, max_concurrent_pages=8):
     source = ast.parse((HERE / f"scanner_amazon_sa_bot{bot}.py").read_text(encoding="utf-8"))
     nodes = [node for node in source.body if getattr(node, "name", None) in {
         "scan_one_search", "build_page_url",
@@ -65,6 +65,7 @@ def search_loop(bot, fetch, process=None):
         AMAZON_APOLOGY=AMAZON_APOLOGY,
         SERVICE_PAUSED=SERVICE_PAUSED,
         MAX_SEARCH_ATTEMPTS=MAX_SEARCH_ATTEMPTS, PAGE_WORKERS_PER_SEARCH=8, MAX_PAGES_PER_SEARCH=200,
+        MAX_CONCURRENT_PAGES=max_concurrent_pages,
     )
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "search_loop", "exec"), namespace)
     async def scan(*args, product_pool=None, **kwargs):
@@ -84,6 +85,20 @@ def page(number, *, asin=None, end=False, empty=False):
 
 
 class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
+    async def test_one_page_limit_avoids_speculative_fetch_after_confirmed_end(self):
+        for bot in (1, 2, 3):
+            requested = []
+
+            async def fetch(*args, **kwargs):
+                requested.append(args[2])
+                return page(args[2], end=True)
+
+            scan, states, processed = search_loop(bot, fetch, max_concurrent_pages=1)
+            await scan(None, BASE_URL, 1)
+            self.assertEqual(requested, [1])
+            self.assertEqual(processed, [1])
+            self.assertTrue(states[BASE_URL]["completed"])
+
     async def test_card_errors_keep_search_partial(self):
         async def fetch(*args, **kwargs):
             return {**page(args[2], end=True), "processing_errors": 2}

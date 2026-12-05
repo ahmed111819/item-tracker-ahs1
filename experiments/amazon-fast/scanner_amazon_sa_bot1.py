@@ -108,7 +108,7 @@ MIN_DISCOUNT_PERCENT = 30.0
 MIN_PROMOTION_DISCOUNT_PERCENT = 30.0
 MIN_PRICE_DROP_PERCENT = 50.0
 
-MAX_CONCURRENT_PAGES = 8
+MAX_CONCURRENT_PAGES = 1
 PAGE_WORKERS_PER_SEARCH = 8
 PRODUCT_PAGE_WORKERS = 8
 PRODUCT_PAGES_IN_MEMORY = 24
@@ -1515,15 +1515,16 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
         processing_errors += result.get("processing_errors", 0)
         seen_asins.update(result.get("asins", set()))
 
+    page_window = min(PAGE_WORKERS_PER_SEARCH, MAX_CONCURRENT_PAGES)
     print(
-        f"Search {search_index}: up to {PAGE_WORKERS_PER_SEARCH} concurrent page fetches "
+        f"Search {search_index}: up to {page_window} concurrent page fetches "
         "with independent product processing workers."
     )
     async with page_tasks() as product_pages, page_tasks() as pending_pages:
         for number in range(page_number, MAX_PAGES_PER_SEARCH + 1):
             rechecking_apology = retry_apology and number == page_number
             serial_page = rechecking_apology or follow_next_links
-            window_size = 1 if serial_page else PAGE_WORKERS_PER_SEARCH
+            window_size = 1 if serial_page else page_window
             window_end = min(number + window_size - 1, MAX_PAGES_PER_SEARCH)
             while next_to_fetch <= window_end:
                 override = previous_next_url if next_to_fetch == number else None
