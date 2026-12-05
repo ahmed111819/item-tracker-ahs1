@@ -8,12 +8,6 @@ on:
       - 'experiments/amazon-fast/**'
   workflow_dispatch:
     inputs:
-      mode:
-        description: 'Probe exports a sample CSV. Full sends labeled alerts to the existing Telegram topic.'
-        type: choice
-        options: [probe, full]
-        default: probe
-        required: true
       continuous:
         description: "Repeat the experimental run after a 5-minute rest"
         required: false
@@ -33,7 +27,7 @@ env:
 
 jobs:
   probe:
-    if: github.event_name == 'push' || inputs.mode == 'probe'
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -73,7 +67,7 @@ jobs:
           if-no-files-found: ignore
 
   scan:
-    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'full'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 355
     env:
@@ -230,7 +224,7 @@ jobs:
 
   start_next_run:
     needs: scan
-    if: ${{ always() && !cancelled() && github.event_name == 'workflow_dispatch' && inputs.mode == 'full' && inputs.continuous && (needs.scan.result == 'success' || needs.scan.result == 'failure') }}
+    if: ${{ always() && !cancelled() && github.event_name == 'workflow_dispatch' && inputs.continuous && (needs.scan.result == 'success' || needs.scan.result == 'failure') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -292,7 +286,7 @@ jobs:
           if [ "$remaining" -gt 0 ]; then
             sleep "$remaining"
           fi
-          jq -n --arg ref "$GITHUB_REF_NAME" '{ref:$ref,inputs:{mode:"full",continuous:true}}' |
+          jq -n --arg ref "$GITHUB_REF_NAME" '{ref:$ref,inputs:{continuous:true}}' |
             gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/amazon-sa-fast-test.yml/dispatches" --input -
       - name: Close SSH tunnel and remove key
         if: always()
