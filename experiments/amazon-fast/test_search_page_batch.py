@@ -2,6 +2,8 @@
 
 import ast
 import asyncio
+import gzip
+import json
 import re
 import subprocess
 import unittest
@@ -14,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fast_product_alerts import ProductAlert, ProductAlertBuffer
+from fast_tracking_state import SNAPSHOT_CHUNK, SNAPSHOT_INFO, SnapshotReader, read_snapshot
 from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_entry, is_search_results_url
 from run_fast_scanner import wait_for_start
 from scan_pagination import RepeatedPages, next_page_url
@@ -577,6 +580,90 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wait_for_start(scanner, marker, "fast-test-bot1"), 0)
         scanner.wait.assert_called_once_with()
         scanner.terminate.assert_not_called()
+
+    async def test_tracking_snapshot_reconnects_and_retries_only_the_stalled_chunk(self):
+        packed = gzip.compress(json.dumps({"products": {"B012345678": {"current_price": 12}}}).encode())
+        calls = []
+        closed = []
+        connections = 0
+        case = self
+
+        class Connection:
+            def __init__(self, number):
+                self.number = number
+
+            async def execute(self, statement, parameters, *, binary):
+                case.assertEqual(binary, statement == SNAPSHOT_CHUNK)
+                if statement == SNAPSHOT_INFO:
+                    row = {"size": len(packed), "version": "10", "row_id": "(0,1)"}
+                else:
+                    offset, length, bot, version, row_id = parameters
+                    case.assertEqual((bot, version, row_id), ("fast-test-bot2", "10", "(0,1)"))
+                    calls.append((self.number, offset))
+                    if self.number == 1 and offset == 9:
+                        await asyncio.Event().wait()
+                    row = {"chunk": packed[offset - 1:offset - 1 + length]}
+                return SimpleNamespace(fetchone=lambda: completed(row))
+
+            async def close(self):
+                closed.append(self.number)
+
+        async def completed(row):
+            return row
+
+        async def connect():
+            nonlocal connections
+            connections += 1
+            return Connection(connections)
+
+        reader = SnapshotReader(connect, ())
+        with (
+            patch("fast_tracking_state.CHUNK_BYTES", 8),
+            patch("fast_tracking_state.READ_TIMEOUT", 0.05),
+            patch("fast_tracking_state.READ_RETRY_DELAYS", (0, 0)),
+        ):
+            result = await asyncio.wait_for(read_snapshot("fast-test-bot2", reader.read), timeout=2)
+        await reader.close()
+
+        self.assertEqual(result["products"]["B012345678"]["current_price"], 12)
+        self.assertEqual(calls[:3], [(1, 1), (1, 9), (2, 9)])
+        self.assertEqual([offset for _, offset in calls].count(1), 1)
+        self.assertEqual(closed, [1, 2])
+
+    async def test_tracking_snapshot_restarts_from_metadata_when_the_row_changes(self):
+        versions = {
+            "1": gzip.compress(b'{"products":{"old":{}}}'),
+            "2": gzip.compress(b'{"products":{"current":{}}}'),
+        }
+        seen = []
+
+        async def read(statement, parameters, label):
+            if statement == SNAPSHOT_INFO:
+                version = "2" if seen else "1"
+                return {"size": len(versions[version]), "version": version, "row_id": "(0,1)"}
+            offset, length, _, version, _ = parameters
+            seen.append((version, offset))
+            if version == "1" and offset > 1:
+                return None
+            return {"chunk": versions[version][offset - 1:offset - 1 + length]}
+
+        with patch("fast_tracking_state.CHUNK_BYTES", 8):
+            payload = await read_snapshot("fast-test-bot2", read)
+        self.assertEqual(payload["products"], {"current": {}})
+        self.assertEqual(seen[:3], [("1", 1), ("1", 9), ("2", 1)])
+
+    async def test_tracking_snapshot_rejects_corrupt_gzip(self):
+        packed = bytearray(gzip.compress(b'{"products":{}}'))
+        packed[-8] ^= 1
+
+        async def read(statement, parameters, label):
+            if statement == SNAPSHOT_INFO:
+                return {"size": len(packed), "version": "1", "row_id": "(0,1)"}
+            offset, length, *_ = parameters
+            return {"chunk": packed[offset - 1:offset - 1 + length]}
+
+        with self.assertRaisesRegex(RuntimeError, "unreadable"):
+            await read_snapshot("fast-test-bot2", read)
 
     def test_reliable_empty_signals_in_both_languages(self):
         self.assertTrue(confirms_no_results("No results found"))

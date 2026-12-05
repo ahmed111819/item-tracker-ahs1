@@ -17,7 +17,6 @@ import random
 import time
 from postgres_storage import (
     assert_storage_ready,
-    load_state as load_postgres_state,
     save_state as save_postgres_state,
 )
 
@@ -28,6 +27,7 @@ from playwright.async_api import async_playwright
 from fast_product_alerts import ProductAlert, ProductAlertBuffer, inspect_product_alerts
 from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_entry, is_search_results_url
 from fast_telegram_queue import enqueue
+from fast_tracking_state import load_state as load_postgres_state
 from search_assignment import assigned_search_urls, restore_moved_search_history
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
 from search_retry_rounds import (
