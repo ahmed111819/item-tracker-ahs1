@@ -17,6 +17,7 @@ LABELS = {
     "AMAZON_ACCESS_DENIED": "أمازون رفض الطلب",
     "AMAZON_ACCESS_PAUSED": "توقف الجلب بعد رفض أمازون",
     "REPEATED_RESULT_PAGES": "توقّف بسبب تكرار النتائج",
+    "COMPLETED_REPEATED_RESULT_PAGES": "اكتمل الفحص عند تكرار النتائج",
     "RECOVERED_PAGE_TAIL_UNSCANNED": "استعيدت الصفحة وبقية الرابط غير مكتملة",
 }
 
@@ -73,8 +74,11 @@ def summarize(directory):
             if kind == "start":
                 row.update(status="in_progress", start=event["at"])
             elif kind == "finish":
-                row.update(status=event["status"], next_page=event.get("next_page"),
-                           failure_reason=event.get("failure_reason"))
+                if event["bot"].startswith("fast-test-bot") and event["status"] == "REPEATED_RESULT_PAGES":
+                    row.update(status="COMPLETED_REPEATED_RESULT_PAGES", next_page=None, failure_reason=None)
+                else:
+                    row.update(status=event["status"], next_page=event.get("next_page"),
+                               failure_reason=event.get("failure_reason"))
             elif kind == "page":
                 page = event["page"]
                 row["pages"][page] = row["pages"].get(page, False) or event["success"]

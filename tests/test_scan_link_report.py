@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scan_link_report import ALERT_KINDS, OFFER_KINDS, record_event, render_report
+from scan_link_report import ALERT_KINDS, OFFER_KINDS, record_event, render_report, summarize
 
 
 class ScanLinkReportTests(unittest.TestCase):
@@ -56,3 +56,21 @@ class ScanLinkReportTests(unittest.TestCase):
                 row = next(csv.DictReader(stream))
             self.assertEqual((row["bot"], row["status"]), ("fast-test-bot2", "failed"))
             self.assertEqual((row["next_page"], row["failure_reason"]), ("49", "Amazon error page"))
+
+    def test_experiment_reports_repeated_results_as_completed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            events = root / "events"
+            output = root / "report"
+            url = "https://www.amazon.sa/s?i=merchant-items"
+            with patch.dict(os.environ, SCAN_REPORT_DIR=str(events), GITHUB_STEP_SUMMARY=""):
+                for bot in ("bot1", "fast-test-bot1", "fast-test-bot2", "fast-test-bot3"):
+                    record_event(bot, 1, url, kind="start")
+                    record_event(bot, 1, url, kind="finish", status="REPEATED_RESULT_PAGES", next_page=176)
+                render_report(events, output)
+            regular, *experimental = summarize(events)
+            self.assertEqual(regular["status"], "REPEATED_RESULT_PAGES")
+            self.assertTrue(all(row["status"] == "COMPLETED_REPEATED_RESULT_PAGES" for row in experimental))
+            self.assertTrue(all(row["next_page"] is None for row in experimental))
+            report = (output / "scan-links.md").read_text(encoding="utf-8")
+            self.assertEqual(report.count("اكتمل الفحص عند تكرار النتائج"), 3)
