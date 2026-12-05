@@ -19,11 +19,11 @@ from fast_product_alerts import ProductAlert, ProductAlertBuffer
 from amazon_recovery import AMAZON_HOME, PROBE_URL, check_recovery, probe_page
 from fast_tracking_state import (
     SAVE_SNAPSHOT, SNAPSHOT_CHUNK, SNAPSHOT_INFO, SnapshotReader,
-    probe_snapshot_read, read_snapshot, save_state,
+    probe_snapshot_read, read_snapshot, save_state, snapshot_transfer,
 )
 from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_entry, is_search_results_url
 from fast_search_probe import ProbeAccessDenied, first_page_failure, request_probe_page
-from run_fast_scanner import wait_for_start
+from run_fast_scanner import STARTUP_TIMEOUT, wait_for_start
 from scan_pagination import RepeatedPages, next_page_url
 from search_retry_rounds import (
     ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY, MAX_SEARCH_ATTEMPTS, SERVICE_PAUSED, AccessDenials,
@@ -740,7 +740,7 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
         marker.exists.return_value = False
         scanner = Mock()
         scanner.wait.side_effect = [subprocess.TimeoutExpired("scanner", 1), 0]
-        with patch("run_fast_scanner.time.monotonic", side_effect=[0, 119, 120]):
+        with patch("run_fast_scanner.time.monotonic", side_effect=[0, STARTUP_TIMEOUT - 1, STARTUP_TIMEOUT]):
             self.assertEqual(wait_for_start(scanner, marker, "fast-test-bot1"), 1)
         scanner.terminate.assert_called_once()
         scanner.kill.assert_not_called()
@@ -753,6 +753,58 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wait_for_start(scanner, marker, "fast-test-bot1"), 0)
         scanner.wait.assert_called_once_with()
         scanner.terminate.assert_not_called()
+
+    async def test_large_snapshot_transfers_wait_for_each_other_and_release_on_cancel(self):
+        busy = False
+        blocked = asyncio.Event()
+        first_started = asyncio.Event()
+        later_started = asyncio.Event()
+        lock_paths = []
+
+        def flock(lock, flags):
+            nonlocal busy
+            lock_paths.append(lock.name)
+            if flags == 8:
+                busy = False
+            elif busy:
+                blocked.set()
+                raise BlockingIOError()
+            else:
+                busy = True
+
+        async def first():
+            async with snapshot_transfer(SNAPSHOT_CHUNK):
+                first_started.set()
+                await asyncio.Event().wait()
+
+        async def later():
+            async with snapshot_transfer(SAVE_SNAPSHOT):
+                later_started.set()
+
+        fake_fcntl = SimpleNamespace(flock=flock, LOCK_EX=2, LOCK_NB=4, LOCK_UN=8)
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict("os.environ", {"FAST_SCAN_PHASE_DIR": directory}),
+            patch.dict("sys.modules", {"fcntl": fake_fcntl}),
+        ):
+            first_task = asyncio.create_task(first())
+            await asyncio.wait_for(first_started.wait(), 2)
+            later_task = asyncio.create_task(later())
+            try:
+                await asyncio.wait_for(blocked.wait(), 2)
+                self.assertFalse(later_started.is_set())
+                async with snapshot_transfer(SNAPSHOT_INFO):
+                    self.assertTrue(busy)
+                first_task.cancel()
+                await asyncio.gather(first_task, return_exceptions=True)
+                await asyncio.wait_for(later_task, 2)
+                self.assertTrue(later_started.is_set())
+                self.assertFalse(busy)
+            finally:
+                first_task.cancel()
+                later_task.cancel()
+                await asyncio.gather(first_task, later_task, return_exceptions=True)
+            self.assertEqual({Path(name) for name in lock_paths}, {Path(directory) / "postgres-snapshot.lock"})
 
     async def test_tracking_snapshot_reconnects_and_retries_only_the_stalled_chunk(self):
         packed = gzip.compress(json.dumps({"products": {"B012345678": {"current_price": 12}}}).encode())
