@@ -22,7 +22,7 @@ from fast_tracking_state import (
     probe_snapshot_read, read_snapshot, save_state,
 )
 from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_entry, is_search_results_url
-from fast_search_probe import request_probe_page
+from fast_search_probe import ProbeAccessDenied, first_page_failure, request_probe_page
 from run_fast_scanner import wait_for_start
 from scan_pagination import RepeatedPages, next_page_url
 from search_retry_rounds import (
@@ -391,6 +391,29 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
             await request_probe_page(request, "Page 1")
         self.assertEqual(request.await_count, 5)
         self.assertEqual(sleep.await_count, 4)
+
+    async def test_live_probe_retries_202_missing_responses_and_incomplete_pages(self):
+        success = {"status": 200, "cards": [{"asin": "B000000001", "title": "Test product"}]}
+        request = AsyncMock(side_effect=[
+            {"status": 202}, None, {"status": 200, "cards": []}, OSError(), success,
+        ])
+        with patch("fast_search_probe.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            result = await request_probe_page(
+                request, "Page 1", validate=first_page_failure, retry_errors=(OSError,),
+            )
+        self.assertIs(result, success)
+        self.assertEqual(request.await_count, 5)
+        self.assertEqual([call.args for call in sleep.await_args_list], [(5,), (10,), (15,), (20,)])
+
+    async def test_live_probe_quits_on_an_explicit_challenge(self):
+        request = AsyncMock(return_value={"status": 202, "waf_action": "challenge"})
+        with (
+            patch("fast_search_probe.asyncio.sleep", new_callable=AsyncMock) as sleep,
+            self.assertRaisesRegex(ProbeAccessDenied, "HTTP 202"),
+        ):
+            await request_probe_page(request, "Amazon home")
+        request.assert_awaited_once()
+        sleep.assert_not_awaited()
 
     async def test_live_probe_quits_on_access_denial(self):
         request = AsyncMock(return_value={"status": 403})

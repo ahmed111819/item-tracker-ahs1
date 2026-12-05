@@ -16,6 +16,7 @@ async url => {
     const result = {
         status: response.status, url: response.url, title: '', body: '',
         retry_after: response.headers.get('Retry-After'),
+        waf_action: response.headers.get('x-amzn-waf-action') || '',
         count_text: '', cards: [], next_href: '', next_exists: false,
         next_disabled: false, next_state: 'unknown',
     };

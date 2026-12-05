@@ -8,9 +8,23 @@ from urllib.parse import urljoin, urlsplit
 from playwright.async_api import Error, async_playwright
 
 from fast_search_fetch import CATEGORY_NODES, fetch_search_page
+from fast_search_probe import ProbeAccessDenied, is_access_denied, navigate_probe_page, open_home, request_probe_page
 
 
 CARD_SELECTOR = '[data-component-type="s-search-result"][data-asin]'
+
+
+async def capture_category(page, url, *, read_next):
+    snapshot = await navigate_probe_page(page, url)
+    if not snapshot or snapshot["status"] != 200 or is_access_denied(snapshot):
+        return snapshot
+
+    cards = page.locator(CARD_SELECTOR)
+    await cards.first.wait_for(state="attached", timeout=5000)
+    snapshot["visible"] = await cards.evaluate_all("cards => cards.map(card => card.dataset.asin).filter(Boolean)")
+    next_button = page.locator(".s-pagination-next[href]").first
+    snapshot["next_href"] = await next_button.get_attribute("href") if read_next and await next_button.count() else None
+    return snapshot
 
 
 async def compare_categories(context, search_page):
@@ -23,34 +37,20 @@ async def compare_categories(context, search_page):
             started = perf_counter()
             phase = "navigation"
             try:
-                response = await navigation.goto(url, wait_until="domcontentloaded", timeout=20000)
-                status = response.status if response else None
-                visible = []
-                next_href = None
-                if status == 200:
-                    cards = navigation.locator(CARD_SELECTOR)
-                    await cards.first.wait_for(state="attached", timeout=5000)
-                    visible = await cards.evaluate_all(
-                        "cards => cards.map(card => card.dataset.asin).filter(Boolean)"
-                    )
-                    next_button = navigation.locator(".s-pagination-next[href]").first
-                    if number == 1 and await next_button.count():
-                        next_href = await next_button.get_attribute("href")
+                label = f"Category {node} page {number}"
+                response = await request_probe_page(
+                    lambda: capture_category(navigation, url, read_next=number == 1),
+                    f"{label} navigation", retry_errors=(Error,),
+                )
+                status, visible, next_href = response["status"], response["visible"], response["next_href"]
                 nav_seconds = perf_counter() - started
-                if status != 200:
-                    print(f"Category {node} page {number}: navigation HTTP {status}", flush=True)
-                    all_match = False
-                    break
 
                 phase = "fetch"
                 started = perf_counter()
-                snapshot = await fetch_search_page(search_page, url)
+                snapshot = await request_probe_page(
+                    lambda: fetch_search_page(search_page, url), f"{label} fetch", retry_errors=(Error,),
+                )
                 fast_seconds = perf_counter() - started
-                if not snapshot or snapshot["status"] != 200:
-                    status = snapshot["status"] if snapshot else "unsupported"
-                    print(f"Category {node} page {number}: fetch HTTP {status} in {fast_seconds:.2f}s", flush=True)
-                    all_match = False
-                    break
 
                 fast = [card["asin"] for card in snapshot["cards"] if card["asin"]]
                 priced = sum(bool(card["price_text"]) for card in snapshot["cards"] if card["asin"])
@@ -78,7 +78,9 @@ async def compare_categories(context, search_page):
                         all_match = False
                         break
                     print(f"Category {node}: Next path {urlsplit(url).path}", flush=True)
-            except Error as error:
+            except ProbeAccessDenied:
+                raise
+            except (Error, RuntimeError) as error:
                 detail = str(error).splitlines()[0]
                 print(f"Category {node} page {number}: {phase} {detail}", flush=True)
                 all_match = False
@@ -101,9 +103,7 @@ async def main():
 
             await context.route("**/*", skip_assets)
             search_page = await context.new_page()
-            home = await search_page.goto("https://www.amazon.sa/", wait_until="domcontentloaded", timeout=30000)
-            if home is None or not home.ok:
-                raise RuntimeError(f"Amazon home returned HTTP {home.status if home else '?'}")
+            await request_probe_page(lambda: open_home(search_page), "Amazon home", retry_errors=(Error,))
             await compare_categories(context, search_page)
         finally:
             await browser.close()
