@@ -4,6 +4,8 @@ import asyncio
 import base64
 import html
 import json
+from contextlib import suppress
+from html.parser import HTMLParser
 from pathlib import Path
 from time import time
 from urllib.parse import urlsplit
@@ -23,7 +25,42 @@ RETRY_SECONDS = 5
 RUN_SECONDS = 480
 CHALLENGE = ("captcha", "robot check", "access denied", "automated access")
 APOLOGY = ("نعتذر", "sorry")
-CSP = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:">'
+
+
+class ResponseText(HTMLParser):
+    ignored = {"script", "style", "template", "noscript"}
+
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.title = []
+        self.in_title = False
+        self.in_body = False
+        self.skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.ignored:
+            self.skip += 1
+        elif tag == "title":
+            self.in_title = True
+        elif tag == "body":
+            self.in_body = True
+
+    def handle_endtag(self, tag):
+        if tag in self.ignored:
+            self.skip = max(self.skip - 1, 0)
+        elif tag == "title":
+            self.in_title = False
+        elif tag == "body":
+            self.in_body = False
+
+    def handle_data(self, data):
+        if self.skip:
+            return
+        if self.in_title:
+            self.title.append(data)
+        elif self.in_body:
+            self.parts.append(data)
 
 
 def headers_for(response):
@@ -42,16 +79,20 @@ async def capture(context, name, row, response=None, cards=()):
     target = OUT / f"{name}.jpg"
     if target.exists():
         return
-    tab = await context.new_page()
+    tab = None
     try:
-        # Render Amazon's returned HTML in an inert frame. This does not
-        # re-request the page or load any of its scripts or remote assets.
-        original = ""
+        # Read text from the original response and show it as evidence without
+        # rendering executable or remote content from the returned HTML.
+        response_text = ResponseText()
         if response:
             try:
-                original = await response.text()
+                response_text.feed((await response.text())[:400000])
             except Exception:
                 pass
+        actual_title = redact_body(" ".join(response_text.title)) or row["title"]
+        actual_body = redact_body(" ".join(response_text.parts)) or row.get("excerpt", "")
+        if not cards:
+            report("response_text", filename=target.name, status=row["status"], title=actual_title, excerpt=actual_body)
         if cards:
             entries = []
             for card in cards[:5]:
@@ -59,16 +100,15 @@ async def capture(context, name, row, response=None, cards=()):
                 price = html.escape(card.get("price_text") or "")
                 entries.append(f"<li>{title} <small>{price}</small></li>")
             details = "<ul>" + "".join(entries) + "</ul>"
-        elif original:
-            details = (f'<iframe sandbox style="width:100%;height:335px;border:1px solid #dae0e6" '
-                       f'srcdoc="{html.escape(CSP + original[:400000], quote=True)}"></iframe>')
         else:
-            details = f"<p>{html.escape(row.get('reason', 'No response body available.'))}</p>"
+            details = (f"<h2>Response text</h2><p dir='auto'>{html.escape(actual_body or 'No response text available.')}</p>"
+                       f"<p>Recorded outcome: {html.escape(row['reason'])}</p>")
         label = html.escape(f"Amazon.sa fast fetch | Page {row['page']} | Attempt {row['attempt']} | HTTP {row['status']}")
         extra = html.escape(
-            f"{row['cards']} product cards | Title: {row['title'] or '—'} | "
+            f"{row['cards']} product cards | Title: {actual_title or '—'} | "
             f"Retry-After: {row['retry_after'] or 'not provided'}"
         )
+        tab = await context.new_page()
         await tab.set_content(
             '<meta charset="utf-8"><style>body{font:18px system-ui;margin:26px;color:#172234}'
             'h1{font-size:26px} small{color:#37495d}li{margin:.75em 0}</style>'
@@ -83,8 +123,12 @@ async def capture(context, name, row, response=None, cards=()):
         for offset in range(0, len(encoded), 1800):
             print(f"IMAGE {target.name} {encoded[offset:offset + 1800]}", flush=True)
         print("::endgroup::", flush=True)
+    except Exception as error:
+        report("screenshot_error", filename=target.name, reason=type(error).__name__)
     finally:
-        await tab.close()
+        if tab is not None:
+            with suppress(Exception):
+                await tab.close()
 
 
 def is_challenge(result):
