@@ -4,7 +4,7 @@ on:
     branches: ["experiments/amazon-fetch-diagnostic-dec05"]
     paths:
       - ".github/workflows/amazon-fetch-diagnostic.yml"
-      - "experiments/amazon-fast/home_then_amazon_search.py"
+      - "experiments/amazon-fast/incognito_search_diagnostic.py"
 permissions:
   contents: read
 jobs:
@@ -20,5 +20,5 @@ jobs:
           python-version: "3.12"
       - name: Install browser test dependency
         run: python -m pip install "playwright>=1.50,<2"
-      - name: Navigate from the Amazon homepage then verify one search
-        run: python -u experiments/amazon-fast/home_then_amazon_search.py
+      - name: Test two search links in an incognito Chrome context
+        run: python -u experiments/amazon-fast/incognito_search_diagnostic.py
