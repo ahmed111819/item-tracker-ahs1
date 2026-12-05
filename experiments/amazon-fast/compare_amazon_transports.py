@@ -14,14 +14,17 @@ CARD = '[data-component-type="s-search-result"][data-asin]:not([data-asin=""])'
 async def observe(response, method, number, cards, started):
     headers = response.headers if response else {}
     detail = ResponseText()
+    raw = ""
     if response is not None and (response.status != 200 or not cards):
-        detail.feed((await response.text())[:300000])
+        raw = (await response.text())[:300000]
+        detail.feed(raw)
     title = redact_body(" ".join(detail.title))
     body = redact_body(" ".join(detail.parts))
     print("COMPARE " + json.dumps({
         "method": method, "page": number, "status": response.status if response else None,
         "cards": len(cards), "title": title, "error_body": body,
-        "headers": {k: headers[k] for k in ("server", "x-cache", "via", "retry-after", "content-type") if k in headers},
+        "headers": {k: headers[k] for k in ("server", "x-cache", "via", "retry-after", "content-type", "x-amzn-waf-action") if k in headers},
+        "waf_script_marker": any(t in raw.lower() for t in ("awswaf.com", "challenge.js", "awschallenge")),
         "seconds": round(perf_counter() - started, 2),
     }, ensure_ascii=False), flush=True)
     return bool(response and response.status == 200 and cards)
