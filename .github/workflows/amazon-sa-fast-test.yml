@@ -72,7 +72,6 @@ jobs:
     timeout-minutes: 355
     outputs:
       amazon_retry_at: ${{ steps.scan_bots.outputs.amazon_retry_at || steps.amazon_recovery.outputs.amazon_retry_at }}
-      rest_min_seconds: ${{ steps.scan_report.outputs.rest_min_seconds }}
     env:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -213,27 +212,7 @@ jobs:
       - name: Summarize scanner links
         id: scan_report
         if: ${{ always() && steps.checkout_scan.outcome == 'success' }}
-        run: |
-          python scan_link_report.py scan-report-events scan-report
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          from scan_link_report import COMPLETE_STATUSES
-
-          rows = json.loads(Path("scan-report/scan-links.json").read_text(encoding="utf-8"))
-          rows = [row for row in rows if row["bot"].startswith("fast-test-bot")]
-          incomplete = [row for row in rows if row["status"] not in COMPLETE_STATUSES]
-          if rows and not incomplete:
-              minimum = 60
-          elif incomplete and all(row["failure_reason"] == "HTTP 503" for row in incomplete):
-              minimum = 120
-          else:
-              minimum = 300
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-              output.write(f"rest_min_seconds={minimum}\n")
-          PY
+        run: python scan_link_report.py scan-report-events scan-report
       - name: Upload scanner link report
         if: ${{ always() && steps.scan_report.outcome == 'success' }}
         uses: actions/upload-artifact@v4
@@ -278,12 +257,8 @@ jobs:
         id: rest
         env:
           AMAZON_RETRY_AT: ${{ needs.scan.outputs.amazon_retry_at }}
-          REST_MIN_SECONDS: ${{ needs.scan.outputs.rest_min_seconds }}
         run: |
-          case "$REST_MIN_SECONDS" in
-            60|120) rest_seconds=$(shuf -i "$REST_MIN_SECONDS-300" -n 1) ;;
-            *) rest_seconds=300 ;;
-          esac
+          rest_seconds=$(shuf -i 60-300 -n 1)
           echo "Scheduled rest: ${rest_seconds}s."
           deadline=$(( $(date +%s) + rest_seconds ))
           if [[ "$AMAZON_RETRY_AT" =~ ^[0-9]+$ ]] && [ "$AMAZON_RETRY_AT" -gt "$deadline" ]; then

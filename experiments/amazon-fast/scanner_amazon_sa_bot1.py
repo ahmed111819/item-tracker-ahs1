@@ -27,6 +27,7 @@ from fast_telegram_queue import enqueue
 from fast_tracking_state import load_state as load_postgres_state, save_state as save_postgres_state
 from search_assignment import assigned_search_urls
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
+from retry_policy import MAX_ATTEMPTS
 from search_retry_rounds import (
     ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY, MAX_SEARCH_ATTEMPTS, SERVICE_PAUSED, AccessDenials,
     is_amazon_apology, mark_scan_phase, retry_unfinished_searches, wait_for_first_passes,
@@ -245,7 +246,7 @@ def supabase_request(method, resource, **kwargs):
         **kwargs.pop("headers", {}),
     }
     retryable_statuses = {429, 500, 502, 503, 504, 520, 522, 524}
-    for attempt in range(1, 4):
+    for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             response = requests.request(
                 method,
@@ -255,21 +256,21 @@ def supabase_request(method, resource, **kwargs):
                 **kwargs,
             )
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
-            if attempt == 3:
+            if attempt == MAX_ATTEMPTS:
                 raise
             pause = 5 * attempt
             print(
                 f"⚠️ Supabase request timed out or disconnected "
-                f"(attempt {attempt}/3); retrying in {pause}s."
+                f"(attempt {attempt}/{MAX_ATTEMPTS}); retrying in {pause}s."
             )
             time.sleep(pause)
             continue
 
-        if response.status_code in retryable_statuses and attempt < 3:
+        if response.status_code in retryable_statuses and attempt < MAX_ATTEMPTS:
             pause = 5 * attempt
             print(
                 f"⚠️ Supabase returned HTTP {response.status_code} "
-                f"(attempt {attempt}/3); retrying in {pause}s."
+                f"(attempt {attempt}/{MAX_ATTEMPTS}); retrying in {pause}s."
             )
             time.sleep(pause)
             continue
@@ -295,23 +296,23 @@ def supabase_storage_request(method, object_key, **kwargs):
         f"{SUPABASE_STORAGE_BUCKET}/{object_key}"
     )
     retryable_statuses = {429, 500, 502, 503, 504, 520, 522, 524}
-    for attempt in range(1, 4):
+    for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             response = requests.request(
                 method, url, headers=headers, timeout=(15, 180), **kwargs
             )
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
-            if attempt == 3:
+            if attempt == MAX_ATTEMPTS:
                 raise
             pause = 5 * attempt
-            print(f"⚠️ Supabase Storage request failed (attempt {attempt}/3); retrying in {pause}s.")
+            print(f"⚠️ Supabase Storage request failed (attempt {attempt}/{MAX_ATTEMPTS}); retrying in {pause}s.")
             time.sleep(pause)
             continue
-        if response.status_code in retryable_statuses and attempt < 3:
+        if response.status_code in retryable_statuses and attempt < MAX_ATTEMPTS:
             pause = 5 * attempt
             print(
                 f"⚠️ Supabase Storage returned HTTP {response.status_code} "
-                f"(attempt {attempt}/3); retrying in {pause}s."
+                f"(attempt {attempt}/{MAX_ATTEMPTS}); retrying in {pause}s."
             )
             time.sleep(pause)
             continue
@@ -1585,8 +1586,6 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
                 report_page(search_index, search_url, number, {}, new_page_metrics())
                 if end_reason in {ACCESS_DENIED, ACCESS_PAUSED, SERVICE_PAUSED}:
                     print(f"{BOT_ID} search {search_index}: stopping at page {number} ({reason}).")
-                elif retry_apology or (end_reason == AMAZON_APOLOGY and attempt > 1):
-                    print(f"Search {search_index}: page {number} remains unconfirmed ({reason}); ending this link for the round.")
                 elif attempt < MAX_SEARCH_ATTEMPTS:
                     print(f"Search {search_index}: deferring page {number} ({reason}) to a later pass.")
                 else:

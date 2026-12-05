@@ -10,11 +10,11 @@ from time import time
 from urllib.parse import urlsplit
 
 from fast_search_fetch import fetch_search_page
+from retry_policy import random_rest_seconds
 from search_retry_rounds import retry_deadline
 
 
 STATE_ID = "fast-test-amazon-recovery"
-REST_SECONDS = 300
 AMAZON_HOME = "https://www.amazon.sa/"
 PROBE_URL = (
     "https://www.amazon.sa/s?i=grocery"
@@ -105,7 +105,7 @@ async def check_recovery(retry_at, probe, *, now=time):
         print(f"Amazon recovery probe failed ({type(error).__name__}).", flush=True)
         header = None
     current = now()
-    return max(int(current) + REST_SECONDS, retry_deadline(header, current))
+    return max(int(current) + random_rest_seconds(), retry_deadline(header, current))
 
 
 def main():
@@ -114,7 +114,7 @@ def main():
     args = parser.parse_args()
     if args.remember is not None:
         deadlines = (int(path.name.removeprefix("retry-after-")) for path in args.remember.glob("retry-after-*"))
-        retry_at = max(int(time()) + REST_SECONDS, max(deadlines, default=0))
+        retry_at = max(int(time()) + random_rest_seconds(), max(deadlines, default=0))
         emit_cooldown(retry_at)
         write_cooldown(retry_at)
         return

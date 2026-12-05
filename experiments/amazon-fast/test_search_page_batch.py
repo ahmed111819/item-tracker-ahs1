@@ -383,32 +383,32 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
             waves.append((links, attempt))
             deferred.discard("recoverable")
 
-        with patch("search_retry_rounds.asyncio.sleep", new=fake_sleep):
+        with (
+            patch("search_retry_rounds.asyncio.sleep", new=fake_sleep),
+            patch("search_retry_rounds.random_rest_seconds", side_effect=[60, 183, 300]),
+        ):
             await retry_unfinished_searches(
                 ["done", "stuck", "recoverable"], deferred.__contains__, run_round,
             )
         self.assertEqual(waves, [(["stuck", "recoverable"], 2), (["stuck"], 3), (["stuck"], 4)])
-        self.assertEqual(delays, [30, 60, 120])
+        self.assertEqual(delays, [60, 183, 300])
 
-    async def test_apology_retries_once_before_ordinary_waits(self):
-        deferred = {"error"}
+    async def test_apologies_use_the_same_bounded_retry_rounds(self):
         waves = []
-        delays = []
-
-        async def sleep(seconds):
-            delays.append(seconds)
 
         async def run_round(links, attempt):
-            waves.append((links, attempt, list(delays)))
-            deferred.update(links)
+            waves.append((links, attempt))
 
-        with patch("search_retry_rounds.asyncio.sleep", new=sleep):
+        with (
+            patch("search_retry_rounds.asyncio.sleep", new_callable=AsyncMock) as sleep,
+            patch("search_retry_rounds.random_rest_seconds", return_value=120),
+        ):
             await retry_unfinished_searches(
-                ["done", "apology", "error"], deferred.__contains__, run_round,
+                ["done", "apology", "error"], lambda job: job == "error", run_round,
                 is_apology=lambda job: job == "apology",
             )
-        self.assertEqual(waves, [(["apology"], 2, []), (["error"], 2, [30]),
-                                 (["error"], 3, [30, 60]), (["error"], 4, [30, 60, 120])])
+        self.assertEqual(waves, [(["apology", "error"], attempt) for attempt in (2, 3, 4)])
+        self.assertEqual([call.args for call in sleep.await_args_list], [(120,)] * 3)
 
     async def test_apology_retry_fetches_only_the_failed_page_if_it_still_fails(self):
         for bot in (1, 2, 3):

@@ -57,7 +57,8 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertIn("always() && !cancelled()", job_condition)
         self.assertIn("inputs.continuous", job_condition)
         self.assertIn("needs.scan.result == 'failure'", job_condition)
-        self.assertIn("$(date +%s) + 300", rest)
+        self.assertIn("shuf -i 60-300 -n 1", rest)
+        self.assertIn('deadline="$AMAZON_RETRY_AT"', rest)
         dispatch = rest.split("      - name: Queue the next run", 1)[1]
         self.assertIn("always() && !cancelled() && steps.rest.outcome == 'success'", dispatch)
         self.assertLess(dispatch.index('sleep "$remaining"'), dispatch.index("gh api --method POST"))

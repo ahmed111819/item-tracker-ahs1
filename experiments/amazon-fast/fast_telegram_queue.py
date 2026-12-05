@@ -8,9 +8,12 @@ import math
 import os
 import time
 import uuid
+from collections import Counter
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
+
+from retry_policy import MAX_ATTEMPTS, random_rest_seconds
 
 PREFIX = "fast-test|"
 TELEGRAM_SENDER_ID = "fast-test-telegram"
@@ -19,7 +22,6 @@ MIN_INTERVAL = 5
 DRAIN_SECONDS = 600
 POLL_INTERVAL = 3
 CLAIM_RECHECK_SECONDS = 15
-DEFAULT_RATE_LIMIT_WAIT = 60
 
 
 def shared_alert_key(queue_key):
@@ -230,6 +232,7 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
     next_request = 0
     rate_limited_until = 0
     busy_until = {}
+    attempts = Counter()
     sent = 0
     while True:
         current_time = now()
@@ -258,7 +261,8 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
             continue
 
         busy_until = {key: until for key, until in busy_until.items() if until > current_time}
-        ready = (row for row in rows if row["alert_key"] not in busy_until)
+        ready = (row for row in rows if row["alert_key"] not in busy_until
+                 and attempts[row["alert_key"]] < MAX_ATTEMPTS)
         row = max(ready, key=lambda candidate: candidate["details"]["priority"], default=None)
         if row is None:
             if deadline is not None:
@@ -271,6 +275,7 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
             busy_until[key] = now() + CLAIM_RECHECK_SECONDS
             continue
 
+        attempts[key] += 1
         photo = bool(details["image_url"]) and not details.get("text_only")
         try:
             response = send(details, photo)
@@ -299,7 +304,7 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
             parameters = reply.get("parameters")
             retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
             specified = isinstance(retry_after, int) and not isinstance(retry_after, bool) and retry_after > 0
-            delay = max(MIN_INTERVAL, retry_after if specified else DEFAULT_RATE_LIMIT_WAIT)
+            delay = max(MIN_INTERVAL, retry_after if specified else random_rest_seconds())
             received_at = now()
             next_request = rate_limited_until = received_at + delay
             method = "sendPhoto" if photo else "sendMessage"
@@ -309,6 +314,8 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
                 f"{reported_wait}; waiting {delay}s until {utc_timestamp(next_request)}.", flush=True,
             )
             update(key, "pending", retry_at=next_request)
+            if attempts[key] == MAX_ATTEMPTS:
+                print("Telegram retry limit reached for one alert; kept pending for the next run.", flush=True)
             continue
         if photo and code == 400:
             update(key, "pending", text_only=True)
