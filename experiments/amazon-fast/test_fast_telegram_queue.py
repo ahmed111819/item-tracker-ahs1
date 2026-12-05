@@ -99,24 +99,21 @@ class TelegramQueueTests(unittest.TestCase):
 
     def test_missing_rate_limit_duration_uses_logged_fallback(self):
         replies = [response(429, parameters=None), response(200, ok=True)]
-        with (
-            patch("builtins.print") as log,
-            patch("fast_telegram_queue.random_rest_seconds", return_value=120),
-        ):
+        with patch("builtins.print") as log:
             self.assertEqual(self.run_queue([message("high", 80, photo=True)], replies), 1)
         self.assertIn("sendPhoto", log.call_args_list[0].args[0])
-        self.assertIn("retry_after missing or invalid; waiting 120s", log.call_args_list[0].args[0])
-        self.assertEqual([request[1] for request in self.requests], [0, 120])
+        self.assertIn("retry_after missing or invalid; waiting 5s", log.call_args_list[0].args[0])
+        self.assertEqual([request[1] for request in self.requests], [0, 5])
 
-    def test_rate_limited_alert_stays_pending_after_four_attempts(self):
+    def test_rate_limited_alert_stays_pending_after_four_retries(self):
         rows = [message("high", 80), message("low", 40)]
-        replies = [response(429, parameters={"retry_after": 70})] * 4
+        replies = [response(429, parameters={"retry_after": 70})] * 5
         replies.append(response(200, ok=True))
         self.assertEqual(self.run_queue(rows, replies), 1)
         self.assertEqual([call[:2] for call in self.requests],
-                         [("high", 0), ("high", 70), ("high", 140), ("high", 210), ("low", 280)])
+                         [("high", 0), ("high", 70), ("high", 140), ("high", 210), ("high", 280), ("low", 350)])
         self.assertEqual(self.pending["high"]["details"]["delivery"], "pending")
-        self.assertEqual(self.pending["high"]["details"]["retry_at"], 280)
+        self.assertEqual(self.pending["high"]["details"]["retry_at"], 350)
 
     def test_queued_label_removed_for_photos_and_text(self):
         details = {"text": "<b>بوت التجربة</b>\n\nOffer", "image_url": "photo", "keyboard": None}

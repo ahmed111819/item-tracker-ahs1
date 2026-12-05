@@ -372,27 +372,25 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(states[BASE_URL]["total_pages"], 5)
             self.assertTrue(states[BASE_URL]["completed"])
 
-    async def test_live_probe_recovers_on_fourth_attempt_and_honors_retry_after(self):
+    async def test_live_probe_recovers_on_last_retry_and_honors_retry_after(self):
         throttled = {"status": 503, "retry_after": "350"}
+        unavailable = {"status": 503}
         success = {"status": 200, "cards": [{"asin": "B000000001"}]}
-        request = AsyncMock(side_effect=[throttled, TimeoutError(), {"status": 503}, success])
-        with (
-            patch("fast_search_probe.random_rest_seconds", side_effect=[60, 120, 300]),
-            patch("fast_search_probe.asyncio.sleep", new_callable=AsyncMock) as sleep,
-        ):
+        request = AsyncMock(side_effect=[throttled, TimeoutError(), unavailable, unavailable, success])
+        with patch("fast_search_probe.asyncio.sleep", new_callable=AsyncMock) as sleep:
             self.assertIs(await request_probe_page(request, "Page 1"), success)
-        self.assertEqual(request.await_count, 4)
-        self.assertEqual([call.args for call in sleep.await_args_list], [(351,), (120,), (300,)])
+        self.assertEqual(request.await_count, 5)
+        self.assertEqual([call.args for call in sleep.await_args_list], [(351,), (10,), (15,), (20,)])
 
-    async def test_live_probe_stops_after_four_transient_failures(self):
+    async def test_live_probe_stops_after_four_retries(self):
         request = AsyncMock(return_value={"status": 503})
         with (
             patch("fast_search_probe.asyncio.sleep", new_callable=AsyncMock) as sleep,
-            self.assertRaisesRegex(RuntimeError, "HTTP 503 .*4/4"),
+            self.assertRaisesRegex(RuntimeError, "HTTP 503 .*5/5"),
         ):
             await request_probe_page(request, "Page 1")
-        self.assertEqual(request.await_count, 4)
-        self.assertEqual(sleep.await_count, 3)
+        self.assertEqual(request.await_count, 5)
+        self.assertEqual(sleep.await_count, 4)
 
     async def test_live_probe_quits_on_access_denial(self):
         request = AsyncMock(return_value={"status": 403})
@@ -404,7 +402,7 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
         request.assert_awaited_once()
         sleep.assert_not_awaited()
 
-    async def test_retry_rounds_only_revisit_failed_links_up_to_four_total_attempts(self):
+    async def test_retry_rounds_only_revisit_failed_links_up_to_four_retries(self):
         deferred = {"stuck", "recoverable"}
         waves = []
         delays = []
@@ -416,15 +414,12 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
             waves.append((links, attempt))
             deferred.discard("recoverable")
 
-        with (
-            patch("search_retry_rounds.asyncio.sleep", new=fake_sleep),
-            patch("search_retry_rounds.random_rest_seconds", side_effect=[60, 183, 300]),
-        ):
+        with patch("search_retry_rounds.asyncio.sleep", new=fake_sleep):
             await retry_unfinished_searches(
                 ["done", "stuck", "recoverable"], deferred.__contains__, run_round,
             )
-        self.assertEqual(waves, [(["stuck", "recoverable"], 2), (["stuck"], 3), (["stuck"], 4)])
-        self.assertEqual(delays, [60, 183, 300])
+        self.assertEqual(waves, [(["stuck", "recoverable"], 2), (["stuck"], 3), (["stuck"], 4), (["stuck"], 5)])
+        self.assertEqual(delays, [5, 10, 15, 20])
 
     async def test_apologies_use_the_same_bounded_retry_rounds(self):
         waves = []
@@ -432,16 +427,13 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
         async def run_round(links, attempt):
             waves.append((links, attempt))
 
-        with (
-            patch("search_retry_rounds.asyncio.sleep", new_callable=AsyncMock) as sleep,
-            patch("search_retry_rounds.random_rest_seconds", return_value=120),
-        ):
+        with patch("search_retry_rounds.asyncio.sleep", new_callable=AsyncMock) as sleep:
             await retry_unfinished_searches(
                 ["done", "apology", "error"], lambda job: job == "error", run_round,
                 is_apology=lambda job: job == "apology",
             )
-        self.assertEqual(waves, [(["apology", "error"], attempt) for attempt in (2, 3, 4)])
-        self.assertEqual([call.args for call in sleep.await_args_list], [(120,)] * 3)
+        self.assertEqual(waves, [(["apology", "error"], attempt) for attempt in (2, 3, 4, 5)])
+        self.assertEqual([call.args for call in sleep.await_args_list], [(5,), (10,), (15,), (20,)])
 
     async def test_apology_retry_fetches_only_the_failed_page_if_it_still_fails(self):
         for bot in (1, 2, 3):

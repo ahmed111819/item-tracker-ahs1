@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 
-from retry_policy import MAX_ATTEMPTS, random_rest_seconds
+from retry_policy import MAX_ATTEMPTS, RETRY_DELAYS_SECONDS
 
 
 STARTUP_TIMEOUT = 120
@@ -46,7 +46,7 @@ def run_scanner(script, bot_id, directory):
             print(f"{script} exited with status {status}")
             if started.exists() or attempt == MAX_ATTEMPTS:
                 return status
-            delay = random_rest_seconds()
+            delay = RETRY_DELAYS_SECONDS[attempt - 1]
             print(f"{bot_id}: waiting {delay}s before restarting initialization.")
             time.sleep(delay)
     finally:

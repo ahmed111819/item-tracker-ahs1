@@ -12,7 +12,7 @@ from time import perf_counter, time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fast_search_fetch import fetch_search_page
-from retry_policy import MAX_ATTEMPTS, random_rest_seconds
+from retry_policy import MAX_ATTEMPTS, RETRY_DELAYS_SECONDS
 from search_retry_rounds import retry_deadline
 
 
@@ -52,7 +52,7 @@ async def request_probe_page(request, label):
         if attempt == MAX_ATTEMPTS:
             raise RuntimeError(f"{label} {failure} (attempt {attempt}/{MAX_ATTEMPTS})")
         now = int(time())
-        delay = max(random_rest_seconds(), retry_deadline(retry_after, now) - now)
+        delay = max(RETRY_DELAYS_SECONDS[attempt - 1], retry_deadline(retry_after, now) - now)
         print(f"{label} {failure} (attempt {attempt}/{MAX_ATTEMPTS}); retrying in {delay}s.", flush=True)
         await asyncio.sleep(delay)
 

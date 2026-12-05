@@ -27,7 +27,7 @@ from fast_telegram_queue import enqueue
 from fast_tracking_state import load_state as load_postgres_state, save_state as save_postgres_state
 from search_assignment import assigned_search_urls, restore_moved_search_history
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
-from retry_policy import MAX_ATTEMPTS
+from retry_policy import MAX_ATTEMPTS, RETRY_DELAYS_SECONDS
 from search_retry_rounds import (
     ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY, MAX_SEARCH_ATTEMPTS, SERVICE_PAUSED, AccessDenials,
     is_amazon_apology, mark_scan_phase, retry_unfinished_searches, wait_for_first_passes,
@@ -109,7 +109,6 @@ MAX_PAGES_PER_SEARCH = 200
 MAX_ATTEMPTS_PER_PAGE = 1
 MAX_CONCURRENT_PRODUCTS = 500
 VERBOSE_PRODUCT_LOGS = False
-RETRY_DELAYS_SECONDS = [30, 60, 120]
 
 
 # ------------------------------------------------------------
@@ -198,7 +197,7 @@ def upload_drive_json(name, local_path):
     """Upload one Drive JSON file, retrying transient rate-limit/server errors."""
     raw = Path(local_path).read_bytes()
     with _drive_io_lock:
-        for attempt, delay in enumerate([0, 4, 10, 25], start=1):
+        for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
                 file_id = _drive_ids.get(name)
                 media = MediaIoBaseUpload(io.BytesIO(raw), mimetype="application/json", resumable=False)
@@ -220,12 +219,12 @@ def upload_drive_json(name, local_path):
                         for marker in ("userratelimitexceeded", "ratelimitexceeded", "rate limit")
                     ))
                 )
-                if not retryable or attempt == 4:
+                if not retryable or attempt == MAX_ATTEMPTS:
                     raise
-                pause = delay + random.uniform(0.2, 1.5)
+                pause = RETRY_DELAYS_SECONDS[attempt - 1]
                 print(
                     f"⚠️ Drive upload for {name} hit a transient error "
-                    f"(attempt {attempt}/4); retrying in {pause:.1f}s."
+                    f"(attempt {attempt}/{MAX_ATTEMPTS}); retrying in {pause}s."
                 )
                 time.sleep(pause)
 
@@ -249,7 +248,7 @@ def supabase_request(method, resource, **kwargs):
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
             if attempt == MAX_ATTEMPTS:
                 raise
-            pause = 5 * attempt
+            pause = RETRY_DELAYS_SECONDS[attempt - 1]
             print(
                 f"⚠️ Supabase request timed out or disconnected "
                 f"(attempt {attempt}/{MAX_ATTEMPTS}); retrying in {pause}s."
@@ -258,7 +257,7 @@ def supabase_request(method, resource, **kwargs):
             continue
 
         if response.status_code in retryable_statuses and attempt < MAX_ATTEMPTS:
-            pause = 5 * attempt
+            pause = RETRY_DELAYS_SECONDS[attempt - 1]
             print(
                 f"⚠️ Supabase returned HTTP {response.status_code} "
                 f"(attempt {attempt}/{MAX_ATTEMPTS}); retrying in {pause}s."
@@ -295,12 +294,12 @@ def supabase_storage_request(method, object_key, **kwargs):
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
             if attempt == MAX_ATTEMPTS:
                 raise
-            pause = 5 * attempt
+            pause = RETRY_DELAYS_SECONDS[attempt - 1]
             print(f"⚠️ Supabase Storage request failed (attempt {attempt}/{MAX_ATTEMPTS}); retrying in {pause}s.")
             time.sleep(pause)
             continue
         if response.status_code in retryable_statuses and attempt < MAX_ATTEMPTS:
-            pause = 5 * attempt
+            pause = RETRY_DELAYS_SECONDS[attempt - 1]
             print(
                 f"⚠️ Supabase Storage returned HTTP {response.status_code} "
                 f"(attempt {attempt}/{MAX_ATTEMPTS}); retrying in {pause}s."

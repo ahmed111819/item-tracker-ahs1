@@ -13,7 +13,7 @@ from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
-from retry_policy import MAX_ATTEMPTS, random_rest_seconds
+from retry_policy import MAX_ATTEMPTS, RETRY_DELAYS_SECONDS
 
 PREFIX = "fast-test|"
 TELEGRAM_SENDER_ID = "fast-test-telegram"
@@ -304,7 +304,9 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
             parameters = reply.get("parameters")
             retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
             specified = isinstance(retry_after, int) and not isinstance(retry_after, bool) and retry_after > 0
-            delay = max(MIN_INTERVAL, retry_after if specified else random_rest_seconds())
+            delay = RETRY_DELAYS_SECONDS[min(attempts[key], len(RETRY_DELAYS_SECONDS)) - 1]
+            if specified:
+                delay = max(delay, retry_after)
             received_at = now()
             next_request = rate_limited_until = received_at + delay
             method = "sendPhoto" if photo else "sendMessage"
