@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fast_product_alerts import ProductAlert, ProductAlertBuffer
-from fast_tracking_state import SNAPSHOT_CHUNK, SNAPSHOT_INFO, SnapshotReader, read_snapshot
+from fast_tracking_state import SAVE_SNAPSHOT, SNAPSHOT_CHUNK, SNAPSHOT_INFO, SnapshotReader, read_snapshot, save_state
 from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_entry, is_search_results_url
 from run_fast_scanner import wait_for_start
 from scan_pagination import RepeatedPages, next_page_url
@@ -45,10 +45,13 @@ def search_loop(bot, fetch, process=None):
             if process is not None:
                 await process(number)
 
+    async def save_tracking():
+        pass
+
     namespace = dict(
         re=re, asyncio=asyncio, datetime=datetime, time=SimpleNamespace(monotonic=monotonic),
         RepeatedPages=RepeatedPages, next_page_url=next_page_url, scan_one_page=fetch,
-        tracking_data=state, record_event=lambda *a, **k: None, save_tracking=lambda: None,
+        tracking_data=state, record_event=lambda *a, **k: None, save_tracking=save_tracking,
         print=lambda *a, **k: None, BOT_ID=f"test-{bot}", is_category_entry=is_category_entry,
         is_search_results_url=is_search_results_url, page_tasks=page_tasks, finish_page=finish_page,
         report_page=lambda *a, **k: None, new_page_metrics=lambda: {},
@@ -73,6 +76,17 @@ def page(number, *, asin=None, end=False, empty=False):
 
 
 class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
+    async def test_card_errors_keep_search_partial(self):
+        async def fetch(*args, **kwargs):
+            return {**page(args[2], end=True), "processing_errors": 2}
+
+        for bot in (1, 2, 3):
+            scan, states, _ = search_loop(bot, fetch)
+            await scan(None, BASE_URL, 1)
+            self.assertEqual(states[BASE_URL]["end_reason"], "PRODUCT_PROCESSING_ERRORS")
+            self.assertEqual(states[BASE_URL]["processing_errors"], 2)
+            self.assertFalse(states[BASE_URL]["completed"])
+
     async def test_short_search_cancels_surplus_requests_and_processes_only_twenty_pages(self):
         for bot in (1, 2, 3):
             attempts = []
@@ -616,12 +630,12 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
             connections += 1
             return Connection(connections)
 
-        reader = SnapshotReader(connect, ())
         with (
             patch("fast_tracking_state.CHUNK_BYTES", 8),
             patch("fast_tracking_state.READ_TIMEOUT", 0.05),
             patch("fast_tracking_state.READ_RETRY_DELAYS", (0, 0)),
         ):
+            reader = SnapshotReader(connect, ())
             result = await asyncio.wait_for(read_snapshot("fast-test-bot2", reader.read), timeout=2)
         await reader.close()
 
@@ -629,6 +643,48 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[:3], [(1, 1), (1, 9), (2, 9)])
         self.assertEqual([offset for _, offset in calls].count(1), 1)
         self.assertEqual(closed, [1, 2])
+
+    async def test_tracking_save_keeps_a_consistent_snapshot_and_retries_same_bytes(self):
+        payload = {"products": {"original": {}}}
+        attempted = []
+        case = self
+
+        class Retryable(Exception):
+            pass
+
+        class Connection:
+            async def execute(self, statement, parameters, *, binary):
+                case.assertEqual(statement, SAVE_SNAPSHOT)
+                case.assertEqual(parameters[0], "fast-test-bot1")
+                attempted.append(parameters[1])
+                if len(attempted) == 1:
+                    payload["products"]["new"] = {}
+                    raise Retryable()
+                return SimpleNamespace(fetchone=self.fetchone)
+
+            async def fetchone(self):
+                return {"bot_id": "fast-test-bot1"}
+
+            async def close(self):
+                pass
+
+        async def connect():
+            return Connection()
+
+        async def compress_in_test(function, *args, **kwargs):
+            return function(*args, **kwargs)
+
+        with (
+            patch("fast_tracking_state.snapshot_connection", return_value=(connect, (Retryable,))),
+            patch("fast_tracking_state.asyncio.sleep"),
+            patch("fast_tracking_state.asyncio.to_thread", side_effect=compress_in_test),
+            patch("fast_tracking_state.sys", SimpleNamespace(platform="linux")),
+        ):
+            size = await save_state("fast-test-bot1", payload)
+
+        self.assertEqual(attempted, [attempted[0]] * 2)
+        self.assertEqual(size, len(attempted[0]))
+        self.assertEqual(json.loads(gzip.decompress(attempted[0])), {"products": {"original": {}}})
 
     async def test_tracking_snapshot_restarts_from_metadata_when_the_row_changes(self):
         versions = {

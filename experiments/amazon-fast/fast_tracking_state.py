@@ -25,16 +25,26 @@ SNAPSHOT_CHUNK = """
     WHERE bot_id = %s AND xmin::text = %s AND ctid = %s::tid
 """
 
+SAVE_SNAPSHOT = """
+    INSERT INTO public.bot_state (bot_id, payload_gzip, updated_at)
+    VALUES (%s, %b, now())
+    ON CONFLICT (bot_id) DO UPDATE
+        SET payload_gzip = EXCLUDED.payload_gzip, updated_at = EXCLUDED.updated_at
+    RETURNING bot_id
+"""
+
 
 class SnapshotChanged(Exception):
     """One of the reads observed a newer row version."""
 
 
 class SnapshotReader:
-    def __init__(self, connect, transient_errors):
+    def __init__(self, connect, transient_errors, *, timeout=None, retry_delays=None):
         self.connect = connect
         self.transient_errors = (TimeoutError, *transient_errors)
         self.connection = None
+        self.timeout = READ_TIMEOUT if timeout is None else timeout
+        self.retry_delays = READ_RETRY_DELAYS if retry_delays is None else retry_delays
 
     async def close(self):
         if self.connection is not None:
@@ -50,7 +60,7 @@ class SnapshotReader:
     async def _read_once(self, statement, parameters):
         pending = asyncio.create_task(self._query(statement, parameters))
         try:
-            return await asyncio.wait_for(asyncio.shield(pending), timeout=READ_TIMEOUT)
+            return await asyncio.wait_for(asyncio.shield(pending), timeout=self.timeout)
         finally:
             if not pending.done():
                 # Discard the stalled connection before cancelling its local
@@ -62,16 +72,16 @@ class SnapshotReader:
                     await asyncio.gather(pending, return_exceptions=True)
 
     async def read(self, statement, parameters, label):
-        for attempt in range(len(READ_RETRY_DELAYS) + 1):
+        for attempt in range(len(self.retry_delays) + 1):
             try:
                 return await self._read_once(statement, parameters)
             except self.transient_errors as error:
                 await self.close()
                 sqlstate = getattr(error, "sqlstate", None) or ""
-                if attempt == len(READ_RETRY_DELAYS) or sqlstate.startswith(("28", "3D")):
-                    raise RuntimeError(f"Could not read {label} ({type(error).__name__}).") from None
-                delay = READ_RETRY_DELAYS[attempt]
-                print(f"{label}: read attempt {attempt + 1} failed ({type(error).__name__}); retrying in {delay}s.")
+                if attempt == len(self.retry_delays) or sqlstate.startswith(("28", "3D")):
+                    raise RuntimeError(f"{label} failed ({type(error).__name__}).") from None
+                delay = self.retry_delays[attempt]
+                print(f"{label}: attempt {attempt + 1} failed ({type(error).__name__}); retrying in {delay}s.")
                 await asyncio.sleep(delay)
 
 
@@ -122,7 +132,7 @@ async def read_snapshot(bot_id, read):
     return payload
 
 
-async def _load_state(bot_id):
+def snapshot_connection(statement_timeout):
     import psycopg
     from postgres_storage import _database_url
     from psycopg.rows import dict_row
@@ -130,14 +140,51 @@ async def _load_state(bot_id):
     async def connect():
         return await psycopg.AsyncConnection.connect(
             _database_url(), row_factory=dict_row, autocommit=True,
-            connect_timeout=8, options="-c statement_timeout=15000",
+            connect_timeout=8, options=f"-c statement_timeout={statement_timeout}",
         )
 
-    reader = SnapshotReader(connect, (psycopg.OperationalError, psycopg.errors.QueryCanceled))
+    return connect, (psycopg.OperationalError, psycopg.errors.QueryCanceled)
+
+
+async def _load_state(bot_id):
+    reader = SnapshotReader(*snapshot_connection(15000))
     try:
         return await read_snapshot(bot_id, reader.read)
     finally:
         await reader.close()
+
+
+async def save_state(bot_id, payload):
+    # Freeze the exact state on the event loop before workers can change it.
+    started = monotonic()
+    snapshot = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    frozen = monotonic()
+    packed = await asyncio.to_thread(gzip.compress, snapshot, compresslevel=6)
+    compressed = monotonic()
+    if sys.platform == "win32":
+        # Playwright needs the main Proactor loop; psycopg needs a Selector loop.
+        await asyncio.to_thread(_write_with_selector, bot_id, packed)
+    else:
+        await _write_snapshot(bot_id, packed)
+    print(
+        f"{bot_id}: saved {len(packed):,} tracking bytes "
+        f"({frozen - started:.2f}s serialize, {compressed - frozen:.2f}s compress, "
+        f"{monotonic() - compressed:.2f}s write)."
+    )
+    return len(packed)
+
+
+def _write_with_selector(bot_id, packed):
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        runner.run(_write_snapshot(bot_id, packed))
+
+
+async def _write_snapshot(bot_id, packed):
+    writer = SnapshotReader(*snapshot_connection(30000), timeout=40, retry_delays=(2, 5, 10))
+    try:
+        await writer.read(SAVE_SNAPSHOT, (bot_id, packed), f"{bot_id} snapshot save")
+    finally:
+        await writer.close()
 
 
 def load_state(bot_id):

@@ -30,7 +30,7 @@ def shared_alert_key(queue_key):
     return None if key.startswith("digest|") else key
 
 
-def enqueue(key, *, priority, text, image_url=None, keyboard=None):
+def enqueue(key, *, priority, text, image_url=None, keyboard=None, source=None):
     from postgres_storage import _connect
 
     if not math.isfinite(priority) or not -1 <= priority <= 100:
@@ -41,6 +41,7 @@ def enqueue(key, *, priority, text, image_url=None, keyboard=None):
         "text": text,
         "image_url": image_url,
         "keyboard": keyboard,
+        "source": source,
     }, ensure_ascii=False, allow_nan=False)
     queue_key = PREFIX + key
     with _connect() as connection:
@@ -84,6 +85,50 @@ def pending_messages():
             """,
             (PREFIX + "%",),
         ).fetchall()
+
+
+def recover_stale_deliveries():
+    from postgres_storage import _connect
+
+    with _connect() as connection:
+        recovered = connection.execute(
+            """
+            UPDATE public.alert_registry
+            SET details = details || '{"delivery":"uncertain","reason":"interrupted_sender"}'::jsonb,
+                updated_at = now()
+            WHERE alert_key LIKE %s AND status = 'reserved' AND details->>'delivery' = 'sending'
+                AND updated_at <= now() - make_interval(secs => %s)
+            """,
+            (PREFIX + "%", SHARED_RESERVATION_SECONDS),
+        ).rowcount
+    if recovered:
+        print(f"::warning title=Telegram delivery needs review::{recovered} interrupted deliveries marked uncertain.", flush=True)
+    return recovered
+
+
+def queue_status():
+    from postgres_storage import _connect
+
+    with _connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT details->>'delivery' AS delivery, count(*) AS count
+            FROM public.alert_registry
+            WHERE alert_key LIKE %s AND status = 'reserved' AND details ? 'delivery'
+            GROUP BY 1
+            """, (PREFIX + "%",),
+        ).fetchall()
+    return {row["delivery"]: row["count"] for row in rows}
+
+
+def record_confirmed_delivery(source):
+    if source and (
+        source.get("run_id"), source.get("run_attempt")
+    ) == (os.getenv("GITHUB_RUN_ID"), os.getenv("GITHUB_RUN_ATTEMPT")):
+        from scan_link_report import record_event
+
+        record_event(source["bot"], source["index"], source["url"],
+                     kind="telegram_sent", alert_kind=source["alert_kind"])
 
 
 def update_delivery(key, delivery, **details):
@@ -135,7 +180,11 @@ def update_delivery(key, delivery, **details):
             if not finished:
                 raise RuntimeError("Shared Telegram alert reservation changed before finalization.")
 
-        payload = details if delivery == "sent" else {**current, **details}
+        payload = {**current, **details}
+        if delivery == "sent":
+            payload = details.copy()
+            if current.get("source"):
+                payload["source"] = current["source"]
         write_delivery(connection, key, delivery, payload)
         return True
 
@@ -236,7 +285,9 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
             if isinstance(decoded, dict):
                 reply = decoded
         if response.ok and reply.get("ok"):
-            update(key, "sent", message_id=reply.get("result", {}).get("message_id"))
+            if not update(key, "sent", message_id=reply.get("result", {}).get("message_id")):
+                raise RuntimeError("Telegram accepted a message but its delivery could not be recorded.")
+            record_confirmed_delivery(details.get("source"))
             sent += 1
             priority = details["priority"]
             label = f"{priority:.2f}% discount" if priority >= 0 else "promotion digest"
@@ -284,6 +335,7 @@ def main():
     scan_done = args.scan_done.exists if args.scan_done else None
     if scan_done:
         print("Telegram sender is watching the queue while scanners run.", flush=True)
+    recover_stale_deliveries()
     with requests.Session() as session:
         def send(details, photo):
             method = "sendPhoto" if photo else "sendMessage"
@@ -294,7 +346,10 @@ def main():
             )
 
         sent = deliver(pending_messages, send, update_delivery, scan_done=scan_done)
-    print(f"Telegram queue: {sent} sent; {len(pending_messages())} pending.", flush=True)
+    status = queue_status()
+    print(f"Telegram queue: {sent} sent; {status.get('pending', 0)} pending; "
+          f"{status.get('sending', 0)} interrupted or in flight; {status.get('uncertain', 0)} uncertain; "
+          f"{status.get('rejected', 0)} rejected.", flush=True)
 
 
 if __name__ == "__main__":

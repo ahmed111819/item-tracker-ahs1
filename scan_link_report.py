@@ -18,6 +18,7 @@ LABELS = {
     "AMAZON_ACCESS_PAUSED": "توقف الجلب بعد رفض أمازون",
     "REPEATED_RESULT_PAGES": "توقّف بسبب تكرار النتائج",
     "COMPLETED_REPEATED_RESULT_PAGES": "اكتمل الفحص عند تكرار النتائج",
+    "PRODUCT_PROCESSING_ERRORS": "اكتمل جزئيًا بسبب أخطاء معالجة المنتجات",
     "RECOVERED_PAGE_TAIL_UNSCANNED": "استعيدت الصفحة وبقية الرابط غير مكتملة",
 }
 
@@ -66,7 +67,7 @@ def summarize(directory):
                 continue  # A stopped process may leave a final partial line.
             key = (event["bot"], event["index"], event["url"])
             row = links.setdefault(key, dict(
-                pages={}, found={kind: set() for kind in OFFER_KINDS},
+                pages={}, processing_errors={}, found={kind: set() for kind in OFFER_KINDS},
                 products=set(), unknown=set(), sent=dict.fromkeys(ALERT_KINDS, 0),
                 status="not_started", elapsed_seconds=0, start=None, next_page=None, failure_reason=None,
             ))
@@ -82,12 +83,17 @@ def summarize(directory):
             elif kind == "page":
                 page = event["page"]
                 row["pages"][page] = row["pages"].get(page, False) or event["success"]
+                row["processing_errors"][page] = max(
+                    row["processing_errors"].get(page, 0), event.get("processing_errors", 0),
+                )
                 row["products"].update(event["products"])
                 row["unknown"].update(event["unknown"])
                 for offer_kind in OFFER_KINDS:
                     row["found"][offer_kind].update(event["found"][offer_kind])
                 for alert_kind in ALERT_KINDS:
                     row["sent"][alert_kind] += event["sent"][alert_kind]
+            elif kind == "telegram_sent" and event.get("alert_kind") in ALERT_KINDS:
+                row["sent"][event["alert_kind"]] += 1
             if kind in {"page", "finish"} and row["start"] is not None:
                 row["elapsed_seconds"] = max(0, round(event["at"] - row["start"]))
 
@@ -95,6 +101,7 @@ def summarize(directory):
         pages_ok = sum(row["pages"].values())
         yield dict(bot=bot, link_number=index, url=url, status=row["status"],
                    pages_opened=pages_ok, pages_failed=len(row["pages"]) - pages_ok,
+                   processing_errors=sum(row["processing_errors"].values()),
                    unique_products=len(row["products"]),
                    **{f"found_{kind}": len(row["found"][kind]) for kind in OFFER_KINDS},
                    **{f"sent_{kind}": row["sent"][kind] for kind in ALERT_KINDS},
@@ -106,7 +113,7 @@ def summarize(directory):
 def render_report(directory, output):
     rows = list(summarize(directory))
     output.mkdir(parents=True, exist_ok=True)
-    fields = ["bot", "link_number", "url", "status", "pages_opened", "pages_failed",
+    fields = ["bot", "link_number", "url", "status", "pages_opened", "pages_failed", "processing_errors",
               "unique_products", *(f"found_{k}" for k in OFFER_KINDS),
               *(f"sent_{k}" for k in ALERT_KINDS), "unrecognized_products", "last_attempt_seconds", "next_page", "failure_reason"]
     with (output / "scan-links.csv").open("w", encoding="utf-8-sig", newline="") as stream:
@@ -126,8 +133,8 @@ def render_report(directory, output):
     for bot in sorted({row["bot"] for row in rows}):
         lines.extend([
             f"## {bot}", "",
-            "| الرابط | الحالة | صفحات فُتحت | صفحات تعذرت | منتجات فريدة | وجد تخفيض / كوبون / عرض | أرسل تخفيض / كوبون / عرض / فك حجب | منتجات بصيغ للمراجعة | المدة بالدقائق |",
-            "|---|---|---:|---:|---:|---|---|---:|---:|",
+            "| الرابط | الحالة | صفحات فُتحت | صفحات تعذرت | أخطاء معالجة | منتجات فريدة | وجد تخفيض / كوبون / عرض | أرسل تخفيض / كوبون / عرض / فك حجب | منتجات بصيغ للمراجعة | المدة بالدقائق |",
+            "|---|---|---:|---:|---:|---:|---|---|---:|---:|",
         ])
         for row in rows:
             if row["bot"] != bot:
@@ -140,7 +147,7 @@ def render_report(directory, output):
             sent = " / ".join(str(row[f"sent_{k}"]) for k in ("price_drop", "coupon", "promotion", "block_release"))
             lines.append(
                 f"| {label} | {LABELS.get(row['status'], row['status'])} | {row['pages_opened']} | "
-                f"{row['pages_failed']} | {row['unique_products']} | {found} | {sent} | "
+                f"{row['pages_failed']} | {row['processing_errors']} | {row['unique_products']} | {found} | {sent} | "
                 f"{row['unrecognized_products']} | {row['last_attempt_seconds'] / 60:.1f} |"
             )
         lines.append("")

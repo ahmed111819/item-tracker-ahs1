@@ -6,7 +6,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from fast_telegram_queue import deliver, enqueue, telegram_payload, update_delivery
+from fast_telegram_queue import deliver, enqueue, recover_stale_deliveries, telegram_payload, update_delivery
 
 
 def response(status, **payload):
@@ -115,6 +115,22 @@ class TelegramQueueTests(unittest.TestCase):
             self.run_queue([message("high", 80)], [response(502)])
         self.assertIn(("high", "uncertain", {"reason": "telegram_502"}), self.updates)
 
+    def test_counts_confirmed_delivery_against_its_search(self):
+        row = message("high", 80, photo=True)
+        row["details"]["source"] = {
+            "bot": "fast-test-bot3", "index": 2, "url": "https://www.amazon.sa/s?k=test",
+            "alert_kind": "price_drop", "run_id": "10", "run_attempt": "1",
+        }
+        report = SimpleNamespace(record_event=Mock())
+        with (
+            patch.dict(sys.modules, {"scan_link_report": report}),
+            patch.dict("os.environ", {"GITHUB_RUN_ID": "10", "GITHUB_RUN_ATTEMPT": "1"}),
+        ):
+            self.assertEqual(self.run_queue([row], [response(400), response(200, ok=True)]), 1)
+        report.record_event.assert_called_once_with(
+            "fast-test-bot3", 2, "https://www.amazon.sa/s?k=test", kind="telegram_sent", alert_kind="price_drop",
+        )
+
     def test_live_sender_waits_for_products_and_rechecks_priority_before_each_send(self):
         arrivals = [(2, message("first", 42)), (5, message("medium", 50)),
                     (7, message("high", 95)), (20, message("digest", -1))]
@@ -220,6 +236,17 @@ class SharedRegistryTests(unittest.TestCase):
         with storage:
             self.assertTrue(update_delivery("fast-test|digest|1|2", "sending"))
         self.assertEqual(connection.execute.call_count, 2)
+
+    def test_stale_sends_are_quarantined_without_requeueing(self):
+        connection, storage = self.connect()
+        connection.execute.side_effect = None
+        connection.execute.return_value.rowcount = 2
+        with storage, patch("builtins.print"):
+            self.assertEqual(recover_stale_deliveries(), 2)
+        query, values = connection.execute.call_args.args
+        self.assertIn("'sending'", query)
+        self.assertIn('"delivery":"uncertain"', query)
+        self.assertEqual(values, ("fast-test|%", 1800))
 
 
 if __name__ == "__main__":

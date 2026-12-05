@@ -74,3 +74,19 @@ class ScanLinkReportTests(unittest.TestCase):
             self.assertTrue(all(row["next_page"] is None for row in experimental))
             report = (output / "scan-links.md").read_text(encoding="utf-8")
             self.assertEqual(report.count("اكتمل الفحص عند تكرار النتائج"), 3)
+
+    def test_experimental_receipts_and_card_errors_are_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            events = Path(tmp)
+            bot = "fast-test-bot1"
+            url = "https://www.amazon.sa/s?k=test"
+            with patch.dict(os.environ, SCAN_REPORT_DIR=str(events)):
+                record_event(bot, 1, url, kind="start")
+                record_event(bot, 1, url, kind="telegram_sent", alert_kind="promotion")
+                record_event(bot, 1, url, kind="page", page=1, success=True, products=[],
+                             found=dict.fromkeys(OFFER_KINDS, []), sent=dict.fromkeys(ALERT_KINDS, 0),
+                             unknown=[], processing_errors=2)
+                record_event(bot, 1, url, kind="finish", status="PRODUCT_PROCESSING_ERRORS")
+            row, = summarize(events)
+            self.assertEqual((row["sent_promotion"], row["processing_errors"], row["pages_opened"]), (1, 2, 1))
+            self.assertEqual(row["status"], "PRODUCT_PROCESSING_ERRORS")

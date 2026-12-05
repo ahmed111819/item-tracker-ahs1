@@ -18,6 +18,7 @@ class ProductAlert:
     price: float
     offer: dict
     image_url: str | None
+    source: dict | None = None
 
     @property
     def key(self):
@@ -143,7 +144,7 @@ class ProductAlertBuffer:
                 try:
                     queued = await asyncio.to_thread(
                         self.enqueue, candidate.key, candidate.title, candidate.asin,
-                        candidate.price, candidate.offer, candidate.image_url,
+                        candidate.price, candidate.offer, candidate.image_url, candidate.source,
                     )
                 except Exception as error:
                     self.failures += 1

@@ -15,10 +15,7 @@ import re
 import requests
 import random
 import time
-from postgres_storage import (
-    assert_storage_ready,
-    save_state as save_postgres_state,
-)
+from postgres_storage import assert_storage_ready
 
 from contextlib import nullcontext
 from datetime import datetime
@@ -27,7 +24,7 @@ from playwright.async_api import async_playwright
 from fast_product_alerts import ProductAlert, ProductAlertBuffer, inspect_product_alerts
 from fast_search_fetch import FastSearchSession, fetch_search_page
 from fast_telegram_queue import enqueue
-from fast_tracking_state import load_state as load_postgres_state
+from fast_tracking_state import load_state as load_postgres_state, save_state as save_postgres_state
 from search_assignment import assigned_search_urls
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
 from search_retry_rounds import (
@@ -502,47 +499,34 @@ RUN_COUPON_SIGNATURES = {}
 RUN_PRICE_DROP_SIGNATURES = {}
 
 
-def save_tracking(force=False):
-    """Save due checkpoints and always flush a forced checkpoint."""
-    global _last_tracking_sync, _tracking_dirty
+async def save_tracking(force=False):
+    """Save due checkpoints and serialize writes from this scanner."""
+    global _last_tracking_sync
     tracking_data["last_updated"] = datetime.now().isoformat()
-    _tracking_dirty = True
-
-    now = time.monotonic()
-    sync_due = force or now - _last_tracking_sync >= TRACKING_SYNC_INTERVAL_SECONDS
-    # PostgreSQL is the restart source. Avoid serializing its full local copy
-    # for every page batch between durable checkpoints.
-    if STORAGE_BACKEND == "postgres" and not sync_due:
-        return
-
-    # Avoid temp-file rename on the mounted Google Drive filesystem,
-    # which can create another Drive item with the same filename.
     if STORAGE_BACKEND != "postgres":
-        with open(TRACKING_FILE, "w", encoding="utf-8") as f:
-            json.dump(tracking_data, f, ensure_ascii=False, separators=(",", ":"))
-    if not sync_due:
+        with open(TRACKING_FILE, "w", encoding="utf-8") as stream:
+            json.dump(tracking_data, stream, ensure_ascii=False, separators=(",", ":"))
+    if not force and time.monotonic() - _last_tracking_sync < TRACKING_SYNC_INTERVAL_SECONDS:
         return
 
-    # Record the attempt even when Drive rejects it, so a persistent 403
-    # cannot trigger another upload on every product/page checkpoint.
-    _last_tracking_sync = now
-    try:
-        if STORAGE_BACKEND == "postgres":
-            compressed_size = save_postgres_state(BOT_ID, tracking_data, attempts=4)
-            print(f"📦 PostgreSQL state row updated: {compressed_size:,} compressed bytes.")
-        elif STORAGE_BACKEND == "supabase":
-            supabase_upsert_bot_state(tracking_data)
+    async with TRACKING_SAVE_LOCK:
+        now = time.monotonic()
+        if not force and now - _last_tracking_sync < TRACKING_SYNC_INTERVAL_SECONDS:
+            return
+        _last_tracking_sync = now
+        try:
+            if STORAGE_BACKEND == "postgres":
+                await save_postgres_state(BOT_ID, tracking_data)
+            elif STORAGE_BACKEND == "supabase":
+                supabase_upsert_bot_state(tracking_data)
+            else:
+                upload_drive_json(TRACKING_NAME, TRACKING_FILE)
+        except Exception as error:
+            print(f"⚠️ {STORAGE_BACKEND.title()} checkpoint sync deferred: {type(error).__name__}: {error}")
+            if force:
+                raise
         else:
-            upload_drive_json(TRACKING_NAME, TRACKING_FILE)
-    except Exception as exc:
-        print(f"⚠️ {STORAGE_BACKEND.title()} checkpoint sync deferred: {type(exc).__name__}: {exc}")
-        if force:
-            raise
-        return
-
-    _last_tracking_sync = time.monotonic()
-    _tracking_dirty = False
-
+            _last_tracking_sync = time.monotonic()
 
 # ------------------------------------------------------------
 # SHARED TELEGRAM ALERT REGISTRY (atomic database reservation)
@@ -551,7 +535,7 @@ import time
 
 TRACKING_SYNC_INTERVAL_SECONDS = 600
 _last_tracking_sync = time.monotonic()
-_tracking_dirty = False
+TRACKING_SAVE_LOCK = asyncio.Lock()
 REGISTRY_MIGRATION_KEY = "drive_alert_registry_v1"
 
 
@@ -621,11 +605,12 @@ def initialize_central_registry():
     supabase_import_legacy_registry()
 
 
-def queue_telegram_alert(alert_key, title, asin, price, offer, image_url):
+def queue_telegram_alert(alert_key, title, asin, price, offer, image_url, source):
     return enqueue(
         alert_key,
         priority=float(offer["discount_percent"]),
         text=build_telegram_caption(title, asin, price, offer),
+        source=source,
         image_url=image_url,
         keyboard=product_keyboard(asin, price=price),
     )
@@ -1082,11 +1067,16 @@ async def process_card_locked(search_url, page_number, index, search_index, snap
 
     tracking_data["products"][asin] = record
     check_alerts = STORAGE_BACKEND == "postgres" or TELEGRAM_READY
+    source = {
+        "bot": BOT_ID, "index": search_index, "url": search_url,
+        "run_id": os.getenv("GITHUB_RUN_ID"), "run_attempt": os.getenv("GITHUB_RUN_ATTEMPT"),
+    }
     if candidate_coupon_signature:
         RUN_COUPON_SIGNATURES.setdefault(asin, set()).add(candidate_coupon_signature)
         if check_alerts and candidate_coupon_signature != previous_coupon_alert:
             PRODUCT_ALERTS.submit(ProductAlert(
                 asin, "coupon", candidate_coupon_signature, title, current_price or 0, offer, image_url,
+                {**source, "alert_kind": "coupon" if "coupon" in offer["type"] else "promotion"},
             ))
     if candidate_price_drop_signature:
         RUN_PRICE_DROP_SIGNATURES.setdefault(asin, set()).add(candidate_price_drop_signature)
@@ -1094,6 +1084,7 @@ async def process_card_locked(search_url, page_number, index, search_index, snap
             PRODUCT_ALERTS.submit(ProductAlert(
                 asin, "price_drop_80", candidate_price_drop_signature, title, current_price or 0,
                 {**price_drop, "type": "price_drop_80"}, image_url,
+                {**source, "alert_kind": "price_drop"},
             ))
     return True, False
 
@@ -1391,6 +1382,7 @@ async def finish_page(search_url, page_number, search_index, result, *, process_
         asins = set()
         products_saved = 0
         alerts_sent = 0
+        processing_errors = 0
         record_promotion_links(BOT_ID, card_snapshots)
 
         async def process_page_product(index):
@@ -1411,6 +1403,7 @@ async def finish_page(search_url, page_number, search_index, result, *, process_
 
         for index, product_result in enumerate(card_results, start=1):
             if isinstance(product_result, Exception):
+                processing_errors += 1
                 print(
                     f"⚠️ Product parse error on page {page_number}, "
                     f"product {index}: {type(product_result).__name__}: {product_result}"
@@ -1419,6 +1412,7 @@ async def finish_page(search_url, page_number, search_index, result, *, process_
 
             asin, saved, alerted, error = product_result
             if error is not None:
+                processing_errors += 1
                 print(
                     f"⚠️ Product parse error on page {page_number}, "
                     f"product {index}: {type(error).__name__}: {error}"
@@ -1435,7 +1429,8 @@ async def finish_page(search_url, page_number, search_index, result, *, process_
             f"Search {search_index}, page {page_number}: "
             f"{len(card_snapshots)} cards, {products_saved} saved, {alerts_sent} alerts."
         )
-        result.update(asins=asins, products_saved=products_saved, alerts_sent=alerts_sent)
+        result.update(asins=asins, products_saved=products_saved, alerts_sent=alerts_sent,
+                      processing_errors=processing_errors)
     report_page(search_index, search_url, page_number, result, metrics)
 
 
@@ -1445,6 +1440,7 @@ def report_page(search_index, search_url, page_number, result, metrics):
         success=result.get("success", False), products=sorted(result.get("asins", ())),
         found={kind: sorted(asins) for kind, asins in metrics["found"].items()},
         sent=metrics["sent"], unknown=sorted(metrics["unknown"]),
+        processing_errors=result.get("processing_errors", 0),
     )
 
 # ------------------------------------------------------------
@@ -1468,15 +1464,16 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
     products_saved = 0
     alerts_sent = 0
     seen_asins = set()
+    processing_errors = resume.get("processing_errors", 0) if resume else 0
     reported_total_pages = resume.get("total_pages") if resume else None
     repeated_pages = repeated_pages if repeated_pages is not None else RepeatedPages()
     previous_next_url = next_page_url(search_url, resume.get("deferred_next_url"), page_number) if resume else None
     timings = SearchTiming()
     fast_options = {"fast_page": fast_page, "timings": timings, "attempt_limit": 1}
 
-    def checkpoint():
+    async def checkpoint():
         with timings.measure("checkpoint"):
-            save_tracking()
+            await save_tracking()
 
     async def process_page(number, result, process_products, queued_at):
         timings.seconds["product_queue"] += time.monotonic() - queued_at
@@ -1491,11 +1488,12 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
     overrides = {}
 
     async def collect_products(number, product_pages):
-        nonlocal products_saved, alerts_sent
+        nonlocal products_saved, alerts_sent, processing_errors
         result = await product_pages[number]
         del product_pages[number]
         products_saved += result.get("products_saved", 0)
         alerts_sent += result.get("alerts_sent", 0)
+        processing_errors += result.get("processing_errors", 0)
         seen_asins.update(result.get("asins", set()))
 
     print(
@@ -1632,7 +1630,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
                     "total_pages": reported_total_pages,
                     "completed": False,
                 }
-                checkpoint()
+                await checkpoint()
 
         else:
             final_state = {
@@ -1662,8 +1660,12 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
             await asyncio.gather(*outstanding.values(), return_exceptions=True)
             while outstanding:
                 await collect_products(next(iter(outstanding)), outstanding)
+        if processing_errors:
+            final_state.update(completed=False, processing_errors=processing_errors)
+            if final_state["end_reason"] not in {"failed", ACCESS_DENIED, ACCESS_PAUSED}:
+                final_state["end_reason"] = "PRODUCT_PROCESSING_ERRORS"
         tracking_data["scan_state"][search_url] = final_state
-        checkpoint()
+        await checkpoint()
         print(
             f"Search {search_index} totals — pages: {pages_scanned}, "
             f"products saved/updated: {products_saved}, alerts: {alerts_sent}, "
@@ -1722,7 +1724,6 @@ async def scan_all_searches():
 
         total_pages = 0
         total_products = 0
-        total_alerts = 0
 
         global PAGE_SEMAPHORE, PRODUCT_SEMAPHORE, PRODUCT_ALERTS, AMAZON_ACCESS
         AMAZON_ACCESS = AccessDenials()
@@ -1789,7 +1790,8 @@ async def scan_all_searches():
                     durations[queue_url] = (prior + elapsed) / 2 if isinstance(prior, (int, float)) and prior > 0 else elapsed
                 except Exception as error:
                     search_results[queue_index] = error
-                    record_event(BOT_ID, queue_index + 1, queue_url, kind="finish", status="failed")
+                    record_event(BOT_ID, queue_index + 1, queue_url, kind="finish", status="failed",
+                                 failure_reason=type(error).__name__)
 
             async def search_worker(product_pool, finalizers, search_queue, attempt):
                 while True:
@@ -1816,7 +1818,8 @@ async def scan_all_searches():
                             )
                         except Exception as e:
                             search_results[queue_index] = e
-                            record_event(BOT_ID, search_index, queue_url, kind="finish", status="failed")
+                            record_event(BOT_ID, search_index, queue_url, kind="finish", status="failed",
+                                         failure_reason=type(e).__name__)
                     finally:
                         search_queue.task_done()
 
@@ -1865,16 +1868,14 @@ async def scan_all_searches():
                     )
                     continue
 
-                pages, products, alerts = result
+                pages, products, _ = result
                 total_pages += pages
                 total_products += products
-                total_alerts += alerts
 
             print("\n" + "=" * 60)
             print("Search links scanned:", len(SEARCH_URLS))
             print("Pages scanned this run:", total_pages)
             print("Product appearances saved:", total_products)
-            print("Telegram alerts sent:", total_alerts)
             print(f"{BOT_ID} alerts: {PRODUCT_ALERTS.summary()}")
 
             # Only a fully successful scan can confirm that a previous offer
@@ -1909,7 +1910,7 @@ async def scan_all_searches():
                         cleared_alert_states += 1
 
                 if cleared_alert_states:
-                    save_tracking()
+                    await save_tracking()
                 print("Expired alert states cleared after complete scan:", cleared_alert_states)
             else:
                 print("Incomplete scan; preserving all previous alert history.")
@@ -1918,15 +1919,26 @@ async def scan_all_searches():
                 raise RuntimeError("Amazon denied access before any pages could be confirmed; previous checkpoint retained.")
 
             # Final flush keeps the latest local checkpoint even if the scan failed partially.
-            save_tracking(force=True)
+            await save_tracking(force=True)
             if STORAGE_BACKEND == "postgres":
                 print("PostgreSQL tracking state:", BOT_ID)
             else:
                 print("Tracking file:", TRACKING_FILE)
             if total_pages == 0:
                 raise RuntimeError("No Amazon pages were successfully scanned; treating this run as failed.")
-            if PRODUCT_ALERTS.failures:
-                raise RuntimeError("Some qualifying product alerts could not be checked or queued.")
+            failed_searches = sum(
+                isinstance(result, Exception)
+                or scan_states.get(url, {}).get("end_reason") in {"failed", ACCESS_DENIED, ACCESS_PAUSED}
+                or bool(scan_states.get(url, {}).get("processing_errors"))
+                for url, result in zip(SEARCH_URLS, search_results)
+            )
+            if failed_searches:
+                print(f"::warning title=Partial Amazon scan::{BOT_ID}: {failed_searches} search links had errors.")
+            if failed_searches or PRODUCT_ALERTS.failures:
+                raise RuntimeError(
+                    f"Partial Amazon scan: {failed_searches} search links with errors; "
+                    f"{PRODUCT_ALERTS.failures} qualifying alerts could not be checked or queued."
+                )
             print("=" * 60)
 
         finally:
