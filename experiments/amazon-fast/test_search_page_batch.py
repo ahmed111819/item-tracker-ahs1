@@ -24,8 +24,8 @@ from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_
 from run_fast_scanner import wait_for_start
 from scan_pagination import RepeatedPages, next_page_url
 from search_retry_rounds import (
-    ACCESS_DENIED, ACCESS_PAUSED, MAX_SEARCH_ATTEMPTS, AccessDenials,
-    mark_scan_phase, retry_unfinished_searches, wait_for_first_passes,
+    ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY, MAX_SEARCH_ATTEMPTS, AccessDenials,
+    is_amazon_apology, mark_scan_phase, retry_unfinished_searches, wait_for_first_passes,
 )
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
 
@@ -59,6 +59,7 @@ def search_loop(bot, fetch, process=None):
         is_search_results_url=is_search_results_url, page_tasks=page_tasks, finish_page=finish_page,
         report_page=lambda *a, **k: None, new_page_metrics=lambda: {},
         SearchTiming=SearchTiming, ACCESS_DENIED=ACCESS_DENIED, ACCESS_PAUSED=ACCESS_PAUSED,
+        AMAZON_APOLOGY=AMAZON_APOLOGY,
         MAX_SEARCH_ATTEMPTS=MAX_SEARCH_ATTEMPTS, PAGE_WORKERS_PER_SEARCH=8, MAX_PAGES_PER_SEARCH=200,
     )
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "search_loop", "exec"), namespace)
@@ -217,6 +218,7 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                 nullcontext=nullcontext, PAGE_SEMAPHORE=asyncio.Semaphore(1), AMAZON_ACCESS=AccessDenials(),
                 MAX_ATTEMPTS_PER_PAGE=2, RETRY_DELAYS_SECONDS=[30],
                 fetch_search_page=fetch, confirms_no_results=confirms_no_results,
+                is_amazon_apology=is_amazon_apology, AMAZON_APOLOGY=AMAZON_APOLOGY,
                 print=lambda *a, **k: None,
             )
             exec(compile(ast.Module(body=[func], type_ignores=[]), "page_attempt", "exec"), namespace)
@@ -369,6 +371,46 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(waves, [(["stuck", "recoverable"], 2), (["stuck"], 3), (["stuck"], 4)])
         self.assertEqual(delays, [30, 60, 120])
+
+    async def test_apology_retries_once_before_ordinary_waits(self):
+        deferred = {"error"}
+        waves = []
+        delays = []
+
+        async def sleep(seconds):
+            delays.append(seconds)
+
+        async def run_round(links, attempt):
+            waves.append((links, attempt, list(delays)))
+            deferred.update(links)
+
+        with patch("search_retry_rounds.asyncio.sleep", new=sleep):
+            await retry_unfinished_searches(
+                ["done", "apology", "error"], deferred.__contains__, run_round,
+                is_apology=lambda job: job == "apology",
+            )
+        self.assertEqual(waves, [(["apology"], 2, []), (["error"], 2, [30]),
+                                 (["error"], 3, [30, 60]), (["error"], 4, [30, 60, 120])])
+
+    async def test_apology_retry_fetches_only_the_failed_page_if_it_still_fails(self):
+        for bot in (1, 2, 3):
+            requests = []
+
+            async def fetch(*args, **kwargs):
+                requests.append(args[2])
+                return {"success": False, "end_reason": AMAZON_APOLOGY, "failure_reason": "Amazon apology page"}
+
+            scan, states, _ = search_loop(bot, fetch)
+            await scan(None, BASE_URL, 1, attempt=2, resume={"next_page": 1, "end_reason": AMAZON_APOLOGY})
+            self.assertEqual(requests, [1])
+            self.assertEqual(states[BASE_URL]["end_reason"], AMAZON_APOLOGY)
+            self.assertFalse(states[BASE_URL]["completed"])
+
+    def test_apology_classification_preserves_http_errors_and_challenges(self):
+        self.assertTrue(is_amazon_apology(200, 0, "نعتذر", "حدث خطأ"))
+        self.assertFalse(is_amazon_apology(200, 0, "نعتذر", "Robot check"))
+        self.assertFalse(is_amazon_apology(403, 0, "نعتذر", "حدث خطأ"))
+        self.assertFalse(is_amazon_apology(200, 24, "نعتذر", "حدث خطأ"))
 
     async def test_retry_gate_waits_for_all_three_scanners(self):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {"FAST_SCAN_PHASE_DIR": directory}):

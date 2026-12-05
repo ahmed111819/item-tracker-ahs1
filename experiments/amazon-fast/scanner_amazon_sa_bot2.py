@@ -28,8 +28,8 @@ from fast_tracking_state import load_state as load_postgres_state, save_state as
 from search_assignment import assigned_search_urls, restore_moved_search_history
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
 from search_retry_rounds import (
-    ACCESS_DENIED, ACCESS_PAUSED, MAX_SEARCH_ATTEMPTS, AccessDenials,
-    mark_scan_phase, retry_unfinished_searches, wait_for_first_passes,
+    ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY, MAX_SEARCH_ATTEMPTS, AccessDenials,
+    is_amazon_apology, mark_scan_phase, retry_unfinished_searches, wait_for_first_passes,
 )
 from telegram_product_buttons import product_keyboard
 from deal_offer_rules import (
@@ -1235,6 +1235,12 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
                             }
 
                         body_lower = body_text.lower()
+                        if is_amazon_apology(status, count, title, body_lower):
+                            return {
+                                **empty_result(success=False), "failure_reason": "Amazon apology page",
+                                "end_reason": AMAZON_APOLOGY,
+                            }
+
                         is_amazon_error = (
                             "نعتذر" in body_text
                             or "sorry" in body_lower
@@ -1468,6 +1474,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
     category_pagination_url = resume.get("category_pagination_url") if resume else None
 
     follow_next_links = bool(resume and resume.get("follow_next_links"))
+    retry_apology = bool(resume and resume.get("end_reason") == AMAZON_APOLOGY)
     next_to_fetch = page_number
     overrides = {}
 
@@ -1486,7 +1493,9 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
     )
     async with page_tasks() as product_pages, page_tasks() as pending_pages:
         for number in range(page_number, MAX_PAGES_PER_SEARCH + 1):
-            window_size = 1 if follow_next_links or (category_entry and not category_pagination_url) else PAGE_WORKERS_PER_SEARCH
+            rechecking_apology = retry_apology and number == page_number
+            serial_page = rechecking_apology or follow_next_links or (category_entry and not category_pagination_url)
+            window_size = 1 if serial_page else PAGE_WORKERS_PER_SEARCH
             window_end = min(number + window_size - 1, MAX_PAGES_PER_SEARCH)
             while next_to_fetch <= window_end:
                 override = previous_next_url if next_to_fetch == number else None
@@ -1550,6 +1559,8 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
                 report_page(search_index, search_url, number, {}, new_page_metrics())
                 if end_reason in {ACCESS_DENIED, ACCESS_PAUSED}:
                     print(f"{BOT_ID} search {search_index}: stopping at page {number} ({reason}).")
+                elif retry_apology or (end_reason == AMAZON_APOLOGY and attempt > 1):
+                    print(f"Search {search_index}: page {number} remains unconfirmed ({reason}); ending this link for the round.")
                 elif attempt < MAX_SEARCH_ATTEMPTS:
                     print(f"Search {search_index}: deferring page {number} ({reason}) to a later pass.")
                 else:
@@ -1652,7 +1663,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
                 await collect_products(next(iter(outstanding)), outstanding)
         if processing_errors:
             final_state.update(completed=False, processing_errors=processing_errors)
-            if final_state["end_reason"] not in {"failed", ACCESS_DENIED, ACCESS_PAUSED}:
+            if final_state["end_reason"] not in {"failed", ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY}:
                 final_state["end_reason"] = "PRODUCT_PROCESSING_ERRORS"
         tracking_data["scan_state"][search_url] = final_state
         await checkpoint()
@@ -1764,9 +1775,17 @@ async def scan_all_searches():
             worker_count = min(MAX_CONCURRENT_SEARCHES, len(jobs))
             print(f"{BOT_ID}: {worker_count} search workers, {MAX_CONCURRENT_PAGES} active page attempts max.")
 
-            def is_deferred(job):
+            def deferred_reason(job):
                 index, url = job
-                return isinstance(search_results[index], tuple) and scan_states.get(url, {}).get("end_reason") == "failed"
+                if isinstance(search_results[index], tuple):
+                    return scan_states.get(url, {}).get("end_reason")
+                return None
+
+            def is_deferred(job):
+                return deferred_reason(job) == "failed"
+
+            def is_apology(job):
+                return deferred_reason(job) == AMAZON_APOLOGY
 
             async def collect_search(finish_search, queue_index, queue_url, started):
                 try:
@@ -1846,9 +1865,11 @@ async def scan_all_searches():
                 mark_scan_phase(BOT_ID, "started")
                 await run_round(jobs, 1)
                 mark_scan_phase(BOT_ID, "ready")
-                if not AMAZON_ACCESS.stopped() and any(is_deferred(job) for job in jobs):
+                if not AMAZON_ACCESS.stopped() and any(is_deferred(job) or is_apology(job) for job in jobs):
                     await wait_for_first_passes(access_denials=AMAZON_ACCESS)
-                    await retry_unfinished_searches(jobs, is_deferred, run_round, access_denials=AMAZON_ACCESS)
+                    await retry_unfinished_searches(
+                        jobs, is_deferred, run_round, access_denials=AMAZON_ACCESS, is_apology=is_apology,
+                    )
                 print(f"{BOT_ID}: {product_pool.spooled_pages} page snapshots used temporary disk storage.")
             for search_index, result in enumerate(search_results, start=1):
                 if isinstance(result, Exception):
@@ -1918,7 +1939,7 @@ async def scan_all_searches():
                 raise RuntimeError("No Amazon pages were successfully scanned; treating this run as failed.")
             failed_searches = sum(
                 isinstance(result, Exception)
-                or scan_states.get(url, {}).get("end_reason") in {"failed", ACCESS_DENIED, ACCESS_PAUSED}
+                or scan_states.get(url, {}).get("end_reason") in {"failed", ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY}
                 or bool(scan_states.get(url, {}).get("processing_errors"))
                 for url, result in zip(SEARCH_URLS, search_results)
             )

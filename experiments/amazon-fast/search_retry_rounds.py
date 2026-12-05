@@ -12,6 +12,18 @@ SCANNER_IDS = ("fast-test-bot1", "fast-test-bot2", "fast-test-bot3")
 ACCESS_DENIAL_LIMIT = 3
 ACCESS_DENIED = "AMAZON_ACCESS_DENIED"
 ACCESS_PAUSED = "AMAZON_ACCESS_PAUSED"
+AMAZON_APOLOGY = "AMAZON_APOLOGY_PAGE"
+
+
+def is_amazon_apology(status, count, title, body):
+    if status != 200 or count != 0:
+        return False
+    title = title.strip().lower().rstrip(".! ")
+    if title not in {"نعتذر", "sorry", "sorry! something went wrong"}:
+        return False
+    return not any(marker in body.lower() for marker in (
+        "robot check", "captcha", "automated access", "request was throttled",
+    ))
 
 
 class AccessDenials:
@@ -76,10 +88,15 @@ async def wait_for_first_passes(*, access_denials=None):
             await asyncio.sleep(1)
 
 
-async def retry_unfinished_searches(jobs, is_deferred, run_round, *, access_denials=None):
-    """Give each deferred link at most three more passes, after discovery."""
+async def retry_unfinished_searches(jobs, is_deferred, run_round, *, access_denials=None, is_apology=None):
+    """Retry apology pages once, then apply the regular schedule to other failures."""
+    apologies = [job for job in jobs if is_apology is not None and is_apology(job)]
+    if apologies and not (access_denials and access_denials.stopped()):
+        print(f"Retrying {len(apologies)} Amazon apology link(s) once after the first pass.")
+        await run_round(apologies, 2)
+    apology_jobs = set(apologies)
     for attempt, delay in enumerate(RETRY_ROUND_DELAYS, start=2):
-        pending = [job for job in jobs if is_deferred(job)]
+        pending = [job for job in jobs if job not in apology_jobs and is_deferred(job)]
         if not pending or (access_denials and access_denials.stopped()):
             break
         print(f"Waiting {delay}s before search attempt {attempt}/{MAX_SEARCH_ATTEMPTS} for {len(pending)} deferred links.")

@@ -18,6 +18,7 @@ LABELS = {
     "MAX_PAGES_SAFETY_CAP": "بلغ حد الصفحات",
     "AMAZON_ACCESS_DENIED": "أمازون رفض الطلب",
     "AMAZON_ACCESS_PAUSED": "توقف الجلب بعد رفض أمازون",
+    "AMAZON_APOLOGY_PAGE": "غير مكتمل بسبب صفحة اعتذار أمازون",
     "REPEATED_RESULT_PAGES": "توقّف بسبب تكرار النتائج",
     "COMPLETED_REPEATED_RESULT_PAGES": "اكتمل الفحص عند تكرار النتائج",
     "PRODUCT_PROCESSING_ERRORS": "اكتمل جزئيًا بسبب أخطاء معالجة المنتجات",
