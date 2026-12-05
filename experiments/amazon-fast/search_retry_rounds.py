@@ -8,7 +8,7 @@ from pathlib import Path
 from time import time
 
 
-from retry_policy import MAX_ATTEMPTS as MAX_SEARCH_ATTEMPTS, random_rest_seconds
+from retry_policy import MAX_ATTEMPTS as MAX_SEARCH_ATTEMPTS, RETRY_DELAYS_SECONDS
 
 SCANNER_IDS = ("fast-test-bot1", "fast-test-bot2", "fast-test-bot3")
 ACCESS_DENIAL_LIMIT = 3
@@ -127,12 +127,11 @@ async def wait_for_first_passes(*, access_denials=None):
 
 
 async def retry_unfinished_searches(jobs, is_deferred, run_round, *, access_denials=None, is_apology=None):
-    """Retry unfinished links after a rest while honoring shared stop signals."""
-    for attempt in range(2, MAX_SEARCH_ATTEMPTS + 1):
+    """Retry unfinished links after a short wait while honoring shared stop signals."""
+    for attempt, delay in enumerate(RETRY_DELAYS_SECONDS, start=2):
         pending = [job for job in jobs if is_deferred(job) or (is_apology and is_apology(job))]
         if not pending or (access_denials and access_denials.stopped()):
             break
-        delay = random_rest_seconds()
         print(f"Waiting {delay}s before search attempt {attempt}/{MAX_SEARCH_ATTEMPTS} for {len(pending)} deferred links.")
         if access_denials is None:
             await asyncio.sleep(delay)
