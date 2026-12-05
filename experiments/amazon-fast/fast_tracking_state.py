@@ -132,6 +132,27 @@ async def read_snapshot(bot_id, read):
     return payload
 
 
+async def probe_snapshot_read(bot_ids, read):
+    """Transfer one full chunk before starting the three snapshot downloads."""
+    largest = None
+    for bot_id in bot_ids:
+        info = await read(SNAPSHOT_INFO, (bot_id,), f"{bot_id} preflight metadata")
+        if not info or not isinstance(info["size"], int) or info["size"] < 1:
+            raise RuntimeError(f"No readable PostgreSQL tracking snapshot exists for {bot_id}.")
+        if largest is None or info["size"] > largest[1]["size"]:
+            largest = bot_id, info
+
+    bot_id, info = largest
+    length = min(info["size"], CHUNK_BYTES)
+    started = monotonic()
+    row = await read(SNAPSHOT_CHUNK, (1, length, bot_id, info["version"], info["row_id"]),
+                     f"{bot_id} preflight snapshot chunk")
+    chunk = row["chunk"] if row else None
+    if chunk is None or len(chunk) != length or not chunk.startswith(b"\x1f\x8b"):
+        raise RuntimeError(f"The PostgreSQL preflight chunk for {bot_id} was incomplete or changed.")
+    print(f"PostgreSQL snapshot preflight read {length:,} bytes for {bot_id} in {monotonic() - started:.2f}s.")
+
+
 def snapshot_connection(statement_timeout):
     import psycopg
     from postgres_storage import _database_url
@@ -150,6 +171,17 @@ async def _load_state(bot_id):
     reader = SnapshotReader(*snapshot_connection(15000))
     try:
         return await read_snapshot(bot_id, reader.read)
+    finally:
+        await reader.close()
+
+
+async def _check_snapshot_readiness():
+    from search_retry_rounds import SCANNER_IDS
+
+    reader = SnapshotReader(*snapshot_connection(15000), retry_delays=(2,))
+    try:
+        async with asyncio.timeout(55):
+            await probe_snapshot_read(SCANNER_IDS, reader.read)
     finally:
         await reader.close()
 
@@ -192,3 +224,14 @@ def load_state(bot_id):
     loop_factory = asyncio.SelectorEventLoop if sys.platform == "win32" else None
     with asyncio.Runner(loop_factory=loop_factory) as runner:
         return runner.run(_load_state(bot_id))
+
+
+if __name__ == "__main__":
+    loop_factory = asyncio.SelectorEventLoop if sys.platform == "win32" else None
+    try:
+        with asyncio.Runner(loop_factory=loop_factory) as runner:
+            runner.run(_check_snapshot_readiness())
+    except Exception as error:
+        reason = str(error) if type(error) is RuntimeError else type(error).__name__
+        print(f"::error title=PostgreSQL snapshot preflight failed::{reason} Scanners were not started.", flush=True)
+        sys.exit(1)

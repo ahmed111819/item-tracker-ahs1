@@ -90,3 +90,18 @@ class ScanLinkReportTests(unittest.TestCase):
             row, = summarize(events)
             self.assertEqual((row["sent_promotion"], row["processing_errors"], row["pages_opened"]), (1, 2, 1))
             self.assertEqual(row["status"], "PRODUCT_PROCESSING_ERRORS")
+
+    def test_experimental_summary_counts_each_link_by_final_outcome(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            events = root / "events"
+            output = root / "report"
+            statuses = ("AMAZON_NEXT_DISABLED", "REPEATED_RESULT_PAGES", "AMAZON_ACCESS_DENIED",
+                        "AMAZON_ACCESS_PAUSED", "MAX_PAGES_SAFETY_CAP", "PRODUCT_PROCESSING_ERRORS")
+            with patch.dict(os.environ, SCAN_REPORT_DIR=str(events), GITHUB_STEP_SUMMARY=""):
+                for index, status in enumerate(statuses, start=1):
+                    record_event("fast-test-bot3", index, "https://www.amazon.sa/s", kind="finish", status=status)
+                record_event("bot1", 1, "https://www.amazon.sa/s", kind="finish", status="AMAZON_NEXT_DISABLED")
+                render_report(events, output)
+            summary = (output / "scan-links.md").read_text(encoding="utf-8")
+            self.assertIn("من أصل 6 رابطًا:** اكتمل 2، وتوقف 2 بسبب رفض أمازون، وبلغ 1 حد الصفحات، وبقي 1", summary)

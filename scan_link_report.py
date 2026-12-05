@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 
 OFFER_KINDS = ("coupon", "promotion", "price_drop")
 ALERT_KINDS = (*OFFER_KINDS, "block_release")
+COMPLETE_STATUSES = {"AMAZON_NEXT_DISABLED", "CONFIRMED_EMPTY_END_PAGE", "COMPLETED_REPEATED_RESULT_PAGES"}
+ACCESS_STOP_STATUSES = {"AMAZON_ACCESS_DENIED", "AMAZON_ACCESS_PAUSED"}
 LABELS = {
     "not_started": "لم يبدأ", "in_progress": "غير مكتمل", "failed": "توقف عند خطأ",
     "AMAZON_NEXT_DISABLED": "اكتمل", "CONFIRMED_EMPTY_END_PAGE": "اكتمل",
@@ -130,6 +132,16 @@ def render_report(directory, output):
     ]
     if not rows:
         lines.append("لا توجد نتائج مسجلة لهذا التشغيل. راجع سجل مهمة الفحص لمعرفة سبب التوقف.")
+    experimental = [row for row in rows if row["bot"].startswith("fast-test-bot")]
+    if experimental:
+        completed = sum(row["status"] in COMPLETE_STATUSES for row in experimental)
+        access_stopped = sum(row["status"] in ACCESS_STOP_STATUSES for row in experimental)
+        capped = sum(row["status"] == "MAX_PAGES_SAFETY_CAP" for row in experimental)
+        other = len(experimental) - completed - access_stopped - capped
+        lines.extend([
+            f"**من أصل {len(experimental)} رابطًا:** اكتمل {completed}، وتوقف {access_stopped} بسبب رفض أمازون، "
+            f"وبلغ {capped} حد الصفحات، وبقي {other} غير مكتمل لأسباب أخرى.", "",
+        ])
     for bot in sorted({row["bot"] for row in rows}):
         lines.extend([
             f"## {bot}", "",

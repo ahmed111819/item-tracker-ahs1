@@ -16,7 +16,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fast_product_alerts import ProductAlert, ProductAlertBuffer
-from fast_tracking_state import SAVE_SNAPSHOT, SNAPSHOT_CHUNK, SNAPSHOT_INFO, SnapshotReader, read_snapshot, save_state
+from fast_tracking_state import (
+    SAVE_SNAPSHOT, SNAPSHOT_CHUNK, SNAPSHOT_INFO, SnapshotReader,
+    probe_snapshot_read, read_snapshot, save_state,
+)
 from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_entry, is_search_results_url
 from run_fast_scanner import wait_for_start
 from scan_pagination import RepeatedPages, next_page_url
@@ -720,6 +723,26 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(RuntimeError, "unreadable"):
             await read_snapshot("fast-test-bot2", read)
+
+    async def test_preflight_reads_real_chunk_and_rejects_truncation(self):
+        ids = ("fast-test-bot1", "fast-test-bot2", "fast-test-bot3")
+        sizes = dict(zip(ids, (32, 64, 48)))
+        reads = []
+        chunk = gzip.compress(b'{"products":{}}')[:8]
+
+        async def read(statement, parameters, label):
+            reads.append(parameters)
+            if statement == SNAPSHOT_INFO:
+                return {"size": sizes[parameters[0]], "version": "10", "row_id": "(0,1)"}
+            self.assertEqual(statement, SNAPSHOT_CHUNK)
+            return {"chunk": chunk}
+
+        with patch("fast_tracking_state.CHUNK_BYTES", 8):
+            await probe_snapshot_read(ids, read)
+            self.assertEqual(reads, [(ids[0],), (ids[1],), (ids[2],), (1, 8, ids[1], "10", "(0,1)")])
+            chunk = chunk[:-1]
+            with self.assertRaisesRegex(RuntimeError, "incomplete or changed"):
+                await probe_snapshot_read(ids, read)
 
     def test_reliable_empty_signals_in_both_languages(self):
         self.assertTrue(confirms_no_results("No results found"))

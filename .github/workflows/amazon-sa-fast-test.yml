@@ -116,6 +116,12 @@ jobs:
           fi
       - name: Initialize experimental tracking state
         run: python -u experiments/amazon-fast/seed_fast_scanner_state.py
+      - name: Verify PostgreSQL snapshot transfer before starting scanners
+        run: |
+          if ! python -u experiments/amazon-fast/fast_tracking_state.py; then
+            python ssh_tunnel.py status || true
+            exit 1
+          fi
       - name: Scan and deliver Telegram alerts concurrently
         id: scan_bots
         env:
