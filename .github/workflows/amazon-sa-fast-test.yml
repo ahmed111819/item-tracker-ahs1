@@ -29,7 +29,8 @@ jobs:
   probe:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    # Allow all four attempts for the home page and five search pages.
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

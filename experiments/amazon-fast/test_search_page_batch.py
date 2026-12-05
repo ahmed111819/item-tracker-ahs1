@@ -22,6 +22,7 @@ from fast_tracking_state import (
     probe_snapshot_read, read_snapshot, save_state,
 )
 from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_entry, is_search_results_url
+from fast_search_probe import request_probe_page
 from run_fast_scanner import wait_for_start
 from scan_pagination import RepeatedPages, next_page_url
 from search_retry_rounds import (
@@ -370,6 +371,38 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(processed, [1, 2, 3, 4, 5])
             self.assertEqual(states[BASE_URL]["total_pages"], 5)
             self.assertTrue(states[BASE_URL]["completed"])
+
+    async def test_live_probe_recovers_on_fourth_attempt_and_honors_retry_after(self):
+        throttled = {"status": 503, "retry_after": "350"}
+        success = {"status": 200, "cards": [{"asin": "B000000001"}]}
+        request = AsyncMock(side_effect=[throttled, TimeoutError(), {"status": 503}, success])
+        with (
+            patch("fast_search_probe.random_rest_seconds", side_effect=[60, 120, 300]),
+            patch("fast_search_probe.asyncio.sleep", new_callable=AsyncMock) as sleep,
+        ):
+            self.assertIs(await request_probe_page(request, "Page 1"), success)
+        self.assertEqual(request.await_count, 4)
+        self.assertEqual([call.args for call in sleep.await_args_list], [(351,), (120,), (300,)])
+
+    async def test_live_probe_stops_after_four_transient_failures(self):
+        request = AsyncMock(return_value={"status": 503})
+        with (
+            patch("fast_search_probe.asyncio.sleep", new_callable=AsyncMock) as sleep,
+            self.assertRaisesRegex(RuntimeError, "HTTP 503 .*4/4"),
+        ):
+            await request_probe_page(request, "Page 1")
+        self.assertEqual(request.await_count, 4)
+        self.assertEqual(sleep.await_count, 3)
+
+    async def test_live_probe_quits_on_access_denial(self):
+        request = AsyncMock(return_value={"status": 403})
+        with (
+            patch("fast_search_probe.asyncio.sleep", new_callable=AsyncMock) as sleep,
+            self.assertRaisesRegex(RuntimeError, "HTTP 403"),
+        ):
+            await request_probe_page(request, "Page 1")
+        request.assert_awaited_once()
+        sleep.assert_not_awaited()
 
     async def test_retry_rounds_only_revisit_failed_links_up_to_four_total_attempts(self):
         deferred = {"stuck", "recoverable"}
