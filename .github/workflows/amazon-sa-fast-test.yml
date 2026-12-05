@@ -70,6 +70,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 355
+    outputs:
+      amazon_retry_at: ${{ steps.scan_bots.outputs.amazon_retry_at || steps.amazon_recovery.outputs.amazon_retry_at }}
     env:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -116,6 +118,9 @@ jobs:
           fi
       - name: Initialize experimental tracking state
         run: python -u experiments/amazon-fast/seed_fast_scanner_state.py
+      - name: Check Amazon cooldown before starting scanners
+        id: amazon_recovery
+        run: python -u experiments/amazon-fast/amazon_recovery.py
       - name: Verify PostgreSQL snapshot transfer before starting scanners
         run: |
           if ! python -u experiments/amazon-fast/fast_tracking_state.py; then
@@ -191,7 +196,13 @@ jobs:
           if [ "$status" -ne 0 ]; then
             scan_outcome=failure
           fi
-          SCAN_OUTCOME="$scan_outcome" timeout 420s python -u promotion_digest.py "$SCAN_REPORT_DIR" || status=1
+          if [ -f "$FAST_SCAN_PHASE_DIR/service-paused" ]; then
+            python -u experiments/amazon-fast/amazon_recovery.py --remember "$FAST_SCAN_PHASE_DIR" || status=1
+            echo "::warning title=Amazon HTTP 503::Promotion lookups paused with the search links."
+            status=1
+          else
+            SCAN_OUTCOME="$scan_outcome" timeout 420s python -u promotion_digest.py "$SCAN_REPORT_DIR" || status=1
+          fi
           touch "$scan_done"
           wait "$sender_pid" || status=1
           sender_pid=
@@ -244,7 +255,15 @@ jobs:
     steps:
       - name: Start the five-minute rest
         id: rest
-        run: echo "deadline=$(( $(date +%s) + 300 ))" >> "$GITHUB_OUTPUT"
+        env:
+          AMAZON_RETRY_AT: ${{ needs.scan.outputs.amazon_retry_at }}
+        run: |
+          deadline=$(( $(date +%s) + 300 ))
+          if [[ "$AMAZON_RETRY_AT" =~ ^[0-9]+$ ]] && [ "$AMAZON_RETRY_AT" -gt "$deadline" ]; then
+            deadline="$AMAZON_RETRY_AT"
+            echo "Amazon requested a longer rest, until Unix time $deadline."
+          fi
+          echo "deadline=$deadline" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:

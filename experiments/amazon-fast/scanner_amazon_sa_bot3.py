@@ -28,7 +28,7 @@ from fast_tracking_state import load_state as load_postgres_state, save_state as
 from search_assignment import assigned_search_urls, restore_moved_search_history
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
 from search_retry_rounds import (
-    ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY, MAX_SEARCH_ATTEMPTS, AccessDenials,
+    ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY, MAX_SEARCH_ATTEMPTS, SERVICE_PAUSED, AccessDenials,
     is_amazon_apology, mark_scan_phase, retry_unfinished_searches, wait_for_first_passes,
 )
 from telegram_product_buttons import product_keyboard
@@ -1143,7 +1143,11 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
                 async with PAGE_SEMAPHORE if PAGE_SEMAPHORE is not None else nullcontext():
                     stop_reason = AMAZON_ACCESS.stop_reason(search_url)
                     if stop_reason:
-                        reason = "HTTP 403" if stop_reason == ACCESS_DENIED else "Amazon access paused for this run"
+                        reason = {
+                            ACCESS_DENIED: "HTTP 403",
+                            ACCESS_PAUSED: "Amazon access paused for this run",
+                            SERVICE_PAUSED: "Amazon HTTP 503 cooldown",
+                        }[stop_reason]
                         return {**empty_result(success=False), "failure_reason": reason, "end_reason": stop_reason}
                     with timings.measure("fetch") if timings is not None else nullcontext():
                         load_started = time.monotonic()
@@ -1164,6 +1168,7 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
                                 fetched = None
 
                         if fetched is not None:
+                            retry_after = fetched.get("retry_after")
                             count = len(fetched["cards"])
                             body_text = fetched["body"]
                             next_state = fetched["next_state"]
@@ -1181,6 +1186,7 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
                                 timeout=60000,
                             )
                             status = response.status if response else None
+                            retry_after = response.headers.get("retry-after") if status == 503 else None
                             title = await page.title()
                             body_text = ""
                             title_lower = title.lower()
@@ -1244,6 +1250,12 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
                             return {
                                 **empty_result(success=False), "failure_reason": "HTTP 403",
                                 "end_reason": ACCESS_DENIED,
+                            }
+
+                        if status == 503 and AMAZON_ACCESS.record_unavailable(search_url, retry_after):
+                            return {
+                                **empty_result(success=False), "failure_reason": "Amazon HTTP 503 cooldown",
+                                "end_reason": SERVICE_PAUSED,
                             }
 
                         body_lower = body_text.lower()
@@ -1569,7 +1581,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
                     "last_error_at": datetime.now().isoformat(),
                 }
                 report_page(search_index, search_url, number, {}, new_page_metrics())
-                if end_reason in {ACCESS_DENIED, ACCESS_PAUSED}:
+                if end_reason in {ACCESS_DENIED, ACCESS_PAUSED, SERVICE_PAUSED}:
                     print(f"{BOT_ID} search {search_index}: stopping at page {number} ({reason}).")
                 elif retry_apology or (end_reason == AMAZON_APOLOGY and attempt > 1):
                     print(f"Search {search_index}: page {number} remains unconfirmed ({reason}); ending this link for the round.")
@@ -1675,7 +1687,7 @@ async def scan_one_search(context, search_url, search_index, fast_page=None, *,
                 await collect_products(next(iter(outstanding)), outstanding)
         if processing_errors:
             final_state.update(completed=False, processing_errors=processing_errors)
-            if final_state["end_reason"] not in {"failed", ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY}:
+            if final_state["end_reason"] not in {"failed", ACCESS_DENIED, ACCESS_PAUSED, SERVICE_PAUSED, AMAZON_APOLOGY}:
                 final_state["end_reason"] = "PRODUCT_PROCESSING_ERRORS"
         tracking_data["scan_state"][search_url] = final_state
         await checkpoint()
@@ -1939,7 +1951,7 @@ async def scan_all_searches():
                 print("Incomplete scan; preserving all previous alert history.")
 
             if total_pages == 0 and AMAZON_ACCESS.stopped():
-                raise RuntimeError("Amazon denied access before any pages could be confirmed; previous checkpoint retained.")
+                raise RuntimeError("Amazon requests paused before any pages could be confirmed; previous checkpoint retained.")
 
             # Final flush keeps the latest local checkpoint even if the scan failed partially.
             await save_tracking(force=True)
@@ -1951,7 +1963,9 @@ async def scan_all_searches():
                 raise RuntimeError("No Amazon pages were successfully scanned; treating this run as failed.")
             failed_searches = sum(
                 isinstance(result, Exception)
-                or scan_states.get(url, {}).get("end_reason") in {"failed", ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY}
+                or scan_states.get(url, {}).get("end_reason") in {
+                    "failed", ACCESS_DENIED, ACCESS_PAUSED, SERVICE_PAUSED, AMAZON_APOLOGY,
+                }
                 or bool(scan_states.get(url, {}).get("processing_errors"))
                 for url, result in zip(SEARCH_URLS, search_results)
             )

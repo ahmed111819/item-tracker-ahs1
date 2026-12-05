@@ -97,11 +97,13 @@ class ScanLinkReportTests(unittest.TestCase):
             events = root / "events"
             output = root / "report"
             statuses = ("AMAZON_NEXT_DISABLED", "REPEATED_RESULT_PAGES", "AMAZON_ACCESS_DENIED",
-                        "AMAZON_ACCESS_PAUSED", "MAX_PAGES_SAFETY_CAP", "PRODUCT_PROCESSING_ERRORS")
+                        "AMAZON_ACCESS_PAUSED", "AMAZON_SERVICE_PAUSED", "MAX_PAGES_SAFETY_CAP",
+                        "PRODUCT_PROCESSING_ERRORS")
             with patch.dict(os.environ, SCAN_REPORT_DIR=str(events), GITHUB_STEP_SUMMARY=""):
                 for index, status in enumerate(statuses, start=1):
                     record_event("fast-test-bot3", index, "https://www.amazon.sa/s", kind="finish", status=status)
                 record_event("bot1", 1, "https://www.amazon.sa/s", kind="finish", status="AMAZON_NEXT_DISABLED")
                 render_report(events, output)
             summary = (output / "scan-links.md").read_text(encoding="utf-8")
-            self.assertIn("من أصل 6 رابطًا:** اكتمل 2، وتوقف 2 بسبب رفض أمازون، وبلغ 1 حد الصفحات، وبقي 1", summary)
+            self.assertIn("من أصل 7 رابطًا:** اكتمل 2، وتوقف 2 بسبب رفض أمازون، "
+                          "وتوقف 1 بسبب HTTP 503، وبلغ 1 حد الصفحات، وبقي 1", summary)

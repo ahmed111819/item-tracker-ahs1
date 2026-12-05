@@ -15,6 +15,7 @@ async url => {
     const response = await fetch(url, {signal: AbortSignal.timeout(20000)});
     const result = {
         status: response.status, url: response.url, title: '', body: '',
+        retry_after: response.headers.get('Retry-After'),
         count_text: '', cards: [], next_href: '', next_exists: false,
         next_disabled: false, next_state: 'unknown',
     };

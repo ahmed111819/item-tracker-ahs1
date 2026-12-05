@@ -18,6 +18,7 @@ LABELS = {
     "MAX_PAGES_SAFETY_CAP": "بلغ حد الصفحات",
     "AMAZON_ACCESS_DENIED": "أمازون رفض الطلب",
     "AMAZON_ACCESS_PAUSED": "توقف الجلب بعد رفض أمازون",
+    "AMAZON_SERVICE_PAUSED": "توقف الجلب بسبب HTTP 503",
     "AMAZON_APOLOGY_PAGE": "غير مكتمل بسبب صفحة اعتذار أمازون",
     "REPEATED_RESULT_PAGES": "توقّف بسبب تكرار النتائج",
     "COMPLETED_REPEATED_RESULT_PAGES": "اكتمل الفحص عند تكرار النتائج",
@@ -137,11 +138,12 @@ def render_report(directory, output):
     if experimental:
         completed = sum(row["status"] in COMPLETE_STATUSES for row in experimental)
         access_stopped = sum(row["status"] in ACCESS_STOP_STATUSES for row in experimental)
+        unavailable = sum(row["status"] == "AMAZON_SERVICE_PAUSED" for row in experimental)
         capped = sum(row["status"] == "MAX_PAGES_SAFETY_CAP" for row in experimental)
-        other = len(experimental) - completed - access_stopped - capped
+        other = len(experimental) - completed - access_stopped - unavailable - capped
         lines.extend([
             f"**من أصل {len(experimental)} رابطًا:** اكتمل {completed}، وتوقف {access_stopped} بسبب رفض أمازون، "
-            f"وبلغ {capped} حد الصفحات، وبقي {other} غير مكتمل لأسباب أخرى.", "",
+            f"وتوقف {unavailable} بسبب HTTP 503، وبلغ {capped} حد الصفحات، وبقي {other} غير مكتمل لأسباب أخرى.", "",
         ])
     for bot in sorted({row["bot"] for row in rows}):
         lines.extend([

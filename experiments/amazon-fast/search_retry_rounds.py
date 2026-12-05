@@ -2,8 +2,10 @@
 
 import asyncio
 import os
+from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from pathlib import Path
+from time import time
 
 
 MAX_SEARCH_ATTEMPTS = 4
@@ -13,6 +15,23 @@ ACCESS_DENIAL_LIMIT = 3
 ACCESS_DENIED = "AMAZON_ACCESS_DENIED"
 ACCESS_PAUSED = "AMAZON_ACCESS_PAUSED"
 AMAZON_APOLOGY = "AMAZON_APOLOGY_PAGE"
+SERVICE_PAUSED = "AMAZON_SERVICE_PAUSED"
+UNAVAILABLE_WINDOW = 60
+UNAVAILABLE_LIMIT = 3
+
+
+def retry_deadline(header, now):
+    if not header:
+        return 0
+    try:
+        seconds = int(header)
+        return int(now) + seconds + 1 if seconds >= 0 else 0
+    except ValueError:
+        try:
+            parsed = parsedate_to_datetime(header)
+            return max(0, int(parsed.timestamp())) if parsed.tzinfo else 0
+        except (ValueError, OverflowError, TypeError):
+            return 0
 
 
 def is_amazon_apology(status, count, title, body):
@@ -34,6 +53,8 @@ class AccessDenials:
         self.directory = Path(directory) if directory else None
         self.denied = set()
         self.paused = False
+        self.unavailable = {}
+        self.service_paused = False
 
     def record(self, search_url):
         if search_url in self.denied:
@@ -50,16 +71,45 @@ class AccessDenials:
                 (self.directory / "access-paused").touch()
             print(f"Amazon returned HTTP 403 on {count} different links; pausing new requests for this run.")
 
+    def record_unavailable(self, search_url, retry_after):
+        now = time()
+        key = sha256(search_url.encode("utf-8")).hexdigest()
+        deadline = retry_deadline(retry_after, now)
+        if self.directory:
+            (self.directory / f"unavailable-{key}").touch()
+            count = sum(path.stat().st_mtime >= now - UNAVAILABLE_WINDOW
+                        for path in self.directory.glob("unavailable-*"))
+            if deadline > now:
+                (self.directory / f"retry-after-{deadline}").touch()
+        else:
+            self.unavailable = {link: at for link, at in self.unavailable.items() if at >= now - UNAVAILABLE_WINDOW}
+            self.unavailable[key] = now
+            count = len(self.unavailable)
+        if (count >= UNAVAILABLE_LIMIT or deadline > now) and not self.service_is_paused():
+            self.service_paused = True
+            if self.directory:
+                (self.directory / "service-paused").touch()
+            print(f"Amazon HTTP 503 on {count} different link(s) within 60s; pausing new requests. "
+                  f"Retry-After deadline: {deadline or 'absent'}.", flush=True)
+        return self.service_is_paused()
+
+    def service_is_paused(self):
+        if not self.service_paused and self.directory:
+            self.service_paused = (self.directory / "service-paused").exists()
+        return self.service_paused
+
     def stopped(self):
         if not self.paused and self.directory:
             self.paused = (self.directory / "access-paused").exists()
-        return self.paused
+        return self.paused or self.service_is_paused()
 
     def stop_reason(self, search_url):
         if search_url in self.denied:
             return ACCESS_DENIED
+        if self.service_is_paused():
+            return SERVICE_PAUSED
         if self.stopped():
-            return ACCESS_PAUSED
+            return SERVICE_PAUSED if self.service_is_paused() else ACCESS_PAUSED
         return None
 
     async def wait_before_retry(self, seconds):

@@ -4,6 +4,7 @@ import ast
 import asyncio
 import gzip
 import json
+import os
 import re
 import subprocess
 import unittest
@@ -12,10 +13,12 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
+from time import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fast_product_alerts import ProductAlert, ProductAlertBuffer
+from amazon_recovery import check_recovery
 from fast_tracking_state import (
     SAVE_SNAPSHOT, SNAPSHOT_CHUNK, SNAPSHOT_INFO, SnapshotReader,
     probe_snapshot_read, read_snapshot, save_state,
@@ -24,8 +27,8 @@ from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_
 from run_fast_scanner import wait_for_start
 from scan_pagination import RepeatedPages, next_page_url
 from search_retry_rounds import (
-    ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY, MAX_SEARCH_ATTEMPTS, AccessDenials,
-    is_amazon_apology, mark_scan_phase, retry_unfinished_searches, wait_for_first_passes,
+    ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY, MAX_SEARCH_ATTEMPTS, SERVICE_PAUSED, AccessDenials,
+    is_amazon_apology, mark_scan_phase, retry_deadline, retry_unfinished_searches, wait_for_first_passes,
 )
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
 
@@ -60,6 +63,7 @@ def search_loop(bot, fetch, process=None):
         report_page=lambda *a, **k: None, new_page_metrics=lambda: {},
         SearchTiming=SearchTiming, ACCESS_DENIED=ACCESS_DENIED, ACCESS_PAUSED=ACCESS_PAUSED,
         AMAZON_APOLOGY=AMAZON_APOLOGY,
+        SERVICE_PAUSED=SERVICE_PAUSED,
         MAX_SEARCH_ATTEMPTS=MAX_SEARCH_ATTEMPTS, PAGE_WORKERS_PER_SEARCH=8, MAX_PAGES_PER_SEARCH=200,
     )
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "search_loop", "exec"), namespace)
@@ -219,6 +223,7 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                 MAX_ATTEMPTS_PER_PAGE=2, RETRY_DELAYS_SECONDS=[30],
                 fetch_search_page=fetch, confirms_no_results=confirms_no_results,
                 is_amazon_apology=is_amazon_apology, AMAZON_APOLOGY=AMAZON_APOLOGY,
+                SERVICE_PAUSED=SERVICE_PAUSED,
                 print=lambda *a, **k: None,
             )
             exec(compile(ast.Module(body=[func], type_ignores=[]), "page_attempt", "exec"), namespace)
@@ -412,6 +417,43 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(is_amazon_apology(403, 0, "نعتذر", "حدث خطأ"))
         self.assertFalse(is_amazon_apology(200, 24, "نعتذر", "حدث خطأ"))
 
+    def test_503_counts_distinct_recent_links_across_scanners(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"FAST_SCAN_PHASE_DIR": directory}):
+            first, second, third = AccessDenials(), AccessDenials(), AccessDenials()
+            self.assertFalse(first.record_unavailable("old", None))
+            stale = next(Path(directory).glob("unavailable-*"))
+            os.utime(stale, (time() - 61, time() - 61))
+            self.assertFalse(first.record_unavailable("same", None))
+            self.assertFalse(second.record_unavailable("same", None))
+            self.assertFalse(second.record_unavailable("other", None))
+            self.assertTrue(third.record_unavailable("third", None))
+            self.assertEqual(first.stop_reason("next link"), SERVICE_PAUSED)
+
+    def test_503_retry_after_pauses_immediately_and_records_deadline(self):
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"FAST_SCAN_PHASE_DIR": directory}):
+            with patch("search_retry_rounds.time", return_value=100):
+                self.assertTrue(AccessDenials().record_unavailable("search", "600"))
+            self.assertTrue((Path(directory) / "retry-after-701").exists())
+        self.assertEqual(retry_deadline("Thu, 01 Jan 1970 00:02:00 GMT", 100), 120)
+        self.assertEqual(retry_deadline("invalid", 100), 0)
+
+    async def test_recovery_waits_then_runs_only_one_probe_and_requires_products(self):
+        called = []
+
+        async def probe():
+            called.append(True)
+            return 503, 0, "600"
+
+        self.assertEqual(await check_recovery(120, probe, now=lambda: 100), 120)
+        self.assertEqual(called, [])
+        self.assertEqual(await check_recovery(120, probe, now=lambda: 120), 721)
+        self.assertEqual(called, [True])
+
+        async def healthy():
+            return 200, 1, None
+
+        self.assertEqual(await check_recovery(120, healthy, now=lambda: 120), 0)
+
     async def test_retry_gate_waits_for_all_three_scanners(self):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {"FAST_SCAN_PHASE_DIR": directory}):
             mark_scan_phase("fast-test-bot1", "ready")
@@ -452,7 +494,8 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
             namespace = dict(
                 time=SimpleNamespace(monotonic=monotonic), nullcontext=nullcontext,
                 PAGE_SEMAPHORE=asyncio.Semaphore(1), AMAZON_ACCESS=AccessDenials(),
-                ACCESS_DENIED=ACCESS_DENIED, MAX_ATTEMPTS_PER_PAGE=4,
+                ACCESS_DENIED=ACCESS_DENIED, ACCESS_PAUSED=ACCESS_PAUSED, SERVICE_PAUSED=SERVICE_PAUSED,
+                MAX_ATTEMPTS_PER_PAGE=4,
                 fetch_search_page=fetch, print=lambda *a, **k: None,
             )
             exec(compile(ast.Module(body=[func], type_ignores=[]), "page_attempt", "exec"), namespace)

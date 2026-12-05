@@ -426,10 +426,16 @@ def watch_discoveries(folder):
     attempted_products = set()
     hint_counts = defaultdict(int)
     product_discoveries = set()
-    while not (results / "stop").exists():
+    phase_directory = os.getenv("FAST_SCAN_PHASE_DIR")
+    service_pause = Path(phase_directory) / "service-paused" if phase_directory else None
+
+    def stopped():
+        return (results / "stop").exists() or (service_pause is not None and service_pause.exists())
+
+    while not stopped():
         discoveries = load_discoveries(folder)
         for code, offer in discoveries.items():
-            if (results / "stop").exists():
+            if stopped():
                 return
             saved = cache.get(code)
             if (code in attempted or (saved and time.time() - saved["checked_at"] < CACHE_SECONDS)
@@ -438,7 +444,7 @@ def watch_discoveries(folder):
             attempted.add(code)
             print(f"Reading discovered promotion during scanner run: {code}")
             read_promotion_page(code, offer.url, results / f"{code}.jsonl", PAGE_READ_SECONDS)
-        if len(attempted_products) < PRODUCT_LOOKUP_LIMIT and not (results / "stop").exists():
+        if len(attempted_products) < PRODUCT_LOOKUP_LIMIT and not stopped():
             known_asins = {
                 asin for offer in discoveries.values() for asin in offer.products
             } | product_discoveries
@@ -447,6 +453,8 @@ def watch_discoveries(folder):
                     known_asins.update(saved["products"])
             candidate = next_product_candidate(folder, known_asins, attempted_products, hint_counts, misses)
             if candidate is not None:
+                if stopped():
+                    return
                 asin, title, price, hint = candidate
                 attempted_products.add(asin)
                 hint_counts[hint] += 1
