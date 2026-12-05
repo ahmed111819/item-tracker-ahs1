@@ -10,7 +10,7 @@ from time import monotonic
 
 CHUNK_BYTES = 8 * 1024 * 1024
 READ_TIMEOUT = 20
-READ_RETRY_DELAYS = (2, 4)
+READ_RETRY_DELAYS = (2, 4, 8)
 
 SNAPSHOT_INFO = """
     SELECT xmin::text AS version, ctid::text AS row_id,
@@ -178,9 +178,9 @@ async def _load_state(bot_id):
 async def _check_snapshot_readiness():
     from search_retry_rounds import SCANNER_IDS
 
-    reader = SnapshotReader(*snapshot_connection(15000), retry_delays=(2,))
+    reader = SnapshotReader(*snapshot_connection(15000))
     try:
-        async with asyncio.timeout(55):
+        async with asyncio.timeout(100):
             await probe_snapshot_read(SCANNER_IDS, reader.read)
     finally:
         await reader.close()

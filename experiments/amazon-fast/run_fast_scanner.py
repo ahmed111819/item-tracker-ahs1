@@ -7,9 +7,10 @@ import time
 from pathlib import Path
 
 
+from retry_policy import MAX_ATTEMPTS, random_rest_seconds
+
+
 STARTUP_TIMEOUT = 120
-STARTUP_ATTEMPTS = 3
-STARTUP_RETRY_DELAY = 20
 SHUTDOWN_TIMEOUT = 5
 
 
@@ -36,16 +37,18 @@ def wait_for_start(process, marker, bot_id):
 def run_scanner(script, bot_id, directory):
     started = directory / f"{bot_id}.started"
     try:
-        for attempt in range(1, STARTUP_ATTEMPTS + 1):
-            print(f"Starting {script} (attempt {attempt}/{STARTUP_ATTEMPTS})")
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            print(f"Starting {script} (attempt {attempt}/{MAX_ATTEMPTS})")
             with subprocess.Popen([sys.executable, "-u", script]) as process:
                 status = wait_for_start(process, started, bot_id)
             if status == 0:
                 return 0
             print(f"{script} exited with status {status}")
-            if started.exists() or attempt == STARTUP_ATTEMPTS:
+            if started.exists() or attempt == MAX_ATTEMPTS:
                 return status
-            time.sleep(STARTUP_RETRY_DELAY)
+            delay = random_rest_seconds()
+            print(f"{bot_id}: waiting {delay}s before restarting initialization.")
+            time.sleep(delay)
     finally:
         (directory / f"{bot_id}.ready").touch()
 

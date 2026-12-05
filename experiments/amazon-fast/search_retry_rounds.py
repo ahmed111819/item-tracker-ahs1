@@ -8,8 +8,8 @@ from pathlib import Path
 from time import time
 
 
-MAX_SEARCH_ATTEMPTS = 4
-RETRY_ROUND_DELAYS = (30, 60, 120)
+from retry_policy import MAX_ATTEMPTS as MAX_SEARCH_ATTEMPTS, random_rest_seconds
+
 SCANNER_IDS = ("fast-test-bot1", "fast-test-bot2", "fast-test-bot3")
 ACCESS_DENIAL_LIMIT = 3
 ACCESS_DENIED = "AMAZON_ACCESS_DENIED"
@@ -127,16 +127,12 @@ async def wait_for_first_passes(*, access_denials=None):
 
 
 async def retry_unfinished_searches(jobs, is_deferred, run_round, *, access_denials=None, is_apology=None):
-    """Retry apology pages once, then apply the regular schedule to other failures."""
-    apologies = [job for job in jobs if is_apology is not None and is_apology(job)]
-    if apologies and not (access_denials and access_denials.stopped()):
-        print(f"Retrying {len(apologies)} Amazon apology link(s) once after the first pass.")
-        await run_round(apologies, 2)
-    apology_jobs = set(apologies)
-    for attempt, delay in enumerate(RETRY_ROUND_DELAYS, start=2):
-        pending = [job for job in jobs if job not in apology_jobs and is_deferred(job)]
+    """Retry unfinished links after a rest while honoring shared stop signals."""
+    for attempt in range(2, MAX_SEARCH_ATTEMPTS + 1):
+        pending = [job for job in jobs if is_deferred(job) or (is_apology and is_apology(job))]
         if not pending or (access_denials and access_denials.stopped()):
             break
+        delay = random_rest_seconds()
         print(f"Waiting {delay}s before search attempt {attempt}/{MAX_SEARCH_ATTEMPTS} for {len(pending)} deferred links.")
         if access_denials is None:
             await asyncio.sleep(delay)
