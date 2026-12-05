@@ -4,7 +4,6 @@ import ast
 import asyncio
 import gzip
 import json
-import os
 import re
 import subprocess
 import unittest
@@ -13,7 +12,6 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
-from time import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -432,23 +430,19 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(is_amazon_apology(403, 0, "نعتذر", "حدث خطأ"))
         self.assertFalse(is_amazon_apology(200, 24, "نعتذر", "حدث خطأ"))
 
-    def test_503_counts_distinct_recent_links_across_scanners(self):
+    def test_503_without_retry_after_does_not_pause_a_round(self):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {"FAST_SCAN_PHASE_DIR": directory}):
-            first, second, third = AccessDenials(), AccessDenials(), AccessDenials()
-            self.assertFalse(first.record_unavailable("old", None))
-            stale = next(Path(directory).glob("unavailable-*"))
-            os.utime(stale, (time() - 61, time() - 61))
-            self.assertFalse(first.record_unavailable("same", None))
-            self.assertFalse(second.record_unavailable("same", None))
-            self.assertFalse(second.record_unavailable("other", None))
-            self.assertTrue(third.record_unavailable("third", None))
-            self.assertEqual(first.stop_reason("next link"), SERVICE_PAUSED)
+            for _ in range(4):
+                self.assertFalse(AccessDenials().record_retry_after(None))
+            self.assertIsNone(AccessDenials().stop_reason("next link"))
+            self.assertFalse((Path(directory) / "service-paused").exists())
 
     def test_503_retry_after_pauses_immediately_and_records_deadline(self):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {"FAST_SCAN_PHASE_DIR": directory}):
             with patch("search_retry_rounds.time", return_value=100):
-                self.assertTrue(AccessDenials().record_unavailable("search", "600"))
+                self.assertTrue(AccessDenials().record_retry_after("600"))
             self.assertTrue((Path(directory) / "retry-after-701").exists())
+            self.assertEqual(AccessDenials().stop_reason("next link"), SERVICE_PAUSED)
         self.assertEqual(retry_deadline("Thu, 01 Jan 1970 00:02:00 GMT", 100), 120)
         self.assertEqual(retry_deadline("invalid", 100), 0)
 

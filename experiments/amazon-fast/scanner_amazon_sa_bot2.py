@@ -1240,7 +1240,7 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
                                 "end_reason": ACCESS_DENIED,
                             }
 
-                        if status == 503 and AMAZON_ACCESS.record_unavailable(search_url, retry_after):
+                        if status == 503 and AMAZON_ACCESS.record_retry_after(retry_after):
                             return {
                                 **empty_result(success=False), "failure_reason": "Amazon HTTP 503 cooldown",
                                 "end_reason": SERVICE_PAUSED,

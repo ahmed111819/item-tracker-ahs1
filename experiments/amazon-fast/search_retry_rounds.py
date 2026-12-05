@@ -16,8 +16,6 @@ ACCESS_DENIED = "AMAZON_ACCESS_DENIED"
 ACCESS_PAUSED = "AMAZON_ACCESS_PAUSED"
 AMAZON_APOLOGY = "AMAZON_APOLOGY_PAGE"
 SERVICE_PAUSED = "AMAZON_SERVICE_PAUSED"
-UNAVAILABLE_WINDOW = 60
-UNAVAILABLE_LIMIT = 3
 
 
 def retry_deadline(header, now):
@@ -53,7 +51,6 @@ class AccessDenials:
         self.directory = Path(directory) if directory else None
         self.denied = set()
         self.paused = False
-        self.unavailable = {}
         self.service_paused = False
 
     def record(self, search_url):
@@ -71,26 +68,17 @@ class AccessDenials:
                 (self.directory / "access-paused").touch()
             print(f"Amazon returned HTTP 403 on {count} different links; pausing new requests for this run.")
 
-    def record_unavailable(self, search_url, retry_after):
+    def record_retry_after(self, retry_after):
         now = time()
-        key = sha256(search_url.encode("utf-8")).hexdigest()
         deadline = retry_deadline(retry_after, now)
-        if self.directory:
-            (self.directory / f"unavailable-{key}").touch()
-            count = sum(path.stat().st_mtime >= now - UNAVAILABLE_WINDOW
-                        for path in self.directory.glob("unavailable-*"))
-            if deadline > now:
-                (self.directory / f"retry-after-{deadline}").touch()
-        else:
-            self.unavailable = {link: at for link, at in self.unavailable.items() if at >= now - UNAVAILABLE_WINDOW}
-            self.unavailable[key] = now
-            count = len(self.unavailable)
-        if (count >= UNAVAILABLE_LIMIT or deadline > now) and not self.service_is_paused():
-            self.service_paused = True
+        if deadline > now:
             if self.directory:
-                (self.directory / "service-paused").touch()
-            print(f"Amazon HTTP 503 on {count} different link(s) within 60s; pausing new requests. "
-                  f"Retry-After deadline: {deadline or 'absent'}.", flush=True)
+                (self.directory / f"retry-after-{deadline}").touch()
+            if not self.service_is_paused():
+                self.service_paused = True
+                if self.directory:
+                    (self.directory / "service-paused").touch()
+                print(f"Amazon HTTP 503 included Retry-After; pausing new requests until {deadline}.", flush=True)
         return self.service_is_paused()
 
     def service_is_paused(self):
