@@ -818,6 +818,7 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                 attempted.append(parameters[1])
                 if len(attempted) == 1:
                     payload["products"]["new"] = {}
+                if len(attempted) <= 4:
                     raise Retryable()
                 return SimpleNamespace(fetchone=self.fetchone)
 
@@ -835,13 +836,14 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch("fast_tracking_state.snapshot_connection", return_value=(connect, (Retryable,))),
-            patch("fast_tracking_state.asyncio.sleep"),
+            patch("fast_tracking_state.asyncio.sleep", new_callable=AsyncMock) as sleep,
             patch("fast_tracking_state.asyncio.to_thread", side_effect=compress_in_test),
             patch("fast_tracking_state.sys", SimpleNamespace(platform="linux")),
         ):
             size = await save_state("fast-test-bot1", payload)
 
-        self.assertEqual(attempted, [attempted[0]] * 2)
+        self.assertEqual(attempted, [attempted[0]] * 5)
+        self.assertEqual([call.args for call in sleep.await_args_list], [(5,), (10,), (15,), (20,)])
         self.assertEqual(size, len(attempted[0]))
         self.assertEqual(json.loads(gzip.decompress(attempted[0])), {"products": {"original": {}}})
 
