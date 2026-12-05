@@ -3,16 +3,20 @@
 import asyncio
 import gzip
 import json
+import os
 import sys
 import zlib
+from contextlib import asynccontextmanager
+from pathlib import Path
 from time import monotonic
 
 from retry_policy import RETRY_DELAYS_SECONDS
 
 
-CHUNK_BYTES = 8 * 1024 * 1024
-READ_TIMEOUT = 20
-READ_RETRY_DELAYS = (2, 4, 8)
+CHUNK_BYTES = 4 * 1024 * 1024
+READ_TIMEOUT = 35
+READ_RETRY_DELAYS = RETRY_DELAYS_SECONDS
+TRANSFER_QUEUE_TIMEOUT = 300
 
 SNAPSHOT_INFO = """
     SELECT xmin::text AS version, ctid::text AS row_id,
@@ -34,6 +38,35 @@ SAVE_SNAPSHOT = """
         SET payload_gzip = EXCLUDED.payload_gzip, updated_at = EXCLUDED.updated_at
     RETURNING bot_id
 """
+
+
+@asynccontextmanager
+async def snapshot_transfer(statement):
+    """Run only one large snapshot query at a time on the workflow's SSH tunnel."""
+    directory = os.getenv("FAST_SCAN_PHASE_DIR")
+    if not directory or statement not in (SNAPSHOT_CHUNK, SAVE_SNAPSHOT):
+        yield
+        return
+
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+
+    # Closing the descriptor also releases the lock if GitHub stops a scanner.
+    with (Path(directory) / "postgres-snapshot.lock").open("a+b") as lock:
+        async with asyncio.timeout(TRANSFER_QUEUE_TIMEOUT):
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(0.2)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 class SnapshotChanged(Exception):
@@ -60,18 +93,19 @@ class SnapshotReader:
         return await cursor.fetchone()
 
     async def _read_once(self, statement, parameters):
-        pending = asyncio.create_task(self._query(statement, parameters))
-        try:
-            return await asyncio.wait_for(asyncio.shield(pending), timeout=self.timeout)
-        finally:
-            if not pending.done():
-                # Discard the stalled connection before cancelling its local
-                # task so cleanup does not wait for a server cancellation.
-                try:
-                    await self.close()
-                finally:
-                    pending.cancel()
-                    await asyncio.gather(pending, return_exceptions=True)
+        async with snapshot_transfer(statement):
+            pending = asyncio.create_task(self._query(statement, parameters))
+            try:
+                return await asyncio.wait_for(asyncio.shield(pending), timeout=self.timeout)
+            finally:
+                if not pending.done():
+                    # Discard the stalled connection before cancelling its local
+                    # task so cleanup does not wait for a server cancellation.
+                    try:
+                        await self.close()
+                    finally:
+                        pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
 
     async def read(self, statement, parameters, label):
         for attempt in range(len(self.retry_delays) + 1):
@@ -163,14 +197,14 @@ def snapshot_connection(statement_timeout):
     async def connect():
         return await psycopg.AsyncConnection.connect(
             _database_url(), row_factory=dict_row, autocommit=True,
-            connect_timeout=8, options=f"-c statement_timeout={statement_timeout}",
+            connect_timeout=15, options=f"-c statement_timeout={statement_timeout}",
         )
 
     return connect, (psycopg.OperationalError, psycopg.errors.QueryCanceled)
 
 
 async def _load_state(bot_id):
-    reader = SnapshotReader(*snapshot_connection(15000))
+    reader = SnapshotReader(*snapshot_connection(25000))
     try:
         return await read_snapshot(bot_id, reader.read)
     finally:
@@ -180,9 +214,9 @@ async def _load_state(bot_id):
 async def _check_snapshot_readiness():
     from search_retry_rounds import SCANNER_IDS
 
-    reader = SnapshotReader(*snapshot_connection(15000))
+    reader = SnapshotReader(*snapshot_connection(25000))
     try:
-        async with asyncio.timeout(100):
+        async with asyncio.timeout(240):
             await probe_snapshot_read(SCANNER_IDS, reader.read)
     finally:
         await reader.close()
@@ -214,7 +248,7 @@ def _write_with_selector(bot_id, packed):
 
 
 async def _write_snapshot(bot_id, packed):
-    writer = SnapshotReader(*snapshot_connection(30000), timeout=40, retry_delays=RETRY_DELAYS_SECONDS)
+    writer = SnapshotReader(*snapshot_connection(60000), timeout=75, retry_delays=RETRY_DELAYS_SECONDS)
     try:
         await writer.read(SAVE_SNAPSHOT, (bot_id, packed), f"{bot_id} snapshot save")
     finally:

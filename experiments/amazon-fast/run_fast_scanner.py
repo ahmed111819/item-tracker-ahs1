@@ -10,7 +10,8 @@ from pathlib import Path
 from retry_policy import MAX_ATTEMPTS, RETRY_DELAYS_SECONDS
 
 
-STARTUP_TIMEOUT = 120
+# Include time queued behind other scanners' PostgreSQL snapshot transfers.
+STARTUP_TIMEOUT = 360
 SHUTDOWN_TIMEOUT = 5
 
 
