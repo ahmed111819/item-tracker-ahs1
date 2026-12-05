@@ -15,10 +15,10 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from time import time
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fast_product_alerts import ProductAlert, ProductAlertBuffer
-from amazon_recovery import check_recovery
+from amazon_recovery import AMAZON_HOME, PROBE_URL, check_recovery, probe_page
 from fast_tracking_state import (
     SAVE_SNAPSHOT, SNAPSHOT_CHUNK, SNAPSHOT_INFO, SnapshotReader,
     probe_snapshot_read, read_snapshot, save_state,
@@ -468,6 +468,20 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
             return 200, 1, None
 
         self.assertEqual(await check_recovery(120, healthy, now=lambda: 120), 0)
+
+    async def test_recovery_uses_one_fast_search_after_a_healthy_home_page(self):
+        home = SimpleNamespace(status=200, headers={})
+        page = SimpleNamespace(goto=AsyncMock(return_value=home), title=AsyncMock(return_value="Amazon.sa"))
+        result = {"status": 200, "cards": [{"asin": "B012345678"}, {"asin": ""}], "retry_after": None}
+        with patch("amazon_recovery.fetch_search_page", new_callable=AsyncMock, return_value=result) as fetch:
+            self.assertEqual(await probe_page(page), (200, 1, None))
+            fetch.assert_awaited_once_with(page, PROBE_URL)
+            page.goto.assert_awaited_once_with(AMAZON_HOME, wait_until="domcontentloaded", timeout=20000)
+
+            fetch.reset_mock()
+            page.goto.return_value = SimpleNamespace(status=503, headers={"retry-after": "600"})
+            self.assertEqual(await probe_page(page), (503, 0, "600"))
+            fetch.assert_not_awaited()
 
     async def test_retry_gate_waits_for_all_three_scanners(self):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {"FAST_SCAN_PHASE_DIR": directory}):

@@ -9,12 +9,18 @@ from pathlib import Path
 from time import time
 from urllib.parse import urlsplit
 
+from fast_search_fetch import fetch_search_page
 from search_retry_rounds import retry_deadline
 
 
 STATE_ID = "fast-test-amazon-recovery"
 REST_SECONDS = 300
-PROBE_URL = "https://www.amazon.sa/s?k=keyboard"
+AMAZON_HOME = "https://www.amazon.sa/"
+PROBE_URL = (
+    "https://www.amazon.sa/s?i=grocery"
+    "&rh=n%3A16636903031%2Cp_n_deal_type%3A26902957031%2Cp_98%3A16895730031"
+    "&s=price-asc-rank&dc&fs=true&page=1"
+)
 
 
 def read_cooldown():
@@ -49,6 +55,21 @@ def emit_cooldown(retry_at):
     print(f"Amazon recovery is paused until Unix time {retry_at}.", flush=True)
 
 
+async def probe_page(page):
+    home = await page.goto(AMAZON_HOME, wait_until="domcontentloaded", timeout=20000)
+    if home is None or home.status != 200:
+        return (home.status, 0, home.headers.get("retry-after")) if home else (None, 0, None)
+    title = (await page.title()).lower()
+    if any(marker in title for marker in ("captcha", "robot check", "access denied", "نعتذر", "sorry")):
+        return home.status, 0, home.headers.get("retry-after")
+
+    result = await fetch_search_page(page, PROBE_URL)
+    if result is None:
+        return None, 0, None
+    cards = sum(bool(card.get("asin")) for card in result["cards"])
+    return result["status"], cards, result.get("retry_after")
+
+
 async def probe_search():
     from playwright.async_api import async_playwright
 
@@ -57,22 +78,17 @@ async def probe_search():
         try:
             page = await browser.new_page(locale="en-US", timezone_id="Asia/Riyadh")
 
-            async def document_only(route):
+            async def probe_requests_only(route):
                 request = route.request
-                if (request.resource_type == "document" and request.frame == page.main_frame
-                        and urlsplit(request.url).netloc == "www.amazon.sa"):
+                document = (request.resource_type == "document" and request.frame == page.main_frame
+                            and urlsplit(request.url).netloc == "www.amazon.sa")
+                if document or request.url == PROBE_URL:
                     await route.continue_()
                 else:
                     await route.abort()
 
-            await page.route("**/*", document_only)
-            response = await page.goto(PROBE_URL, wait_until="domcontentloaded", timeout=20000)
-            status = response.status if response else None
-            header = response.headers.get("retry-after") if response else None
-            cards = 0
-            if status == 200:
-                cards = await page.locator('[data-component-type="s-search-result"][data-asin]:not([data-asin=""])').count()
-            return status, cards, header
+            await page.route("**/*", probe_requests_only)
+            return await probe_page(page)
         finally:
             await browser.close()
 
