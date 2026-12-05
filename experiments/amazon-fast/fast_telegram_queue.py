@@ -9,6 +9,7 @@ import os
 import time
 import uuid
 from contextlib import suppress
+from datetime import datetime, timezone
 from pathlib import Path
 
 PREFIX = "fast-test|"
@@ -18,6 +19,7 @@ MIN_INTERVAL = 5
 DRAIN_SECONDS = 600
 POLL_INTERVAL = 3
 CLAIM_RECHECK_SECONDS = 15
+DEFAULT_RATE_LIMIT_WAIT = 60
 
 
 def shared_alert_key(queue_key):
@@ -159,11 +161,17 @@ def telegram_payload(details, chat, thread, photo):
         payload["message_thread_id"] = int(thread)
     if details["keyboard"]:
         payload["reply_markup"] = details["keyboard"]
+    # Pending entries created before the label was removed already contain it.
+    text = details["text"].removeprefix("<b>بوت التجربة</b>\n\n").removeprefix("بوت التجربة\n\n")
     if photo:
-        payload.update(photo=details["image_url"], caption=details["text"])
+        payload.update(photo=details["image_url"], caption=text)
     else:
-        payload.update(text=details["text"], link_preview_options={"is_disabled": True})
+        payload.update(text=text, link_preview_options={"is_disabled": True})
     return payload
+
+
+def utc_timestamp(seconds):
+    return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat(timespec="seconds")
 
 
 def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS,
@@ -171,6 +179,7 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
     """Recheck priorities before each send and follow new alerts until scanning ends."""
     deadline = None if scan_done else now() + seconds
     next_request = 0
+    rate_limited_until = 0
     busy_until = {}
     sent = 0
     while True:
@@ -179,6 +188,8 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
             deadline = current_time + seconds
             print("Scanners finished; draining remaining Telegram alerts.", flush=True)
         if deadline is not None and max(current_time, next_request) >= deadline:
+            if rate_limited_until > current_time:
+                print(f"Telegram queue deferred to the next run; cooldown ends {utc_timestamp(rate_limited_until)}.", flush=True)
             return sent
         if next_request > current_time:
             wait = next_request - current_time
@@ -186,9 +197,14 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
             continue
 
         rows = read_pending()
-        next_request = max(next_request, max(
+        persisted_retry = max(
             (row["details"].get("retry_at", 0) for row in rows), default=0,
-        ))
+        )
+        if persisted_retry > max(rate_limited_until, now()):
+            rate_limited_until = persisted_retry
+            remaining = math.ceil(persisted_retry - now())
+            print(f"Telegram cooldown from an earlier run: {remaining}s remaining, ends {utc_timestamp(persisted_retry)}.", flush=True)
+        next_request = max(next_request, persisted_retry)
         if next_request > now():
             continue
 
@@ -209,11 +225,10 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
         photo = bool(details["image_url"]) and not details.get("text_only")
         try:
             response = send(details, photo)
-        except OSError:
+        except OSError as error:
             # A timeout can occur after Telegram accepted a message.
             update(key, "uncertain", reason="network_error")
-            print("Telegram delivery outcome is uncertain; paused the queue.", flush=True)
-            return sent
+            raise RuntimeError(f"Telegram delivery outcome is uncertain ({type(error).__name__}); queue paused.") from None
         next_request = now() + MIN_INTERVAL
         reply = {}
         with suppress(ValueError):
@@ -227,13 +242,22 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
             label = f"{priority:.2f}% discount" if priority >= 0 else "promotion digest"
             print(f"Telegram sent: {label}.", flush=True)
             continue
-        code = reply.get("error_code") or response.status_code
-        if code == 429:
-            with suppress(TypeError, ValueError):
-                delay = max(MIN_INTERVAL, int(reply.get("parameters", {}).get("retry_after", MIN_INTERVAL)))
-                next_request = now() + delay
+        reply_code = reply.get("error_code")
+        code = reply_code if isinstance(reply_code, int) else response.status_code
+        if response.status_code == 429 or code == 429:
+            parameters = reply.get("parameters")
+            retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
+            specified = isinstance(retry_after, int) and not isinstance(retry_after, bool) and retry_after > 0
+            delay = max(MIN_INTERVAL, retry_after if specified else DEFAULT_RATE_LIMIT_WAIT)
+            received_at = now()
+            next_request = rate_limited_until = received_at + delay
+            method = "sendPhoto" if photo else "sendMessage"
+            reported_wait = f"retry_after={retry_after}s" if specified else "retry_after missing or invalid"
+            print(
+                f"::warning title=Telegram HTTP 429::{method} limited at {utc_timestamp(received_at)}; "
+                f"{reported_wait}; waiting {delay}s until {utc_timestamp(next_request)}.", flush=True,
+            )
             update(key, "pending", retry_at=next_request)
-            print(f"Telegram asked to wait {max(0, round(next_request - now()))}s.", flush=True)
             continue
         if photo and code == 400:
             update(key, "pending", text_only=True)
@@ -243,8 +267,7 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
             raise RuntimeError(f"Telegram rejected the configured destination (HTTP {code}); queue preserved.")
         if code >= 500 or response.ok:
             update(key, "uncertain", reason=f"telegram_{code}")
-            print(f"Telegram outcome is uncertain (HTTP {code}); paused the queue.", flush=True)
-            return sent
+            raise RuntimeError(f"Telegram delivery outcome is uncertain (HTTP {code}); queue paused.")
         update(key, "rejected", reason=f"telegram_{code}")
         print(f"Telegram rejected one message (HTTP {code}); preserved it for review.", flush=True)
 

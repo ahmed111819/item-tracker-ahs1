@@ -80,7 +80,6 @@ jobs:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       TELEGRAM_MESSAGE_THREAD_ID: "13094"
-      TELEGRAM_MESSAGE_PREFIX: "بوت التجربة"
       PROMOTION_DIGEST_CACHE_KEY: "fast-test-promotion-digest"
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       STORAGE_BACKEND: postgres

@@ -6,7 +6,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from fast_telegram_queue import deliver, enqueue, update_delivery
+from fast_telegram_queue import deliver, enqueue, telegram_payload, update_delivery
 
 
 def response(status, **payload):
@@ -64,7 +64,12 @@ class TelegramQueueTests(unittest.TestCase):
         rows = [message("low", 40), message("high", 80)]
         replies = [response(429, error_code=429, parameters={"retry_after": 22}),
                    response(200, ok=True), response(200, ok=True)]
-        self.assertEqual(self.run_queue(rows, replies), 2)
+        with patch("builtins.print") as log:
+            self.assertEqual(self.run_queue(rows, replies), 2)
+        warning = log.call_args_list[0].args[0]
+        self.assertIn("Telegram HTTP 429", warning)
+        self.assertIn("sendMessage limited at 1970-01-01T00:00:00+00:00", warning)
+        self.assertIn("retry_after=22s; waiting 22s until 1970-01-01T00:00:22+00:00", warning)
         self.assertEqual([call[:2] for call in self.requests],
                          [("high", 0), ("high", 22), ("low", 27)])
         self.assertIn(("high", "pending", {"retry_at": 22}), self.updates)
@@ -91,6 +96,24 @@ class TelegramQueueTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
             self.run_queue([message("high", 80)], [response(403)])
         self.assertIn(("high", "pending", {}), self.updates)
+
+    def test_missing_rate_limit_duration_uses_logged_fallback(self):
+        replies = [response(429, parameters=None), response(200, ok=True)]
+        with patch("builtins.print") as log:
+            self.assertEqual(self.run_queue([message("high", 80, photo=True)], replies), 1)
+        self.assertIn("sendPhoto", log.call_args_list[0].args[0])
+        self.assertIn("retry_after missing or invalid; waiting 60s", log.call_args_list[0].args[0])
+        self.assertEqual([request[1] for request in self.requests], [0, 60])
+
+    def test_queued_label_removed_for_photos_and_text(self):
+        details = {"text": "<b>بوت التجربة</b>\n\nOffer", "image_url": "photo", "keyboard": None}
+        self.assertEqual(telegram_payload(details, "chat", None, True)["caption"], "Offer")
+        self.assertEqual(telegram_payload(details, "chat", None, False)["text"], "Offer")
+
+    def test_uncertain_telegram_response_fails_sender_and_preserves_delivery(self):
+        with self.assertRaisesRegex(RuntimeError, "uncertain.*HTTP 502"):
+            self.run_queue([message("high", 80)], [response(502)])
+        self.assertIn(("high", "uncertain", {"reason": "telegram_502"}), self.updates)
 
     def test_live_sender_waits_for_products_and_rechecks_priority_before_each_send(self):
         arrivals = [(2, message("first", 42)), (5, message("medium", 50)),

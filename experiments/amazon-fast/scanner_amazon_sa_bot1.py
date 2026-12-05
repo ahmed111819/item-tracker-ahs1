@@ -899,7 +899,7 @@ def build_telegram_caption(title, asin, price, offer):
 
     caption += offer_payable_details(offer)
     caption += f'\n🔗 <a href="{html.escape(product_url, quote=True)}">رابط المنتج</a>'
-    return "<b>بوت التجربة</b>\n\n" + caption
+    return caption
 
 
 # ------------------------------------------------------------
