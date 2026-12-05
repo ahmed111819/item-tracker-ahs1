@@ -51,7 +51,8 @@ async def main():
             if not permitted(home):
                 return
             await page.wait_for_load_state("domcontentloaded", timeout=20000)
-            if any(marker in (await page.title()).lower() for marker in ("captcha", "robot check", "access denied", "نعتذر", "sorry")):
+            title = (await page.title()).lower()
+            if any(marker in title for marker in ("captcha", "robot check", "access denied", "نعتذر", "sorry")):
                 print("INCOGNITO: homepage presented an access interstitial.", flush=True)
                 return
 
