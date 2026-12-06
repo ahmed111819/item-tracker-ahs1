@@ -84,16 +84,32 @@ test('uses tested product link forms for hyphenated and slash-separated SKUs', (
   assert.match(link('FCC/570703'), /\/FCC%2F570703$/);
 });
 
-test('formats only the complete product name as Telegram code', () => {
-  const name = 'خبز يومي 🍞 & حليب 1 لتر';
+test('puts the complete product name and unit in Telegram code and on the copy button', () => {
+  const name = 'خبز يومي 🍞 & حليب 180 جرام';
   const alert = { product: { ...product(400), name }, strong: true, drop: 25, previous: 600 };
   const { caption, captionEntities } = formatAlert(alert, catalog);
   assert.equal(captionEntities.length, 1);
   const [{ type, offset, length }] = captionEntities;
   assert.equal(type, 'code');
   assert.equal(caption.slice(offset, offset + length), name);
-  assert.match(caption.slice(0, offset), /📝 $/);
+  assert.match(caption.slice(0, offset), /\n\n$/);
   assert.match(caption.slice(offset + length), /^\n💰 /);
+  assert.equal(caption.includes('📝'), false);
+  assert.deepEqual(productKeyboard('SKU01', 400, 'open', undefined, name).inline_keyboard[1][0].copy_text,
+    { text: name });
+});
+
+test('keeps the full copyable name when changing block buttons', () => {
+  const name = 'فونتي خبز الحليب 180 جرام';
+  const state = scan(empty, product(400, 1000));
+  const alert = formatAlert({ product: { ...product(400), name }, strong: true, drop: null }, catalog);
+  const result = applyProductButton(state, {
+    id: 'button', data: 'hm:block:SKU01:400',
+    message: { chat: { id: -10012345 }, message_thread_id: 43025, message_id: 17,
+      caption: alert.caption, caption_entities: alert.captionEntities },
+  }, { HMARKET_TELEGRAM_CHAT_ID: '-10012345', HMARKET_TELEGRAM_TOPIC_ID: '43025' });
+  assert.equal(result.markup.inline_keyboard[0][0].text, '⏸ محجوب');
+  assert.deepEqual(result.markup.inline_keyboard[1][0].copy_text, { text: name });
 });
 
 const telegramEnv = { HMARKET_TELEGRAM_CHAT_ID: '-10012345', HMARKET_TELEGRAM_TOPIC_ID: '43025' };

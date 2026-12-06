@@ -68,8 +68,10 @@ globalThis.fetch = async (url, options) => {
     const plainCaption = options.body.get('caption');
     const [name] = JSON.parse(options.body.get('caption_entities'));
     assert.equal(name.type, 'code');
-    assert.equal(plainCaption.slice(name.offset, name.offset + name.length),
-      plainCaption.split('\n').find(line => line.startsWith('📝 ')).slice('📝 '.length));
+    const title = plainCaption.split('\n\n')[1].split('\n')[0];
+    assert.equal(plainCaption.slice(name.offset, name.offset + name.length), title);
+    const copy = JSON.parse(options.body.get('reply_markup')).inline_keyboard[1][0];
+    assert.deepEqual(copy.copy_text, { text: title });
     if (mode === 'quantity') {
       const caption = options.body.get('caption');
       assert.match(caption, /عرض كمية/);
