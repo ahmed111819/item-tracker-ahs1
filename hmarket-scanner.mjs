@@ -143,6 +143,7 @@ export function reconcile(state, catalog, products) {
     const queued = old.pending[sku];
     const keepQueued = queued?.product.price === product.price && (queued.drop !== null || strong);
     const released = block ?? (queued?.released && product.price * 100 <= queued.released.price * 95 ? queued.released : null);
+    const photoRetryAt = queued?.product.price === product.price ? queued.photoRetryAt : null;
     if (keepQueued || isDrop || isNewStrong || released) {
       pending[sku] = {
         product,
@@ -150,6 +151,7 @@ export function reconcile(state, catalog, products) {
         drop: isDrop ? discount(product.price, previous.price) : (keepQueued ? queued.drop : null),
         previous: isDrop ? previous.price : (keepQueued ? queued.previous : null),
         ...(released ? { released } : {}),
+        ...(photoRetryAt ? { photoRetryAt } : {}),
       };
     }
   }
@@ -247,16 +249,28 @@ class TelegramRateLimit extends Error {
   }
 }
 
+class TelegramPhotoUnconfirmed extends Error {
+  constructor(message, safeToRetry = false) {
+    super(message);
+    this.safeToRetry = safeToRetry;
+  }
+}
+
 async function retryTelegram(request, signal) {
-  try {
-    return await request();
-  } catch (error) {
-    if (!(error instanceof TelegramRateLimit)) throw error;
-    const delay = Math.max(0, error.retryAt - Date.now());
-    if (delay > 61000) throw error;
-    console.warn(error.message);
-    await sleep(delay, undefined, { signal });
-    return request();
+  let waitBudget = 61000;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await request();
+    } catch (error) {
+      const rateLimited = error instanceof TelegramRateLimit;
+      const connectionFailed = error instanceof TelegramPhotoUnconfirmed && error.safeToRetry;
+      if ((!rateLimited && !connectionFailed) || attempt >= 2) throw error;
+      const delay = rateLimited ? Math.max(0, error.retryAt - Date.now()) : 4000;
+      if (delay > waitBudget) throw error;
+      console.warn(error.message);
+      waitBudget -= delay;
+      await sleep(delay, undefined, { signal });
+    }
   }
 }
 
@@ -271,8 +285,15 @@ async function telegramApi(method, payload, env, signal) {
       body: multipart ? payload : JSON.stringify(payload),
       signal: signal ? AbortSignal.any([signal, requestTimeout]) : requestTimeout,
     });
-  } catch {
-    throw new Error(`Telegram ${method} could not be reached`);
+  } catch (error) {
+    const code = error?.cause?.code ?? error?.code ?? error?.name;
+    const reason = typeof code === 'string' && /^[A-Z0-9_]{1,60}$/i.test(code) ? ` (${code})` : '';
+    const message = `Telegram ${method} could not be reached${reason}`;
+    if (method === 'sendPhoto') {
+      const preConnection = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT'].includes(code);
+      throw new TelegramPhotoUnconfirmed(message, preConnection);
+    }
+    throw new Error(message);
   }
   const data = await response.json().catch(() => null);
   if (response.ok && data?.ok) return data.result;
@@ -282,6 +303,9 @@ async function telegramApi(method, payload, env, signal) {
     (method === 'answerCallbackQuery' && /query is too old|query id is invalid/i.test(description)) ||
     (method === 'editMessageReplyMarkup' && /message is not modified|message to edit not found|message can.t be edited/i.test(description))
   )) return null;
+  if (method === 'sendPhoto' && (response.ok || response.status >= 500)) {
+    throw new TelegramPhotoUnconfirmed(`Telegram sendPhoto delivery unconfirmed (HTTP ${response.status})`);
+  }
   throw new Error(`Telegram ${method} HTTP ${response.status}`);
 }
 
@@ -387,7 +411,7 @@ async function sendPhoto(alert, catalog, env, canSend) {
   return retryTelegram(async () => {
     if (!canSend()) return null;
     const result = await telegramApi('sendPhoto', form, env);
-    if (!result?.message_id) throw new Error('Telegram photo delivery could not be confirmed');
+    if (!result?.message_id) throw new TelegramPhotoUnconfirmed('Telegram photo delivery could not be confirmed');
     return true;
   });
 }
@@ -480,25 +504,40 @@ async function runScans(session, path, env, live, limit) {
     return;
   }
   let remaining = 120;
+  let photoFailures = 0;
   for (const catalog of scanned) {
     const store = catalog.store;
     const pending = session.state.vendors[catalog.vendor].pending;
-    const scheduled = Math.min(Object.values(pending).filter(alert => alert.product.image).length, remaining);
+    const scheduled = Math.min(Object.values(pending).filter(alert =>
+      alert.product.image && (alert.photoRetryAt ?? 0) <= Date.now()).length, remaining);
     if (scheduled) console.log(`${store.name}: starting Telegram delivery for up to ${scheduled} photo alerts`);
     let sent = 0;
     for (const sku of Object.keys(pending)) {
       if (!remaining) break;
       const alert = pending[sku];
-      if (!alert) continue;
+      if (!alert || (alert.photoRetryAt ?? 0) > Date.now()) continue;
       let result;
       try {
         result = await sendPhoto(alert, catalog, env, () => pending[sku] === alert);
       } catch (error) {
-        if (!(error instanceof TelegramRateLimit)) throw error;
-        session.state.telegramSendRetryAt = error.retryAt;
+        if (error instanceof TelegramRateLimit) {
+          session.state.telegramSendRetryAt = error.retryAt;
+          checkpoint(path, session.state);
+          console.warn(`${error.message}; unsent alerts remain queued`);
+          return;
+        }
+        if (!(error instanceof TelegramPhotoUnconfirmed)) throw error;
+        if (pending[sku] === alert) alert.photoRetryAt = Date.now() + 300000;
+        photoFailures++;
+        if (photoFailures >= 3) session.state.telegramSendRetryAt = Date.now() + 120000;
         checkpoint(path, session.state);
-        console.warn(`${error.message}; unsent alerts remain queued`);
-        return;
+        console.warn(`${store.name}: ${error.message}; photo ${sku} deferred`);
+        if (photoFailures >= 3) {
+          console.warn('Telegram photo delivery paused after three unconfirmed requests; alerts remain queued');
+          return;
+        }
+        await sleep(4500);
+        continue;
       }
       if (result === null) continue;
       if (!result) {
@@ -506,6 +545,7 @@ async function runScans(session, path, env, live, limit) {
         continue;
       }
       delete pending[sku];
+      photoFailures = 0;
       if (alert.released?.messageId) {
         session.state.telegramKeyboardEdits ??= [];
         session.state.telegramKeyboardEdits.push({
