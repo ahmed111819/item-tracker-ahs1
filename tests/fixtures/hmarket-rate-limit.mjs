@@ -49,8 +49,13 @@ globalThis.fetch = async (url, options) => {
     }
     const discountStore = mode === 'panda' ? vendor === 'panda' : market;
     const items = (market ? ['SKU01', 'SKU02'] : ['SKU01']).map(sku => ({
-      sku, name: sku, price: 3.50, originalPrice: discountStore ? 10 : 3.50,
+      sku, name: sku, price: 3.50, originalPrice: mode === 'quantity' ? 3.50 : discountStore ? 10 : 3.50,
       images: [{ url: 'https://hungerstation.dhmedia.io/photo.png' }],
+      activePromotions: mode === 'quantity' && sku === 'SKU01' ? [{
+        market: { quantity: 2, discountType: null, discountValue: 0 },
+        othaim: { quantity: 3, discountType: 'PERCENTAGE', discountValue: 15 },
+        panda: { quantity: 4, bundlePrice: 11.99 },
+      }[vendor]] : [],
     }));
     return Response.json({ items, meta: { totalCount: items.length, isLastPage: true } });
   }
@@ -60,6 +65,22 @@ globalThis.fetch = async (url, options) => {
   assert.equal(target.hostname, 'api.telegram.org');
   if (target.pathname.endsWith('/sendPhoto')) {
     photos++;
+    if (mode === 'quantity') {
+      const caption = options.body.get('caption');
+      assert.match(caption, /عرض كمية/);
+      if (caption.includes('المتجر: هنقرماركت')) {
+        assert.match(caption, /اشترِ 2 • تحقّق من سعر العرض في التطبيق/);
+        log('send-market-quantity');
+      } else if (caption.includes('المتجر: العثيم')) {
+        assert.match(caption, /اشترِ 3 بخصم 15%/);
+        log('send-othaim-quantity');
+      } else {
+        assert.match(caption, /المتجر: بندة/);
+        assert.match(caption, /اشترِ 4 بسعر 11\.99 ريال/);
+        log('send-panda-quantity');
+      }
+      return success({ message_id: photos });
+    }
     if (mode === 'panda') {
       const caption = options.body.get('caption');
       assert.match(caption, /المتجر: بندة/);

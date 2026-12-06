@@ -64,6 +64,29 @@ function cents(value) {
   return Number.isFinite(number) && number > 0 ? Math.round(number * 100) : null;
 }
 
+function distinctQuantityOffers(offers) {
+  const priced = new Set(offers.filter(offer => offer.bundlePrice || offer.percent).map(offer => offer.quantity));
+  return [...new Map(offers
+    .filter(offer => offer.bundlePrice || offer.percent || !priced.has(offer.quantity))
+    .map(offer => [JSON.stringify(offer), offer])).values()]
+    .sort((a, b) => a.quantity - b.quantity || a.bundlePrice - b.bundlePrice || a.percent - b.percent);
+}
+
+function readQuantityOffers(promotions) {
+  if (!Array.isArray(promotions)) return [];
+  const offers = [];
+  for (const promotion of promotions) {
+    const quantity = promotion?.quantity;
+    if (!Number.isSafeInteger(quantity) || quantity < 2) continue;
+    const bundlePrice = cents(promotion.bundlePrice);
+    const value = promotion.discountValue;
+    const percent = promotion.discountType === 'PERCENTAGE' && typeof value === 'number' &&
+      value > 0 && value <= 100 ? value : null;
+    offers.push({ quantity, bundlePrice, percent });
+  }
+  return distinctQuantityOffers(offers);
+}
+
 export function productFrom(item) {
   if (typeof item.sku !== 'string' || !safeSku.test(item.sku) || typeof item.name !== 'string') return null;
   const price = cents(item.price);
@@ -73,6 +96,7 @@ export function productFrom(item) {
     name: item.name.trim().slice(0, 220),
     price,
     original: cents(item.originalPrice),
+    quantityOffers: readQuantityOffers(item.activePromotions),
     image: item.images?.find(image => typeof image?.url === 'string' &&
       /^https:\/\/hungerstation\.dhmedia\.io\//.test(image.url))?.url ?? null,
   };
@@ -107,10 +131,17 @@ export async function scanCatalog(catalog, { request = get, pace = 275, limit, o
         const product = productFrom(item);
         if (!product) continue;
         const previous = products.get(product.sku);
-        if (!previous || product.price < previous.price ||
-            (product.price === previous.price && product.image && !previous.image)) {
+        if (!previous || product.price < previous.price) {
           products.set(product.sku, product);
           changed.set(product.sku, product);
+        } else if (product.price === previous.price) {
+          const quantityOffers = distinctQuantityOffers([...previous.quantityOffers, ...product.quantityOffers]);
+          const image = previous.image ?? product.image;
+          if (image !== previous.image || JSON.stringify(quantityOffers) !== JSON.stringify(previous.quantityOffers)) {
+            const merged = { ...previous, image, quantityOffers };
+            products.set(product.sku, merged);
+            changed.set(product.sku, merged);
+          }
         }
       }
       await sleep(pace);
@@ -142,7 +173,9 @@ export function reconcile(state, catalog, products, { baseline, keepUnseen = fal
   for (const [sku, product] of products) {
     const previous = (baseline ?? old.prices)[sku];
     const strong = product.original !== null && product.price * 2 < product.original;
-    prices[sku] = { price: product.price, strong };
+    const offers = product.quantityOffers ?? [];
+    const quantitySignature = offers.length ? JSON.stringify(offers) : null;
+    prices[sku] = { price: product.price, strong, ...(quantitySignature ? { quantitySignature } : {}) };
     delete pending[sku];
     const block = Object.hasOwn(blocks, sku) ? blocks[sku] : null;
     if (block && product.price * 100 > block.price * 95) continue;
@@ -152,15 +185,18 @@ export function reconcile(state, catalog, products, { baseline, keepUnseen = fal
     const isNewStrong = strong && (!previous?.strong || product.price < previous.price);
     const queued = old.pending[sku];
     const keepQueued = queued?.product.price === product.price && (queued.drop !== null || strong);
+    const quantityAlert = quantitySignature &&
+      (quantitySignature !== previous?.quantitySignature || quantitySignature === queued?.quantitySignature);
     const released = block ?? (queued?.released && product.price * 100 <= queued.released.price * 95 ? queued.released : null);
     const photoRetryAt = queued?.product.price === product.price ? queued.photoRetryAt : null;
-    if (keepQueued || isDrop || isNewStrong || released) {
+    if (keepQueued || isDrop || isNewStrong || released || quantityAlert) {
       pending[sku] = {
         product,
         strong,
         drop: isDrop ? discount(product.price, previous.price) : (keepQueued ? queued.drop : null),
         previous: isDrop ? previous.price : (keepQueued ? queued.previous : null),
         ...(released ? { released } : {}),
+        ...(quantityAlert ? { quantitySignature, quantityOffers: offers } : {}),
         ...(photoRetryAt ? { photoRetryAt } : {}),
       };
     }
@@ -174,7 +210,7 @@ export function reconcile(state, catalog, products, { baseline, keepUnseen = fal
   return next;
 }
 
-export function formatAlert({ product, strong, drop, previous, released }, catalog) {
+export function formatAlert({ product, strong, drop, previous, released, quantityOffers = [] }, catalog) {
   const store = catalog.store ?? stores[0];
   const money = value => `${(value / 100).toFixed(2)} SAR`;
   const slug = product.name.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '');
@@ -186,9 +222,16 @@ export function formatAlert({ product, strong, drop, previous, released }, catal
       ...(strong ? [`🔥 خصم قوي في ${store.name}`] : []),
       ...(drop !== null ? ['📉 انخفاض في السعر'] : []),
       ...(released ? ['🔔 رجع التنبيه بعد تحسن السعر'] : []),
+      ...(quantityOffers.length ? ['🛒 عرض كمية'] : []),
       `🏪 المتجر: ${store.name}`,
       `📍 الفرع: ${[catalog.city, catalog.district].filter(Boolean).join('، ')}`,
-      '', `📝 ${product.name}`, `💰 السعر الحالي: ${money(product.price)}`,
+      '', `📝 ${product.name}`,
+      `💰 ${quantityOffers.length ? 'سعر الوحدة' : 'السعر الحالي'}: ${money(product.price)}`,
+      ...quantityOffers.map(({ quantity, bundlePrice, percent }) => {
+        if (bundlePrice) return `🛒 اشترِ ${quantity} بسعر ${(bundlePrice / 100).toFixed(2)} ريال`;
+        if (percent) return `🛒 اشترِ ${quantity} بخصم ${percent}%`;
+        return `🛒 اشترِ ${quantity} • تحقّق من سعر العرض في التطبيق`;
+      }),
       ...(product.original > product.price ? [
         `🏷️ السعر السابق المعروض: ${money(product.original)}`,
         `🏷️ خصم ${store.name} الحالي: ${discount(product.price, product.original).toFixed(2)}%`,
@@ -553,11 +596,13 @@ async function runScans(session, path, env, live, limit) {
 }
 
 function alertPriority(alert) {
-  const { product, drop, released } = alert;
+  const { product, strong, drop, released, quantityOffers = [] } = alert;
   return Math.max(
-    product.original ? discount(product.price, product.original) : 0,
+    product.original && (strong || !quantityOffers.length) ? discount(product.price, product.original) : 0,
     drop ?? 0,
     released ? discount(product.price, released.price) : 0,
+    ...quantityOffers.map(offer => offer.bundlePrice
+      ? discount(offer.bundlePrice, product.price * offer.quantity) : offer.percent ?? 0),
   );
 }
 
