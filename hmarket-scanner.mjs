@@ -216,16 +216,22 @@ export function formatAlert({ product, strong, drop, previous, released, quantit
   const slug = product.name.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '');
   const productPath = product.sku.includes('-') ? `${slug}-${product.sku}` : product.sku;
   const link = `${origin}${store.path}/product/${encodeURIComponent(productPath)}`;
+  const namePrefix = [
+    ...(strong ? [`🔥 خصم قوي في ${store.name}`] : []),
+    ...(drop !== null ? ['📉 انخفاض في السعر'] : []),
+    ...(released ? ['🔔 رجع التنبيه بعد تحسن السعر'] : []),
+    ...(quantityOffers.length ? ['🛒 عرض كمية'] : []),
+    `🏪 المتجر: ${store.name}`,
+    `📍 الفرع: ${[catalog.city, catalog.district].filter(Boolean).join('، ')}`,
+    '', '📝 ',
+  ].join('\n');
   return {
     link,
+    captionEntities: product.name.length
+      ? [{ type: 'code', offset: namePrefix.length, length: product.name.length }]
+      : [],
     caption: [
-      ...(strong ? [`🔥 خصم قوي في ${store.name}`] : []),
-      ...(drop !== null ? ['📉 انخفاض في السعر'] : []),
-      ...(released ? ['🔔 رجع التنبيه بعد تحسن السعر'] : []),
-      ...(quantityOffers.length ? ['🛒 عرض كمية'] : []),
-      `🏪 المتجر: ${store.name}`,
-      `📍 الفرع: ${[catalog.city, catalog.district].filter(Boolean).join('، ')}`,
-      '', `📝 ${product.name}`,
+      namePrefix + product.name,
       `💰 ${quantityOffers.length ? 'سعر الوحدة' : 'السعر الحالي'}: ${money(product.price)}`,
       ...quantityOffers.map(({ quantity, bundlePrice, percent }) => {
         if (bundlePrice) return `🛒 اشترِ ${quantity} بسعر ${(bundlePrice / 100).toFixed(2)} ريال`;
@@ -445,7 +451,7 @@ async function runButtonWorker(currentState, path, env, signal) {
 
 async function sendPhoto(alert, catalog, env, canSend) {
   if (!alert.product.image) return false;
-  const { caption } = formatAlert(alert, catalog);
+  const { caption, captionEntities } = formatAlert(alert, catalog);
   let photo;
   try {
     const image = await fetch(alert.product.image, { redirect: 'error', signal: AbortSignal.timeout(20000) });
@@ -459,6 +465,7 @@ async function sendPhoto(alert, catalog, env, canSend) {
   form.set('chat_id', env.HMARKET_TELEGRAM_CHAT_ID);
   form.set('photo', photo, 'product.' + (photo.type === 'image/png' ? 'png' : 'jpg'));
   form.set('caption', caption);
+  if (captionEntities.length) form.set('caption_entities', JSON.stringify(captionEntities));
   if (env.HMARKET_TELEGRAM_TOPIC_ID) form.set('message_thread_id', env.HMARKET_TELEGRAM_TOPIC_ID);
   form.set('reply_markup', JSON.stringify(productKeyboard(alert.product.sku, alert.product.price, 'open', catalog.store)));
   return retryTelegram(async () => {
