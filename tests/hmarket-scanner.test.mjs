@@ -186,8 +186,9 @@ function runRateLimitTest(mode) {
 
 test('a button edit waiting on 429 does not block the scan or the next photo', () => {
   const { state, events } = runRateLimitTest('short');
-  assert.deepEqual(events.slice(0, 4), ['edit-429', 'catalog-market', 'catalog-othaim', 'send-429']);
-  assert.deepEqual(events.slice(4).sort(), ['edit-ok', 'send-429', 'send-ok']);
+  assert.deepEqual(events.filter(event => event.startsWith('send-')), ['send-429', 'send-429', 'send-429', 'send-ok']);
+  assert.ok(events.indexOf('edit-429') < events.indexOf('catalog-market'));
+  assert.ok(events.indexOf('catalog-market') < events.indexOf('edit-ok'));
   assert.equal(state.telegramOffset, 2);
   assert.equal(state.storeBlocks.hmarket.SKU01.price, 350);
   assert.deepEqual(state.vendors.market.pending, {});
@@ -202,10 +203,17 @@ test('a long Telegram 429 leaves photos queued for the following run', () => {
 
 test('an unconfirmed photo is deferred while the next photo is delivered', () => {
   const { state, events } = runRateLimitTest('transport');
-  assert.deepEqual(events, ['catalog-market', 'catalog-othaim', 'send-unconfirmed', 'send-ok']);
+  assert.deepEqual(events.filter(event => event.startsWith('send-')), ['send-unconfirmed', 'send-ok']);
   assert.deepEqual(Object.keys(state.vendors.market.pending), ['SKU01']);
   const alert = state.vendors.market.pending.SKU01;
   assert.ok(alert.photoRetryAt > Date.now());
   const next = scan(state, alert.product, { ...catalog, vendor: 'market' });
   assert.equal(next.vendors.market.pending.SKU01.photoRetryAt, alert.photoRetryAt);
+});
+
+test('starts Telegram delivery during scanning and takes the biggest available discount next', () => {
+  const { state, events } = runRateLimitTest('priority');
+  assert.deepEqual(events.filter(event => event.startsWith('send-')), ['send-EARLY', 'send-HIGH', 'send-LOW']);
+  assert.ok(events.indexOf('send-EARLY') < events.indexOf('later-section-read'));
+  assert.deepEqual(state.vendors.market.pending, {});
 });
