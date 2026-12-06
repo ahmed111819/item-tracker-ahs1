@@ -196,7 +196,8 @@ test('a button edit waiting on 429 does not block the scan or the next photo', (
 
 test('a long Telegram 429 leaves photos queued for the following run', () => {
   const { state, events } = runRateLimitTest('long');
-  assert.deepEqual(events, ['catalog-market', 'catalog-othaim', 'send-429']);
+  assert.deepEqual(events.filter(event => event.startsWith('send-')), ['send-429']);
+  assert.deepEqual(events.filter(event => event.startsWith('catalog-')), ['catalog-market', 'catalog-othaim', 'catalog-panda']);
   assert.ok(state.telegramSendRetryAt > Date.now());
   assert.deepEqual(Object.keys(state.vendors.market.pending), ['SKU01', 'SKU02']);
 });
@@ -216,4 +217,18 @@ test('starts Telegram delivery during scanning and takes the biggest available d
   assert.deepEqual(events.filter(event => event.startsWith('send-')), ['send-EARLY', 'send-HIGH', 'send-LOW']);
   assert.ok(events.indexOf('send-EARLY') < events.indexOf('later-section-read'));
   assert.deepEqual(state.vendors.market.pending, {});
+});
+
+test('scans Panda with the existing bot and uses its own caption, link, and block button', () => {
+  const { state, events } = runRateLimitTest('panda');
+  assert.deepEqual(events.filter(event => event.startsWith('send-')), ['send-panda']);
+  assert.equal(state.vendors.panda.store, 'panda');
+  assert.deepEqual(state.vendors.panda.pending, {});
+  assert.equal(state.vendors.panda.prices.SKU01.price, 350);
+  assert.equal(state.vendors.market.prices.SKU01.strong, false);
+  assert.equal(state.vendors.othaim.prices.SKU01.strong, false);
+  assert.ok(press(state, 'block', 350, 43025, 'pd'));
+  assert.equal(state.storeBlocks.panda.SKU01.price, 350);
+  assert.deepEqual(state.storeBlocks.hmarket, {});
+  assert.deepEqual(state.storeBlocks.othaim, {});
 });
