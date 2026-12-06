@@ -13,6 +13,10 @@ const stores = [
     key: 'othaim', name: 'العثيم', path: '/sa-ar/supermarkets/al-othaim-65969', darkstore: false, callback: 'ot',
     category: 'خضروات-وفواكه-طازجة-1b7be4db-e9c2-4dda-ae08-000a5b539e2c',
   },
+  {
+    key: 'panda', name: 'بندة', path: '/sa-ar/supermarkets/panda-59709', darkstore: false, callback: 'pd',
+    category: 'خضروات-وفواكه-طازجة-1b7be4db-e9c2-4dda-ae08-000a5b539e2c',
+  },
 ];
 const safeSku = /^[A-Z\d]+(?:[-/][A-Z\d]+)*$/i;
 const checkpointRetry = new Int32Array(new SharedArrayBuffer(4));

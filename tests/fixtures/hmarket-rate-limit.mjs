@@ -19,17 +19,20 @@ globalThis.fetch = async (url, options) => {
   if (target.hostname === 'hungerstation.com' && target.pathname.includes('/category/')) {
     if (exerciseButtons) await firstEdit;
     const market = target.pathname.includes('/hmarket/');
+    const vendor = market ? 'market' : target.pathname.includes('/panda-59709/') ? 'panda' : 'othaim';
     const props = {
-      vendor: { externalId: market ? 'market' : 'othaim', isDarkstore: market },
+      vendor: { externalId: vendor, isDarkstore: market },
       city: { name: { ar: 'الرياض' } },
-      district: { name: { ar: market ? 'الربوة' : 'أم سليم' } },
+      district: { name: { ar: { market: 'الربوة', othaim: 'أم سليم', panda: 'المعذر الشمالي' }[vendor] } },
       categories: exercisePriority && market ? [{ id: 'early' }, { id: 'later' }] : [{ id: 'section' }],
     };
-    log(market ? 'catalog-market' : 'catalog-othaim');
+    log(`catalog-${vendor}`);
     return new Response('<script id="__NEXT_DATA__">' + JSON.stringify({ props: { pageProps: props } }) + '</script>');
   }
   if (target.hostname === 'hungerstation.com') {
-    const market = target.searchParams.get('vendorId') === 'market';
+    const vendor = target.searchParams.get('vendorId');
+    const market = vendor === 'market';
+    assert.equal(target.searchParams.get('isDarkstore'), String(market));
     if (exercisePriority) {
       const section = target.searchParams.get('categoryId');
       if (section === 'later') {
@@ -44,8 +47,9 @@ globalThis.fetch = async (url, options) => {
       }));
       return Response.json({ items, meta: { totalCount: items.length, isLastPage: true } });
     }
+    const discountStore = mode === 'panda' ? vendor === 'panda' : market;
     const items = (market ? ['SKU01', 'SKU02'] : ['SKU01']).map(sku => ({
-      sku, name: sku, price: 3.50, originalPrice: market ? 10 : 3.50,
+      sku, name: sku, price: 3.50, originalPrice: discountStore ? 10 : 3.50,
       images: [{ url: 'https://hungerstation.dhmedia.io/photo.png' }],
     }));
     return Response.json({ items, meta: { totalCount: items.length, isLastPage: true } });
@@ -56,6 +60,16 @@ globalThis.fetch = async (url, options) => {
   assert.equal(target.hostname, 'api.telegram.org');
   if (target.pathname.endsWith('/sendPhoto')) {
     photos++;
+    if (mode === 'panda') {
+      const caption = options.body.get('caption');
+      assert.match(caption, /المتجر: بندة/);
+      assert.match(caption, /المعذر الشمالي/);
+      assert.match(caption, /\/supermarkets\/panda-59709\/product\/SKU01/);
+      assert.match(JSON.parse(options.body.get('reply_markup')).inline_keyboard[0][0].callback_data, /^pd:block:/);
+      assert.equal(options.body.get('photo').type, 'image/png');
+      log('send-panda');
+      return success({ message_id: photos });
+    }
     if (exercisePriority) {
       const sku = options.body.get('caption').match(/\/product\/(EARLY|LOW|HIGH)/)?.[1];
       assert.ok(sku);
