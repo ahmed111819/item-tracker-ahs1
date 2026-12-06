@@ -15,6 +15,7 @@ const stores = [
   },
 ];
 const safeSku = /^[A-Z\d]+(?:[-/][A-Z\d]+)*$/i;
+const checkpointRetry = new Int32Array(new SharedArrayBuffer(4));
 
 export function readCatalog(html, store) {
   const match = html.match(/<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
@@ -73,11 +74,12 @@ export function productFrom(item) {
   };
 }
 
-export async function scanCatalog(catalog, { request = get, pace = 275, limit, onProgress } = {}) {
+export async function scanCatalog(catalog, { request = get, pace = 275, limit, onProgress, onSection } = {}) {
   const products = new Map();
   const sections = limit ? catalog.sections.slice(0, limit) : catalog.sections;
   for (const [index, id] of sections.entries()) {
     const seen = new Set();
+    const changed = new Map();
     let total;
     for (let page = 1; ; page++) {
       if (page > 100) throw new Error(`Too many pages in section ${id}`);
@@ -104,6 +106,7 @@ export async function scanCatalog(catalog, { request = get, pace = 275, limit, o
         if (!previous || product.price < previous.price ||
             (product.price === previous.price && product.image && !previous.image)) {
           products.set(product.sku, product);
+          changed.set(product.sku, product);
         }
       }
       await sleep(pace);
@@ -113,6 +116,7 @@ export async function scanCatalog(catalog, { request = get, pace = 275, limit, o
       }
       if (seen.size <= before || seen.size >= total) throw new Error(`Pagination stalled in section ${id}`);
     }
+    await onSection?.(changed);
     await onProgress?.(index + 1, sections.length, products.size);
   }
   if (!products.size) throw new Error('The scan did not return any priced products');
@@ -125,19 +129,21 @@ function storeBlocks(state) {
   return state.storeBlocks ?? { hmarket: state.blocks ?? {} };
 }
 
-export function reconcile(state, catalog, products) {
+export function reconcile(state, catalog, products, { baseline, keepUnseen = false, sent } = {}) {
   const store = catalog.store ?? stores[0];
   const old = state.vendors[catalog.vendor] ?? { prices: {}, pending: {} };
   const prices = { ...old.prices };
-  const pending = {};
+  const pending = keepUnseen ? { ...old.pending } : {};
   const blocks = { ...storeBlocks(state)[store.key] };
   for (const [sku, product] of products) {
-    const previous = old.prices[sku];
+    const previous = (baseline ?? old.prices)[sku];
     const strong = product.original !== null && product.price * 2 < product.original;
     prices[sku] = { price: product.price, strong };
+    delete pending[sku];
     const block = Object.hasOwn(blocks, sku) ? blocks[sku] : null;
     if (block && product.price * 100 > block.price * 95) continue;
     if (block) delete blocks[sku];
+    if (sent?.has(sku) && !block) continue;
     const isDrop = previous && product.price * 4 <= previous.price * 3;
     const isNewStrong = strong && (!previous?.strong || product.price < previous.price);
     const queued = old.pending[sku];
@@ -264,7 +270,7 @@ async function retryTelegram(request, signal) {
     } catch (error) {
       const rateLimited = error instanceof TelegramRateLimit;
       const connectionFailed = error instanceof TelegramPhotoUnconfirmed && error.safeToRetry;
-      if ((!rateLimited && !connectionFailed) || attempt >= 2) throw error;
+      if ((!rateLimited && !connectionFailed) || attempt >= 3) throw error;
       const delay = rateLimited ? Math.max(0, error.retryAt - Date.now()) : 4000;
       if (delay > waitBudget) throw error;
       console.warn(error.message);
@@ -424,8 +430,18 @@ function loadState(path) {
 }
 
 function checkpoint(path, state) {
-  writeFileSync(`${path}.tmp`, JSON.stringify(state) + '\n');
-  renameSync(`${path}.tmp`, path);
+  const contents = JSON.stringify(state) + '\n';
+  for (let attempt = 1; ; attempt++) {
+    try {
+      writeFileSync(`${path}.tmp`, contents);
+      renameSync(`${path}.tmp`, path);
+      break;
+    } catch (error) {
+      if (attempt >= 4) throw error;
+      console.warn(`Local state write failed (attempt ${attempt}/4); retrying`);
+      Atomics.wait(checkpointRetry, 0, 0, attempt * 100);
+    }
+  }
   if (process.env.HMARKET_CHECKPOINT_SCRIPT) {
     const result = spawnSync('bash', [process.env.HMARKET_CHECKPOINT_SCRIPT, path], { stdio: 'inherit' });
     if (result.status !== 0) throw new Error('Could not persist scanner state');
@@ -462,7 +478,13 @@ async function main() {
 }
 
 async function runScans(session, path, env, live, limit) {
-  const scanned = [];
+  const queue = new Map();
+  const sentCounts = new Map();
+  let scanning = true;
+  const delivery = live ? runPhotoQueue(queue, sentCounts, () => scanning, session, path, env).catch(error => {
+    console.error(`Telegram delivery paused: ${error.message}`);
+    process.exitCode = 1;
+  }) : null;
   for (const store of stores) {
     try {
       const override = store.key === 'hmarket' ? env.HMARKET_CATEGORY_URL : null;
@@ -472,23 +494,38 @@ async function runScans(session, path, env, live, limit) {
       }
       console.log(`Loading ${store.name} catalog`);
       const catalog = readCatalog(await (await get(url)).text(), store);
+      const baseline = session.state.vendors[catalog.vendor]?.prices ?? {};
+      const sent = new Set();
       const totalSections = limit ? Math.min(limit, catalog.sections.length) : catalog.sections.length;
       console.log(`Scanning ${totalSections} sections for ${store.name} / ${catalog.city} / ${catalog.district}`);
       const products = await scanCatalog(catalog, {
         limit,
+        onSection: live ? changed => {
+          session.state = reconcile(session.state, catalog, changed, { baseline, keepUnseen: true, sent });
+          const pending = session.state.vendors[catalog.vendor].pending;
+          for (const sku of changed.keys()) {
+            const key = `${catalog.vendor}:${sku}`;
+            if (pending[sku]) queue.set(key, { catalog, sku, sent });
+            else queue.delete(key);
+          }
+        } : undefined,
         onProgress(completed, total, count) {
           if (completed === 1 || completed % 25 === 0 || completed === total) {
             console.log(`${store.name}: scanned ${completed}/${total} sections; ${count} unique priced products so far`);
           }
         },
       });
-      session.state = reconcile(session.state, catalog, products);
+      if (!live) session.state = reconcile(session.state, catalog, products);
       const pending = session.state.vendors[catalog.vendor].pending;
+      if (live) {
+        for (const sku of Object.keys(pending)) {
+          if (!products.has(sku)) delete pending[sku];
+        }
+      }
       const withPhoto = Object.values(pending).filter(alert => alert.product.image).length;
       console.log(`${store.name} / ${catalog.city} / ${catalog.district}: ${totalSections} sections, ${products.size} products, ${Object.keys(pending).length} alerts, ${withPhoto} with photos`);
       if (live) {
         checkpoint(path, session.state);
-        scanned.push(catalog);
       } else {
         for (const alert of Object.values(pending).slice(0, 3)) {
           console.log(formatAlert(alert, catalog).caption, '\nPhoto:', alert.product.image || 'missing');
@@ -499,66 +536,104 @@ async function runScans(session, path, env, live, limit) {
       process.exitCode = 1;
     }
   }
-  if ((session.state.telegramSendRetryAt ?? 0) > Date.now()) {
-    console.log('Telegram delivery is paused until its saved retry time; alerts remain queued');
-    return;
+  scanning = false;
+  await delivery;
+  if (!live) return;
+  checkpoint(path, session.state);
+  for (const store of stores) {
+    const pending = Object.values(session.state.vendors)
+      .filter(vendor => (vendor.store ?? 'hmarket') === store.key)
+      .reduce((count, vendor) => count + Object.keys(vendor.pending).length, 0);
+    console.log(`${store.name}: sent ${sentCounts.get(store.key) ?? 0} Telegram photo alerts; ${pending} pending`);
   }
+}
+
+function alertPriority(alert) {
+  const { product, drop, released } = alert;
+  return Math.max(
+    product.original ? discount(product.price, product.original) : 0,
+    drop ?? 0,
+    released ? discount(product.price, released.price) : 0,
+  );
+}
+
+function nextQueuedPhoto(queue, state) {
+  let best;
+  for (const [key, entry] of queue) {
+    const alert = state.vendors[entry.catalog.vendor]?.pending[entry.sku];
+    if (!alert?.product.image) { queue.delete(key); continue; }
+    if ((alert.photoRetryAt ?? 0) > Date.now()) continue;
+    const priority = alertPriority(alert);
+    if (!best || priority > best.priority) best = { ...entry, key, alert, priority };
+  }
+  return best;
+}
+
+async function runPhotoQueue(queue, sentCounts, isScanning, session, path, env) {
+  const deadline = Date.now() + 22 * 60 * 1000;
   let remaining = 120;
   let photoFailures = 0;
-  for (const catalog of scanned) {
-    const store = catalog.store;
-    const pending = session.state.vendors[catalog.vendor].pending;
-    const scheduled = Math.min(Object.values(pending).filter(alert =>
-      alert.product.image && (alert.photoRetryAt ?? 0) <= Date.now()).length, remaining);
-    if (scheduled) console.log(`${store.name}: starting Telegram delivery for up to ${scheduled} photo alerts`);
-    let sent = 0;
-    for (const sku of Object.keys(pending)) {
-      if (!remaining) break;
-      const alert = pending[sku];
-      if (!alert || (alert.photoRetryAt ?? 0) > Date.now()) continue;
-      let result;
-      try {
-        result = await sendPhoto(alert, catalog, env, () => pending[sku] === alert);
-      } catch (error) {
-        if (error instanceof TelegramRateLimit) {
-          session.state.telegramSendRetryAt = error.retryAt;
-          checkpoint(path, session.state);
-          console.warn(`${error.message}; unsent alerts remain queued`);
-          return;
-        }
-        if (!(error instanceof TelegramPhotoUnconfirmed)) throw error;
-        if (pending[sku] === alert) alert.photoRetryAt = Date.now() + 300000;
-        photoFailures++;
-        if (photoFailures >= 3) session.state.telegramSendRetryAt = Date.now() + 120000;
-        checkpoint(path, session.state);
-        console.warn(`${store.name}: ${error.message}; photo ${sku} deferred`);
-        if (photoFailures >= 3) {
-          console.warn('Telegram photo delivery paused after three unconfirmed requests; alerts remain queued');
-          return;
-        }
-        await sleep(4500);
-        continue;
-      }
-      if (result === null) continue;
-      if (!result) {
-        console.warn(`${store.name}: waiting for product photo: ${sku}`);
-        continue;
-      }
-      delete pending[sku];
-      photoFailures = 0;
-      if (alert.released?.messageId) {
-        session.state.telegramKeyboardEdits ??= [];
-        session.state.telegramKeyboardEdits.push({
-          messageId: alert.released.messageId, sku, price: alert.released.price, store: store.key,
-        });
-      }
-      checkpoint(path, session.state);
-      sent++;
-      remaining--;
-      if (sent === 1 || sent % 10 === 0) console.log(`${store.name}: sent ${sent}/${scheduled} Telegram photo alerts`);
-      await sleep(4500);
+  while (remaining && Date.now() < deadline) {
+    if ((session.state.telegramSendRetryAt ?? 0) > Date.now()) {
+      if (!isScanning()) return;
+      await sleep(1000);
+      continue;
     }
-    console.log(`${store.name}: sent ${sent} Telegram photo alerts; ${Object.keys(pending).length} pending`);
+    const next = nextQueuedPhoto(queue, session.state);
+    if (!next) {
+      if (!isScanning()) return;
+      await sleep(200);
+      continue;
+    }
+    const { key, catalog, sku, sent, alert, priority } = next;
+    const store = catalog.store;
+    const pending = () => session.state.vendors[catalog.vendor].pending;
+    queue.delete(key);
+    checkpoint(path, session.state);
+    let result;
+    try {
+      result = await sendPhoto(alert, catalog, env, () => pending()[sku] === alert);
+    } catch (error) {
+      if (error instanceof TelegramRateLimit) {
+        session.state.telegramSendRetryAt = error.retryAt;
+        if (pending()[sku] === alert) queue.set(key, { catalog, sku, sent });
+        console.warn(`${error.message}; unsent alerts remain queued`);
+      } else if (error instanceof TelegramPhotoUnconfirmed) {
+        if (pending()[sku] === alert) alert.photoRetryAt = Date.now() + 300000;
+        photoFailures++;
+        if (photoFailures >= 3) {
+          session.state.telegramSendRetryAt = Date.now() + 120000;
+          photoFailures = 0;
+        }
+        console.warn(`${store.name}: ${error.message}; photo ${sku} deferred`);
+      } else throw error;
+      checkpoint(path, session.state);
+      await sleep(4500);
+      continue;
+    }
+    if (result === null) continue;
+    if (!result) {
+      console.warn(`${store.name}: waiting for product photo: ${sku}`);
+      continue;
+    }
+    delete pending()[sku];
+    queue.delete(key);
+    sent.add(sku);
+    photoFailures = 0;
+    if (alert.released?.messageId) {
+      session.state.telegramKeyboardEdits ??= [];
+      session.state.telegramKeyboardEdits.push({
+        messageId: alert.released.messageId, sku, price: alert.released.price, store: store.key,
+      });
+    }
+    checkpoint(path, session.state);
+    const count = (sentCounts.get(store.key) ?? 0) + 1;
+    sentCounts.set(store.key, count);
+    remaining--;
+    if (count === 1 || count % 10 === 0) {
+      console.log(`${store.name}: sent ${count} Telegram photo alerts; latest queued priority ${priority.toFixed(2)}%`);
+    }
+    await sleep(4500);
   }
 }
 
