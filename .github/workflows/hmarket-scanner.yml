@@ -1,0 +1,108 @@
+name: HungerStation Market offers
+
+on:
+  pull_request:
+    paths:
+      - hmarket-scanner.mjs
+      - tests/hmarket-scanner.test.mjs
+      - .github/workflows/hmarket-scanner.yml
+  workflow_dispatch:
+    inputs:
+      send_alerts:
+        description: "Save prices and send Telegram alerts"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "7,17,27,37,47,57 * * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.send_alerts)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HMARKET_CATEGORY_URL: ${{ vars.HMARKET_CATEGORY_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test tests/hmarket-scanner.test.mjs
+      - name: Verify the public catalog from GitHub Actions
+        if: github.event_name == 'pull_request'
+        env:
+          HMARKET_SAMPLE_SECTIONS: "4"
+        run: node hmarket-scanner.mjs
+      - name: Scan the catalog without Telegram or price writes
+        if: github.event_name == 'workflow_dispatch'
+        run: node hmarket-scanner.mjs
+
+  scan:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.send_alerts))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: hmarket-live-state
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      HMARKET_CATEGORY_URL: ${{ vars.HMARKET_CATEGORY_URL }}
+    steps:
+      - name: Check Telegram configuration
+        id: telegram
+        shell: bash
+        env:
+          HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HMARKET_TELEGRAM_BOT_TOKEN }}
+          HMARKET_TELEGRAM_CHAT_ID: ${{ secrets.HMARKET_TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -n "$HMARKET_TELEGRAM_BOT_TOKEN" ] && [ -n "$HMARKET_TELEGRAM_CHAT_ID" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Set HMARKET_TELEGRAM_BOT_TOKEN and HMARKET_TELEGRAM_CHAT_ID to start delivery."
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then exit 1; fi
+          fi
+      - uses: actions/checkout@v4
+        if: steps.telegram.outputs.configured == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.telegram.outputs.configured == 'true'
+        with:
+          node-version: 22
+      - name: Restore the last recorded prices
+        if: steps.telegram.outputs.configured == 'true'
+        shell: bash
+        run: |
+          worktree="$RUNNER_TEMP/hmarket-data"
+          checkpoint="$RUNNER_TEMP/hmarket-checkpoint.sh"
+          if git ls-remote --exit-code --heads origin refs/heads/hmarket-state; then
+            git fetch --no-tags origin refs/heads/hmarket-state
+            git worktree add --detach "$worktree" FETCH_HEAD
+          else
+            status=$?
+            if [ "$status" -ne 2 ]; then exit "$status"; fi
+            git worktree add --detach "$worktree" HEAD
+            git -C "$worktree" switch --orphan hmarket-state
+          fi
+          cat > "$checkpoint" <<'SCRIPT'
+          set -euo pipefail
+          state="$1"
+          cd "$(dirname "$state")"
+          git add -- "$(basename "$state")"
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit --quiet -m "Save HungerStation prices and alert status"
+          git push --quiet origin HEAD:refs/heads/hmarket-state
+          SCRIPT
+          printf '%s\n' "HMARKET_STATE_PATH=$worktree/hmarket-state.json" "HMARKET_CHECKPOINT_SCRIPT=$checkpoint" >> "$GITHUB_ENV"
+      - name: Check all catalog sections and send photo alerts
+        if: steps.telegram.outputs.configured == 'true'
+        env:
+          HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HMARKET_TELEGRAM_BOT_TOKEN }}
+          HMARKET_TELEGRAM_CHAT_ID: ${{ secrets.HMARKET_TELEGRAM_CHAT_ID }}
+          HMARKET_TELEGRAM_TOPIC_ID: ${{ secrets.HMARKET_TELEGRAM_TOPIC_ID }}
+        run: node hmarket-scanner.mjs --send

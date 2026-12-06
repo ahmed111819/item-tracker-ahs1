@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { formatAlert, productFrom, readCatalog, reconcile, scanCatalog } from '../hmarket-scanner.mjs';
+
+const catalog = { vendor: 'store-1', district: 'الربوة', city: 'الرياض', darkstore: 'true', sections: ['a', 'b'] };
+const product = (price, original = 800) => ({
+  sku: 'SKU01', name: 'منتج', price, original, image: 'https://hungerstation.dhmedia.io/test.png',
+});
+const scan = (state, item, store = catalog) => reconcile(state, store, new Map([[item.sku, item]]));
+const empty = { version: 1, vendors: {} };
+
+test('a 25% drop uses the immediately preceding price and triggers without a store discount', () => {
+  let state = scan(empty, product(1000));
+  state = scan(state, product(800));
+  assert.deepEqual(state.vendors[catalog.vendor].pending, {});
+  state = scan(state, product(600));
+  const alert = state.vendors[catalog.vendor].pending.SKU01;
+  assert.equal(alert.drop, 25);
+  assert.equal(alert.previous, 800);
+  assert.equal(alert.strong, false);
+  assert.match(formatAlert(alert, catalog).caption, /25\.00%/);
+  assert.match(formatAlert(alert, catalog).caption, /8\.00 SAR/);
+  assert.match(formatAlert(alert, catalog).link, /\/product\/SKU01$/);
+});
+
+test('store discount is strictly above 50% and stable prices do not send again', () => {
+  let state = scan(empty, product(400));
+  assert.equal(Object.keys(state.vendors[catalog.vendor].pending).length, 0);
+  state = scan(state, product(399));
+  assert.equal(state.vendors[catalog.vendor].pending.SKU01.strong, true);
+  assert.equal(scan(state, product(399)).vendors[catalog.vendor].pending.SKU01.strong, true);
+  delete state.vendors[catalog.vendor].pending.SKU01;
+  state = scan(state, product(399));
+  assert.deepEqual(state.vendors[catalog.vendor].pending, {});
+  assert.equal(scan(state, product(398)).vendors[catalog.vendor].pending.SKU01.strong, true);
+});
+
+test('pending price drops stay queued at the same price and prices are scoped to the selected store', () => {
+  let state = scan(empty, product(1000));
+  state = scan(state, product(750));
+  assert.equal(scan(state, product(750)).vendors[catalog.vendor].pending.SKU01.drop, 25);
+  assert.deepEqual(scan(state, product(800)).vendors[catalog.vendor].pending, {});
+  assert.deepEqual(scan(state, product(750), { ...catalog, vendor: 'store-2' }).vendors['store-2'].pending, {});
+});
+
+test('discovers terminal categories and deduplicates complete pages across categories', async () => {
+  const data = { props: { pageProps: {
+    vendor: { externalId: catalog.vendor, isDarkstore: true },
+    district: { name: { ar: catalog.district } }, city: { name: { ar: catalog.city } },
+    categories: [{ id: 'parent', children: [{ id: 'a' }] }, { id: 'b' }, { id: 'a' }],
+  } } };
+  const scope = readCatalog(`<script id="__NEXT_DATA__">${JSON.stringify(data)}</script>`);
+  assert.deepEqual(scope, catalog);
+  const item = { sku: 'SKU01', name: 'صنف', price: 5, originalPrice: 10, images: [{ url: product(500).image }] };
+  const request = async url => {
+    const query = new URL(url).searchParams;
+    const first = query.get('categoryId') === 'a';
+    const secondPage = query.get('page') === '2';
+    return { json: async () => ({
+      items: [first && secondPage ? { ...item, sku: 'SKU02' } : { ...item, price: first ? 5 : 4 }],
+      meta: { totalCount: first ? 2 : 1, isLastPage: !first || secondPage },
+    }) };
+  };
+  const results = await scanCatalog(scope, { request, pace: 0 });
+  assert.equal(results.size, 2);
+  assert.equal(results.get('SKU01').price, 400);
+  assert.equal(results.get('SKU01').image, item.images[0].url);
+});
+
+test('refuses to update from a partial section', async () => {
+  const request = async () => ({ json: async () => ({ items: [], meta: { totalCount: 1, isLastPage: true } }) });
+  await assert.rejects(scanCatalog(catalog, { request, pace: 0 }), /Incomplete listing/);
+});
+
+test('uses tested product link forms for hyphenated and slash-separated SKUs', () => {
+  const item = { price: 5, originalPrice: 12, name: 'دريم ووتر علكات للنوم 1قطعة' };
+  const link = sku => formatAlert({ product: productFrom({ ...item, sku }), strong: true, drop: null }, catalog).link;
+  assert.match(decodeURIComponent(link('DW-002')), /\/دريم-ووتر-علكات-للنوم-1قطعة-DW-002$/);
+  assert.match(link('FCC/570703'), /\/FCC%2F570703$/);
+});

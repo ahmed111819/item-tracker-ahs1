@@ -1,0 +1,259 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+
+const origin = 'https://hungerstation.com';
+const defaultCategory = '/sa-ar/hmarket/category/الفواكه-والخضروات-29404057-5f67-4280-90f5-5de9110f7abe';
+const safeSku = /^[A-Z\d]+(?:[-/][A-Z\d]+)*$/i;
+
+export function readCatalog(html) {
+  const match = html.match(/<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+  const props = match && JSON.parse(match[1]).props?.pageProps;
+  if (!props?.vendor?.externalId || !props.district?.name?.ar || !props.categories?.length) {
+    throw new Error('Catalog response is missing store, district, or categories');
+  }
+  const sections = new Set();
+  function visit(node) {
+    if (!node.id) throw new Error('Category is missing its ID');
+    if (node.children?.length) node.children.forEach(visit);
+    else sections.add(node.id);
+  }
+  props.categories.forEach(visit);
+  return {
+    vendor: props.vendor.externalId, darkstore: String(props.vendor.isDarkstore),
+    district: props.district.name.ar, city: props.city?.name?.ar, sections: [...sections],
+  };
+}
+
+async function get(url) {
+  for (let retry = 0; ; retry++) {
+    let response;
+    try {
+      response = await fetch(url, { signal: AbortSignal.timeout(20000) });
+    } catch (error) {
+      if (retry >= 2) throw new Error('Catalog request failed', { cause: error });
+    }
+    if (response?.ok) return response;
+    await response?.body?.cancel();
+    if (retry >= 2 || (response && response.status < 500)) {
+      throw new Error(`Catalog HTTP ${response?.status ?? 'unavailable'}`);
+    }
+    await sleep(1000 * (retry + 1));
+  }
+}
+
+function cents(value) {
+  const number = typeof value === 'number' ? value : Number.NaN;
+  return Number.isFinite(number) && number > 0 ? Math.round(number * 100) : null;
+}
+
+export function productFrom(item) {
+  if (typeof item.sku !== 'string' || !safeSku.test(item.sku) || typeof item.name !== 'string') return null;
+  const price = cents(item.price);
+  if (!price) return null;
+  return {
+    sku: item.sku,
+    name: item.name.trim().slice(0, 220),
+    price,
+    original: cents(item.originalPrice),
+    image: item.images?.find(image => typeof image?.url === 'string' &&
+      /^https:\/\/hungerstation\.dhmedia\.io\//.test(image.url))?.url ?? null,
+  };
+}
+
+export async function scanCatalog(catalog, { request = get, pace = 275, limit } = {}) {
+  const products = new Map();
+  const sections = limit ? catalog.sections.slice(0, limit) : catalog.sections;
+  for (const id of sections) {
+    const seen = new Set();
+    let total;
+    for (let page = 1; ; page++) {
+      if (page > 100) throw new Error(`Too many pages in section ${id}`);
+      const query = new URLSearchParams({
+        vendorId: catalog.vendor, isDarkstore: catalog.darkstore, locale: 'ar-SA',
+        page: String(page), perPage: '100', categoryId: id,
+      });
+      const response = await request(`${origin}/cw-api/category-products?${query}`);
+      const { items, meta } = await response.json();
+      if (!Array.isArray(items) || !Number.isSafeInteger(meta?.totalCount) ||
+          typeof meta.isLastPage !== 'boolean' || (total !== undefined && total !== meta.totalCount)) {
+        throw new Error(`Invalid product listing in section ${id}, page ${page}`);
+      }
+      total = meta.totalCount;
+      const before = seen.size;
+      for (const item of items) {
+        if (typeof item.sku !== 'string' || !safeSku.test(item.sku)) {
+          throw new Error(`Missing SKU in section ${id}, page ${page}`);
+        }
+        seen.add(item.sku);
+        const product = productFrom(item);
+        if (!product) continue;
+        const previous = products.get(product.sku);
+        if (!previous || product.price < previous.price ||
+            (product.price === previous.price && product.image && !previous.image)) {
+          products.set(product.sku, product);
+        }
+      }
+      await sleep(pace);
+      if (meta.isLastPage) {
+        if (seen.size !== total) throw new Error(`Incomplete listing in section ${id}: ${seen.size}/${total}`);
+        break;
+      }
+      if (seen.size <= before || seen.size >= total) throw new Error(`Pagination stalled in section ${id}`);
+    }
+  }
+  if (!products.size) throw new Error('The scan did not return any priced products');
+  return products;
+}
+
+const discount = (price, before) => (before - price) * 100 / before;
+
+export function reconcile(state, catalog, products) {
+  const old = state.vendors[catalog.vendor] ?? { prices: {}, pending: {} };
+  const prices = { ...old.prices };
+  const pending = {};
+  for (const [sku, product] of products) {
+    const previous = old.prices[sku];
+    const strong = product.original !== null && product.price * 2 < product.original;
+    const isDrop = previous && product.price * 4 <= previous.price * 3;
+    const isNewStrong = strong && (!previous?.strong || product.price < previous.price);
+    const queued = old.pending[sku];
+    const keepQueued = queued?.product.price === product.price && (queued.drop !== null || strong);
+    if (keepQueued || isDrop || isNewStrong) {
+      pending[sku] = {
+        product,
+        strong,
+        drop: isDrop ? discount(product.price, previous.price) : (keepQueued ? queued.drop : null),
+        previous: isDrop ? previous.price : (keepQueued ? queued.previous : null),
+      };
+    }
+    prices[sku] = { price: product.price, strong };
+  }
+  return { version: 1, vendors: { ...state.vendors, [catalog.vendor]: { prices, pending } } };
+}
+
+export function formatAlert({ product, strong, drop, previous }, catalog) {
+  const money = value => `${(value / 100).toFixed(2)} SAR`;
+  const slug = product.name.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '');
+  const productPath = product.sku.includes('-') ? `${slug}-${product.sku}` : product.sku;
+  const link = `${origin}/sa-ar/hmarket/product/${encodeURIComponent(productPath)}`;
+  return {
+    link,
+    caption: [
+      ...(strong ? ['🔥 خصم قوي في هنقرماركت'] : []),
+      ...(drop !== null ? ['📉 انخفاض في السعر'] : []),
+      `📍 الفرع: ${[catalog.city, catalog.district].filter(Boolean).join('، ')}`,
+      '', `📝 ${product.name}`, `💰 السعر الحالي: ${money(product.price)}`,
+      ...(product.original > product.price ? [
+        `🏷️ السعر السابق المعروض: ${money(product.original)}`,
+        `🏷️ خصم هنقرماركت الحالي: ${discount(product.price, product.original).toFixed(2)}%`,
+      ] : []),
+      ...(drop !== null ? [
+        `🏷️ آخر سعر رصده البوت: ${money(previous)}`,
+        `📉 الانخفاض منذ آخر رصد: ${drop.toFixed(2)}%`,
+      ] : []),
+      '', `🔗 ${link}`,
+    ].join('\n'),
+  };
+}
+
+async function sendPhoto(alert, catalog, env) {
+  if (!alert.product.image) return false;
+  const { caption, link } = formatAlert(alert, catalog);
+  let photo;
+  try {
+    const image = await fetch(alert.product.image, { redirect: 'error', signal: AbortSignal.timeout(20000) });
+    if (!image.ok) return false;
+    photo = await image.blob();
+  } catch {
+    return false;
+  }
+  if (!photo.type.startsWith('image/') || photo.size > 10_000_000) return false;
+  const form = new FormData();
+  form.set('chat_id', env.HMARKET_TELEGRAM_CHAT_ID);
+  form.set('photo', photo, 'product.' + (photo.type === 'image/png' ? 'png' : 'jpg'));
+  form.set('caption', caption);
+  if (env.HMARKET_TELEGRAM_TOPIC_ID) form.set('message_thread_id', env.HMARKET_TELEGRAM_TOPIC_ID);
+  form.set('reply_markup', JSON.stringify({ inline_keyboard: [[{ text: 'افتح المنتج', url: link }]] }));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let response;
+    try {
+      response = await fetch(`https://api.telegram.org/bot${env.HMARKET_TELEGRAM_BOT_TOKEN}/sendPhoto`, {
+        method: 'POST', body: form, signal: AbortSignal.timeout(25000),
+      });
+    } catch {
+      throw new Error('Telegram response could not be confirmed');
+    }
+    const result = await response.json().catch(() => null);
+    if (response.ok && result?.ok && result.result?.message_id) return true;
+    if (response.status === 429 && attempt === 0 && result?.parameters?.retry_after <= 60) {
+      await sleep(1000 * (result.parameters.retry_after + 1));
+      continue;
+    }
+    throw new Error(`Telegram sendPhoto HTTP ${response.status}`);
+  }
+}
+
+function loadState(path) {
+  if (!existsSync(path)) return { version: 1, vendors: {} };
+  const state = JSON.parse(readFileSync(path, 'utf8'));
+  if (state.version !== 1 || !state.vendors || Array.isArray(state.vendors)) throw new Error('Invalid stored price state');
+  return state;
+}
+
+function checkpoint(path, state) {
+  writeFileSync(`${path}.tmp`, JSON.stringify(state) + '\n');
+  renameSync(`${path}.tmp`, path);
+  if (process.env.HMARKET_CHECKPOINT_SCRIPT) {
+    const result = spawnSync('bash', [process.env.HMARKET_CHECKPOINT_SCRIPT, path], { stdio: 'inherit' });
+    if (result.status !== 0) throw new Error('Could not persist scanner state');
+  }
+}
+
+async function main() {
+  const env = process.env;
+  const live = process.argv.includes('--send');
+  const path = env.HMARKET_STATE_PATH || 'hmarket-state.json';
+  const limit = Number(env.HMARKET_SAMPLE_SECTIONS || 0);
+  if (!Number.isSafeInteger(limit) || limit < 0 || (live && limit)) throw new Error('Invalid sample setting');
+  if (live && (!env.HMARKET_TELEGRAM_BOT_TOKEN || !env.HMARKET_TELEGRAM_CHAT_ID)) {
+    throw new Error('Configure HMARKET Telegram secrets before enabling delivery');
+  }
+  const url = new URL(env.HMARKET_CATEGORY_URL || defaultCategory, origin);
+  if (url.origin !== origin || !url.pathname.startsWith('/sa-ar/hmarket/category/')) throw new Error('Invalid catalog URL');
+  const catalog = readCatalog(await (await get(url)).text());
+  const state = loadState(path);
+  const products = await scanCatalog(catalog, { limit });
+  const next = reconcile(state, catalog, products);
+  const pending = next.vendors[catalog.vendor].pending;
+  const withPhoto = Object.values(pending).filter(alert => alert.product.image).length;
+  console.log(`${catalog.city} / ${catalog.district}: ${limit || catalog.sections.length} sections, ${products.size} products, ${Object.keys(pending).length} alerts, ${withPhoto} with photos`);
+  if (!live) {
+    for (const alert of Object.values(pending).slice(0, 3)) {
+      console.log(formatAlert(alert, catalog).caption, '\nPhoto:', alert.product.image || 'missing');
+    }
+    return;
+  }
+  checkpoint(path, next);
+  let sent = 0;
+  for (const [sku, alert] of Object.entries(pending)) {
+    if (sent >= 120) break;
+    if (!(await sendPhoto(alert, catalog, env))) {
+      console.warn(`Waiting for product photo: ${sku}`);
+      continue;
+    }
+    delete pending[sku];
+    checkpoint(path, next);
+    sent++;
+    await sleep(3200);
+  }
+  console.log(`Sent ${sent} Telegram photo alerts; ${Object.keys(pending).length} pending`);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}
