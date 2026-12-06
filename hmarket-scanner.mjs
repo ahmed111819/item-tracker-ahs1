@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 
 const origin = 'https://hungerstation.com';
 const defaultCategory = '/sa-ar/hmarket/category/الفواكه-والخضروات-29404057-5f67-4280-90f5-5de9110f7abe';
-const safeSku = /^[A-Z\d]{4,32}$/i;
+const safeSku = /^[A-Z\d]+(?:[-/][A-Z\d]+)*$/i;
 
 export function readCatalog(html) {
   const match = html.match(/<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
@@ -53,7 +53,7 @@ export function productFrom(item) {
   const price = cents(item.price);
   if (!price) return null;
   return {
-    sku: item.sku.toUpperCase(),
+    sku: item.sku,
     name: item.name.trim().slice(0, 220),
     price,
     original: cents(item.originalPrice),
@@ -86,7 +86,7 @@ export async function scanCatalog(catalog, { request = get, pace = 275, limit } 
         if (typeof item.sku !== 'string' || !safeSku.test(item.sku)) {
           throw new Error(`Missing SKU in section ${id}, page ${page}`);
         }
-        seen.add(item.sku.toUpperCase());
+        seen.add(item.sku);
         const product = productFrom(item);
         if (!product) continue;
         const previous = products.get(product.sku);
@@ -135,7 +135,9 @@ export function reconcile(state, catalog, products) {
 
 export function formatAlert({ product, strong, drop, previous }, catalog) {
   const money = value => `${(value / 100).toFixed(2)} SAR`;
-  const link = `${origin}/sa-ar/hmarket/product/${product.sku}`;
+  const slug = product.name.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '');
+  const productPath = product.sku.includes('-') ? `${slug}-${product.sku}` : product.sku;
+  const link = `${origin}/sa-ar/hmarket/product/${encodeURIComponent(productPath)}`;
   return {
     link,
     caption: [

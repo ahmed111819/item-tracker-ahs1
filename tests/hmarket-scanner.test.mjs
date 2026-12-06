@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatAlert, readCatalog, reconcile, scanCatalog } from '../hmarket-scanner.mjs';
+import { formatAlert, productFrom, readCatalog, reconcile, scanCatalog } from '../hmarket-scanner.mjs';
 
 const catalog = { vendor: 'store-1', district: 'الربوة', city: 'الرياض', darkstore: 'true', sections: ['a', 'b'] };
 const product = (price, original = 800) => ({
@@ -70,4 +70,11 @@ test('discovers terminal categories and deduplicates complete pages across categ
 test('refuses to update from a partial section', async () => {
   const request = async () => ({ json: async () => ({ items: [], meta: { totalCount: 1, isLastPage: true } }) });
   await assert.rejects(scanCatalog(catalog, { request, pace: 0 }), /Incomplete listing/);
+});
+
+test('uses tested product link forms for hyphenated and slash-separated SKUs', () => {
+  const item = { price: 5, originalPrice: 12, name: 'دريم ووتر علكات للنوم 1قطعة' };
+  const link = sku => formatAlert({ product: productFrom({ ...item, sku }), strong: true, drop: null }, catalog).link;
+  assert.match(decodeURIComponent(link('DW-002')), /\/دريم-ووتر-علكات-للنوم-1قطعة-DW-002$/);
+  assert.match(link('FCC/570703'), /\/FCC%2F570703$/);
 });
