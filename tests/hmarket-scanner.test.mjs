@@ -80,8 +80,8 @@ test('uses tested product link forms for hyphenated and slash-separated SKUs', (
 });
 
 const telegramEnv = { HMARKET_TELEGRAM_CHAT_ID: '-10012345', HMARKET_TELEGRAM_TOPIC_ID: '43025' };
-const press = (state, action, price = 1000, topic = 43025) => applyProductButton(state, {
-  id: 'button', data: `hm:${action}:SKU01:${price}`,
+const press = (state, action, price = 1000, topic = 43025, prefix = 'hm') => applyProductButton(state, {
+  id: 'button', data: `${prefix}:${action}:SKU01:${price}`,
   message: { chat: { id: -10012345 }, message_thread_id: topic, message_id: 17 },
 }, telegramEnv);
 
@@ -94,11 +94,11 @@ test('uses the Amazon block menu and keeps only callbacks in the keyboard', () =
   assert.match(press(state, 'block').note, /9\.50 SAR/);
   assert.deepEqual(state.vendors[catalog.vendor].pending, {});
   assert.equal(press(state, 'block', 970).markup.inline_keyboard[0][0].text, '⏸ محجوب');
-  assert.equal(state.blocks.SKU01.price, 1000);
+  assert.equal(state.storeBlocks.hmarket.SKU01.price, 1000);
   assert.equal(press(state, 'edit').markup.inline_keyboard[0][0].text, '✅ فك الحجب');
   assert.equal(press(state, 'back').markup.inline_keyboard[0][0].text, '⏸ محجوب');
   assert.equal(press(state, 'unblock').markup.inline_keyboard[0][0].text, '⏳ حجب مؤقت');
-  assert.deepEqual(state.blocks, {});
+  assert.deepEqual(state.storeBlocks.hmarket, {});
 });
 
 test('blocks store discounts until exactly 5% below the saved block price and sends a release alert', () => {
@@ -108,7 +108,7 @@ test('blocks store discounts until exactly 5% below the saved block price and se
   assert.deepEqual(state.vendors[catalog.vendor].pending, {});
   assert.equal(state.vendors[catalog.vendor].prices.SKU01.price, 951);
   state = scan(state, product(950, 1000));
-  assert.deepEqual(state.blocks, {});
+  assert.deepEqual(state.storeBlocks.hmarket, {});
   const alert = state.vendors[catalog.vendor].pending.SKU01;
   assert.deepEqual(alert.released, { price: 1000, messageId: 17 });
   assert.equal(alert.drop, null);
@@ -116,4 +116,29 @@ test('blocks store discounts until exactly 5% below the saved block price and se
   assert.ok(scan(state, product(940, 1000)).vendors[catalog.vendor].pending.SKU01.released);
   delete state.vendors[catalog.vendor].pending.SKU01;
   assert.deepEqual(scan(state, product(950, 1000)).vendors[catalog.vendor].pending, {});
+});
+
+test('keeps separate prices and block buttons for the same SKU in both stores', () => {
+  const othaim = {
+    ...catalog, vendor: 'store-2', darkstore: 'false', district: 'ام سليم',
+    store: { key: 'othaim', name: 'العثيم', path: '/sa-ar/supermarkets/al-othaim-65969', callback: 'ot' },
+  };
+  let state = { ...empty, blocks: { LEGACY: { price: 1200, messageId: 8 } } };
+  state = scan(state, product(1000, 2500));
+  state = scan(state, product(800, 800), othaim);
+  state = scan(state, product(600, 800), othaim);
+  const alert = state.vendors[othaim.vendor].pending.SKU01;
+  assert.equal(alert.drop, 25);
+  assert.equal(alert.previous, 800);
+  assert.equal(state.vendors[catalog.vendor].prices.SKU01.price, 1000);
+  assert.equal(state.storeBlocks.hmarket.LEGACY.price, 1200);
+  assert.match(formatAlert(alert, othaim).caption, /المتجر: العثيم/);
+  assert.match(formatAlert(alert, othaim).link, /\/supermarkets\/al-othaim-65969\/product\/SKU01$/);
+  assert.match(productKeyboard('SKU01', 600, 'open', othaim.store).inline_keyboard[0][0].callback_data, /^ot:/);
+  press(state, 'block');
+  assert.ok(state.vendors[othaim.vendor].pending.SKU01);
+  press(state, 'block', 600, 43025, 'ot');
+  assert.equal(state.storeBlocks.othaim.SKU01.price, 600);
+  assert.equal(state.storeBlocks.hmarket.SKU01.price, 1000);
+  assert.deepEqual(state.vendors[othaim.vendor].pending, {});
 });
