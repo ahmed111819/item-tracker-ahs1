@@ -62,10 +62,10 @@ export function productFrom(item) {
   };
 }
 
-export async function scanCatalog(catalog, { request = get, pace = 275, limit } = {}) {
+export async function scanCatalog(catalog, { request = get, pace = 275, limit, onProgress } = {}) {
   const products = new Map();
   const sections = limit ? catalog.sections.slice(0, limit) : catalog.sections;
-  for (const id of sections) {
+  for (const [index, id] of sections.entries()) {
     const seen = new Set();
     let total;
     for (let page = 1; ; page++) {
@@ -102,6 +102,7 @@ export async function scanCatalog(catalog, { request = get, pace = 275, limit } 
       }
       if (seen.size <= before || seen.size >= total) throw new Error(`Pagination stalled in section ${id}`);
     }
+    onProgress?.(index + 1, sections.length, products.size);
   }
   if (!products.size) throw new Error('The scan did not return any priced products');
   return products;
@@ -222,20 +223,33 @@ async function main() {
   }
   const url = new URL(env.HMARKET_CATEGORY_URL || defaultCategory, origin);
   if (url.origin !== origin || !url.pathname.startsWith('/sa-ar/hmarket/category/')) throw new Error('Invalid catalog URL');
+  console.log('Loading HungerStation catalog');
   const catalog = readCatalog(await (await get(url)).text());
   const state = loadState(path);
-  const products = await scanCatalog(catalog, { limit });
+  const totalSections = limit ? Math.min(limit, catalog.sections.length) : catalog.sections.length;
+  console.log(`Scanning ${totalSections} catalog sections for ${catalog.city} / ${catalog.district}`);
+  const products = await scanCatalog(catalog, {
+    limit,
+    onProgress(completed, total, count) {
+      if (completed === 1 || completed % 25 === 0 || completed === total) {
+        console.log(`Scanned ${completed}/${total} sections; ${count} unique priced products so far`);
+      }
+    },
+  });
   const next = reconcile(state, catalog, products);
   const pending = next.vendors[catalog.vendor].pending;
   const withPhoto = Object.values(pending).filter(alert => alert.product.image).length;
-  console.log(`${catalog.city} / ${catalog.district}: ${limit || catalog.sections.length} sections, ${products.size} products, ${Object.keys(pending).length} alerts, ${withPhoto} with photos`);
+  console.log(`${catalog.city} / ${catalog.district}: ${totalSections} sections, ${products.size} products, ${Object.keys(pending).length} alerts, ${withPhoto} with photos`);
   if (!live) {
     for (const alert of Object.values(pending).slice(0, 3)) {
       console.log(formatAlert(alert, catalog).caption, '\nPhoto:', alert.product.image || 'missing');
     }
     return;
   }
+  console.log('Saving recorded prices and pending alerts');
   checkpoint(path, next);
+  const scheduledAlerts = Math.min(withPhoto, 120);
+  if (scheduledAlerts) console.log(`Starting Telegram delivery for up to ${scheduledAlerts} photo alerts`);
   let sent = 0;
   for (const [sku, alert] of Object.entries(pending)) {
     if (sent >= 120) break;
@@ -246,6 +260,7 @@ async function main() {
     delete pending[sku];
     checkpoint(path, next);
     sent++;
+    if (sent === 1 || sent % 10 === 0) console.log(`Sent ${sent}/${scheduledAlerts} Telegram photo alerts`);
     await sleep(3200);
   }
   console.log(`Sent ${sent} Telegram photo alerts; ${Object.keys(pending).length} pending`);
