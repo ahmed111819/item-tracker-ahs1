@@ -223,7 +223,7 @@ export function formatAlert({ product, strong, drop, previous, released, quantit
     ...(quantityOffers.length ? ['🛒 عرض كمية'] : []),
     `🏪 المتجر: ${store.name}`,
     `📍 الفرع: ${[catalog.city, catalog.district].filter(Boolean).join('، ')}`,
-    '', '📝 ',
+    '', '',
   ].join('\n');
   return {
     link,
@@ -252,7 +252,7 @@ export function formatAlert({ product, strong, drop, previous, released, quantit
   };
 }
 
-export function productKeyboard(sku, price, state = 'open', store = stores[0]) {
+export function productKeyboard(sku, price, state = 'open', store = stores[0], productName = '') {
   const button = (text, action, style) => ({
     text, callback_data: `${store.callback}:${action}:${sku}:${price}`, ...(style ? { style } : {}),
   });
@@ -261,7 +261,20 @@ export function productKeyboard(sku, price, state = 'open', store = stores[0]) {
     : state === 'blocked'
       ? [button('⏸ محجوب', 'noop'), button('⚙️ تعديل', 'edit')]
       : [button('⏳ حجب مؤقت', 'block', 'danger')];
-  return { inline_keyboard: [row] };
+  const copyName = productName.trim();
+  const clipboard = copyName && copyName.length <= 256
+    ? [[{ text: '📋 نسخ الاسم', copy_text: { text: copyName } }]]
+    : [];
+  return { inline_keyboard: [row, ...clipboard] };
+}
+
+function nameFromAlert(message) {
+  const buttons = message.reply_markup?.inline_keyboard?.flat() ?? [];
+  const copied = buttons.find(button => typeof button.copy_text?.text === 'string');
+  if (copied) return copied.copy_text.text;
+  const name = message.caption_entities?.find(entity => entity.type === 'code');
+  return name && typeof message.caption === 'string'
+    ? message.caption.slice(name.offset, name.offset + name.length) : '';
 }
 
 export function applyProductButton(state, callback, env) {
@@ -297,7 +310,7 @@ export function applyProductButton(state, callback, env) {
   } else if (action === 'noop' && block) {
     note = 'المنتج محجوب مؤقتًا.';
   }
-  return { note, markup: productKeyboard(sku, price, mode, store), messageId: message.message_id };
+  return { note, markup: productKeyboard(sku, price, mode, store, nameFromAlert(message)), messageId: message.message_id };
 }
 
 class TelegramRateLimit extends Error {
@@ -420,7 +433,7 @@ async function runButtonWorker(currentState, path, env, signal) {
       const edit = currentState().telegramKeyboardEdits?.[0];
       if (edit && !signal.aborted) {
         const store = stores.find(item => item.key === edit.store);
-        const markup = productKeyboard(edit.sku, edit.price, 'open', store);
+        const markup = productKeyboard(edit.sku, edit.price, 'open', store, edit.name);
         await retryTelegram(() => editProductKeyboard(env, edit.messageId, markup, signal), signal);
         const state = currentState();
         state.telegramKeyboardEdits.shift();
@@ -467,7 +480,9 @@ async function sendPhoto(alert, catalog, env, canSend) {
   form.set('caption', caption);
   if (captionEntities.length) form.set('caption_entities', JSON.stringify(captionEntities));
   if (env.HMARKET_TELEGRAM_TOPIC_ID) form.set('message_thread_id', env.HMARKET_TELEGRAM_TOPIC_ID);
-  form.set('reply_markup', JSON.stringify(productKeyboard(alert.product.sku, alert.product.price, 'open', catalog.store)));
+  form.set('reply_markup', JSON.stringify(productKeyboard(
+    alert.product.sku, alert.product.price, 'open', catalog.store, alert.product.name,
+  )));
   return retryTelegram(async () => {
     if (!canSend()) return null;
     const result = await telegramApi('sendPhoto', form, env);
@@ -686,7 +701,7 @@ async function runPhotoQueue(queue, sentCounts, isScanning, session, path, env) 
     if (alert.released?.messageId) {
       session.state.telegramKeyboardEdits ??= [];
       session.state.telegramKeyboardEdits.push({
-        messageId: alert.released.messageId, sku, price: alert.released.price, store: store.key,
+        messageId: alert.released.messageId, sku, price: alert.released.price, store: store.key, name: alert.product.name,
       });
     }
     checkpoint(path, session.state);
