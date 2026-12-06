@@ -13,7 +13,7 @@ on:
         type: boolean
         default: false
   schedule:
-    - cron: "17,47 * * * *"
+    - cron: "7,17,27,37,47,57 * * * *"
 
 permissions:
   contents: read
@@ -43,7 +43,7 @@ jobs:
   scan:
     if: >-
       github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'schedule' && vars.HMARKET_ENABLED == 'true') ||
+      (github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.send_alerts))
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -54,15 +54,28 @@ jobs:
       contents: write
     env:
       HMARKET_CATEGORY_URL: ${{ vars.HMARKET_CATEGORY_URL }}
-      HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HMARKET_TELEGRAM_BOT_TOKEN }}
-      HMARKET_TELEGRAM_CHAT_ID: ${{ secrets.HMARKET_TELEGRAM_CHAT_ID }}
-      HMARKET_TELEGRAM_TOPIC_ID: ${{ secrets.HMARKET_TELEGRAM_TOPIC_ID }}
     steps:
+      - name: Check Telegram configuration
+        id: telegram
+        shell: bash
+        env:
+          HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HMARKET_TELEGRAM_BOT_TOKEN }}
+          HMARKET_TELEGRAM_CHAT_ID: ${{ secrets.HMARKET_TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -n "$HMARKET_TELEGRAM_BOT_TOKEN" ] && [ -n "$HMARKET_TELEGRAM_CHAT_ID" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Set HMARKET_TELEGRAM_BOT_TOKEN and HMARKET_TELEGRAM_CHAT_ID to start delivery."
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then exit 1; fi
+          fi
       - uses: actions/checkout@v4
+        if: steps.telegram.outputs.configured == 'true'
       - uses: actions/setup-node@v4
+        if: steps.telegram.outputs.configured == 'true'
         with:
           node-version: 22
       - name: Restore the last recorded prices
+        if: steps.telegram.outputs.configured == 'true'
         shell: bash
         run: |
           worktree="$RUNNER_TEMP/hmarket-data"
@@ -87,4 +100,9 @@ jobs:
           SCRIPT
           printf '%s\n' "HMARKET_STATE_PATH=$worktree/hmarket-state.json" "HMARKET_CHECKPOINT_SCRIPT=$checkpoint" >> "$GITHUB_ENV"
       - name: Check all catalog sections and send photo alerts
+        if: steps.telegram.outputs.configured == 'true'
+        env:
+          HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HMARKET_TELEGRAM_BOT_TOKEN }}
+          HMARKET_TELEGRAM_CHAT_ID: ${{ secrets.HMARKET_TELEGRAM_CHAT_ID }}
+          HMARKET_TELEGRAM_TOPIC_ID: ${{ secrets.HMARKET_TELEGRAM_TOPIC_ID }}
         run: node hmarket-scanner.mjs --send
