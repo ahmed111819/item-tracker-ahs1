@@ -180,19 +180,19 @@ export function reconcile(state, catalog, products, { baseline, keepUnseen = fal
     const block = Object.hasOwn(blocks, sku) ? blocks[sku] : null;
     if (block && product.price * 100 > block.price * 95) continue;
     if (block) delete blocks[sku];
-    if (sent?.has(sku) && !block) continue;
-    const isDrop = previous && product.price * 4 <= previous.price * 3;
-    const isNewStrong = strong && (!previous?.strong || product.price < previous.price);
+    const alreadySent = sent?.has(sku);
+    const isDrop = !alreadySent && previous && product.price * 4 <= previous.price * 3;
+    const isNewStrong = !alreadySent && strong && (!previous?.strong || product.price < previous.price);
     const queued = old.pending[sku];
-    const keepQueued = queued?.product.price === product.price && (queued.drop !== null || strong);
-    const quantityAlert = quantitySignature &&
+    const keepQueued = !alreadySent && queued?.product.price === product.price && (queued.drop !== null || strong);
+    const quantityAlert = quantitySignature && quantitySignature !== sent?.get(sku) &&
       (quantitySignature !== previous?.quantitySignature || quantitySignature === queued?.quantitySignature);
     const released = block ?? (queued?.released && product.price * 100 <= queued.released.price * 95 ? queued.released : null);
     const photoRetryAt = queued?.product.price === product.price ? queued.photoRetryAt : null;
     if (keepQueued || isDrop || isNewStrong || released || quantityAlert) {
       pending[sku] = {
         product,
-        strong,
+        strong: strong && (!alreadySent || Boolean(block)),
         drop: isDrop ? discount(product.price, previous.price) : (keepQueued ? queued.drop : null),
         previous: isDrop ? previous.price : (keepQueued ? queued.previous : null),
         ...(released ? { released } : {}),
@@ -542,7 +542,7 @@ async function runScans(session, path, env, live, limit) {
       console.log(`Loading ${store.name} catalog`);
       const catalog = readCatalog(await (await get(url)).text(), store);
       const baseline = session.state.vendors[catalog.vendor]?.prices ?? {};
-      const sent = new Set();
+      const sent = new Map();
       const totalSections = limit ? Math.min(limit, catalog.sections.length) : catalog.sections.length;
       console.log(`Scanning ${totalSections} sections for ${store.name} / ${catalog.city} / ${catalog.district}`);
       const products = await scanCatalog(catalog, {
@@ -665,9 +665,16 @@ async function runPhotoQueue(queue, sentCounts, isScanning, session, path, env) 
       console.warn(`${store.name}: waiting for product photo: ${sku}`);
       continue;
     }
-    delete pending()[sku];
-    queue.delete(key);
-    sent.add(sku);
+    const current = pending()[sku];
+    if (current?.quantitySignature && current.quantitySignature !== alert.quantitySignature) {
+      current.strong = false;
+      current.drop = null;
+      current.previous = null;
+    } else {
+      delete pending()[sku];
+      queue.delete(key);
+    }
+    sent.set(sku, alert.quantitySignature ?? null);
     photoFailures = 0;
     if (alert.released?.messageId) {
       session.state.telegramKeyboardEdits ??= [];
