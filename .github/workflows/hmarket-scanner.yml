@@ -5,6 +5,7 @@ on:
     paths:
       - hmarket-scanner.mjs
       - tests/hmarket-scanner.test.mjs
+      - tests/fixtures/hmarket-rate-limit.mjs
       - scripts/setup-hmarket-state.sh
       - .github/workflows/hmarket-scanner.yml
   workflow_dispatch:
@@ -91,7 +92,7 @@ jobs:
       - name: Restore the last recorded prices
         if: steps.telegram.outputs.configured == 'true'
         run: bash scripts/setup-hmarket-state.sh
-      - name: Scan HungerStation Market and Al Othaim and send photo alerts
+      - name: Scan both stores, send photo alerts, and process product buttons in parallel
         if: steps.telegram.outputs.configured == 'true'
         env:
           HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN || (secrets.HUNGERSTATION_TELEGRAM_CHAT_ID == '' && secrets.HMARKET_TELEGRAM_BOT_TOKEN) || '' }}
