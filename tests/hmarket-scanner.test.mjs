@@ -28,16 +28,16 @@ test('a 25% drop uses the immediately preceding price and triggers without a sto
   assert.match(formatAlert(alert, catalog).link, /\/product\/SKU01$/);
 });
 
-test('store discount is strictly above 50% and stable prices do not send again', () => {
-  let state = scan(empty, product(400));
+test('store discount is strictly above 70% and stable prices do not send again', () => {
+  let state = scan(empty, product(240));
   assert.equal(Object.keys(state.vendors[catalog.vendor].pending).length, 0);
-  state = scan(state, product(399));
+  state = scan(state, product(239));
   assert.equal(state.vendors[catalog.vendor].pending.SKU01.strong, true);
-  assert.equal(scan(state, product(399)).vendors[catalog.vendor].pending.SKU01.strong, true);
+  assert.equal(scan(state, product(239)).vendors[catalog.vendor].pending.SKU01.strong, true);
   delete state.vendors[catalog.vendor].pending.SKU01;
-  state = scan(state, product(399));
+  state = scan(state, product(239));
   assert.deepEqual(state.vendors[catalog.vendor].pending, {});
-  assert.equal(scan(state, product(398)).vendors[catalog.vendor].pending.SKU01.strong, true);
+  assert.equal(scan(state, product(238)).vendors[catalog.vendor].pending.SKU01.strong, true);
 });
 
 test('pending price drops stay queued at the same price and prices are scoped to the selected store', () => {
@@ -101,12 +101,12 @@ test('puts the complete product name and unit in Telegram code and on the copy b
 
 test('keeps the full copyable name when changing block buttons', () => {
   const name = 'فونتي خبز الحليب 180 جرام';
-  const state = scan(empty, product(400, 1000));
+  const state = scan(empty, product(400, 2000));
   const alert = formatAlert({ product: { ...product(400), name }, strong: true, drop: null }, catalog);
   const result = applyProductButton(state, {
     id: 'button', data: 'hm:block:SKU01:400',
     message: { chat: { id: -10012345 }, message_thread_id: 43025, message_id: 17,
-      caption: alert.caption, caption_entities: alert.captionEntities },
+      text: alert.caption, entities: alert.captionEntities },
   }, { HMARKET_TELEGRAM_CHAT_ID: '-10012345', HMARKET_TELEGRAM_TOPIC_ID: '43025' });
   assert.equal(result.markup.inline_keyboard[0][0].text, '⏸ محجوب');
   assert.deepEqual(result.markup.inline_keyboard[1][0].copy_text, { text: name });
@@ -119,7 +119,7 @@ const press = (state, action, price = 1000, topic = 43025, prefix = 'hm') => app
 }, telegramEnv);
 
 test('uses the Amazon block menu and keeps only callbacks in the keyboard', () => {
-  const state = scan(empty, product(1000, 2200));
+  const state = scan(empty, product(1000, 4000));
   assert.equal(productKeyboard('SKU01', 1000).inline_keyboard[0][0].text, '⏳ حجب مؤقت');
   assert.equal(productKeyboard('SKU01', 1000).inline_keyboard.flat().some(button => button.url), false);
   assert.equal(press(state, 'block', 1000, 43026), null);
@@ -135,9 +135,9 @@ test('uses the Amazon block menu and keeps only callbacks in the keyboard', () =
 });
 
 test('blocks store discounts until exactly 5% below the saved block price and sends a release alert', () => {
-  let state = scan(empty, product(1000, 2400));
+  let state = scan(empty, product(1000, 4000));
   press(state, 'block');
-  state = scan(state, product(951, 2400));
+  state = scan(state, product(951, 4000));
   assert.deepEqual(state.vendors[catalog.vendor].pending, {});
   assert.equal(state.vendors[catalog.vendor].prices.SKU01.price, 951);
   state = scan(state, product(950, 1000));
@@ -157,7 +157,7 @@ test('keeps separate prices and block buttons for the same SKU in both stores', 
     store: { key: 'othaim', name: 'العثيم', path: '/sa-ar/supermarkets/al-othaim-65969', callback: 'ot' },
   };
   let state = { ...empty, blocks: { LEGACY: { price: 1200, messageId: 8 } } };
-  state = scan(state, product(1000, 2500));
+  state = scan(state, product(1000, 4000));
   state = scan(state, product(800, 800), othaim);
   state = scan(state, product(600, 800), othaim);
   const alert = state.vendors[othaim.vendor].pending.SKU01;
@@ -240,6 +240,16 @@ test('an unconfirmed photo is deferred while the next photo is delivered', () =>
   assert.equal(next.vendors.market.pending.SKU01.photoRetryAt, alert.photoRetryAt);
 });
 
+test('sends a text alert after four image download failures or Telegram photo rejections', () => {
+  for (const [mode, failure] of [['photo-missing', 'photo-404'], ['photo-rejected', 'send-photo-rejected']]) {
+    const { state, events } = runRateLimitTest(mode);
+    assert.deepEqual(events.filter(event => !event.startsWith('catalog-')), [
+      ...Array(4).fill(failure), 'send-text',
+    ]);
+    assert.deepEqual(state.vendors.market.pending, {});
+  }
+});
+
 test('starts Telegram delivery during scanning and takes the biggest available discount next', () => {
   const { state, events } = runRateLimitTest('priority');
   assert.deepEqual(events.filter(event => event.startsWith('send-')), ['send-EARLY', 'send-HIGH', 'send-LOW']);
@@ -283,7 +293,7 @@ test('quantity-only offers survive the queue and alert once until the promo chan
 });
 
 test('can alert on a quantity offer discovered after treating the same SKU as a normal discount', () => {
-  const item = { sku: 'SKU01', name: 'منتج', price: 3.5, originalPrice: 10 };
+  const item = { sku: 'SKU01', name: 'منتج', price: 2.5, originalPrice: 10 };
   let state = scan(empty, productFrom(item));
   delete state.vendors[catalog.vendor].pending.SKU01;
   const sent = new Map([['SKU01', null]]);
