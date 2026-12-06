@@ -5,6 +5,7 @@ on:
     paths:
       - hmarket-scanner.mjs
       - tests/hmarket-scanner.test.mjs
+      - scripts/setup-hmarket-state.sh
       - .github/workflows/hmarket-scanner.yml
   workflow_dispatch:
     inputs:
@@ -12,8 +13,18 @@ on:
         description: "Save prices and send Telegram alerts"
         type: boolean
         default: false
-  schedule:
-    - cron: "7,17,27,37,47,57 * * * *"
+      continuous:
+        description: "Start the next scan after a random rest"
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/hmarket-scanner.yml
+
+concurrency:
+  group: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.send_alerts)) && 'hmarket-live-chain' || format('hmarket-verify-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -31,6 +42,7 @@ jobs:
         with:
           node-version: 22
       - run: node --test tests/hmarket-scanner.test.mjs
+      - run: bash -n scripts/setup-hmarket-state.sh
       - name: Verify the public catalog from GitHub Actions
         if: github.event_name == 'pull_request'
         env:
@@ -43,10 +55,12 @@ jobs:
   scan:
     if: >-
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'schedule' ||
+      (github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && inputs.send_alerts))
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      configured: ${{ steps.telegram.outputs.configured }}
     concurrency:
       group: hmarket-live-state
       cancel-in-progress: false
@@ -76,34 +90,65 @@ jobs:
           node-version: 22
       - name: Restore the last recorded prices
         if: steps.telegram.outputs.configured == 'true'
-        shell: bash
-        run: |
-          worktree="$RUNNER_TEMP/hmarket-data"
-          checkpoint="$RUNNER_TEMP/hmarket-checkpoint.sh"
-          if git ls-remote --exit-code --heads origin refs/heads/hmarket-state; then
-            git fetch --no-tags origin refs/heads/hmarket-state
-            git worktree add --detach "$worktree" FETCH_HEAD
-          else
-            status=$?
-            if [ "$status" -ne 2 ]; then exit "$status"; fi
-            git worktree add --detach "$worktree" HEAD
-            git -C "$worktree" switch --orphan hmarket-state
-          fi
-          cat > "$checkpoint" <<'SCRIPT'
-          set -euo pipefail
-          state="$1"
-          cd "$(dirname "$state")"
-          git add -- "$(basename "$state")"
-          if git diff --cached --quiet; then exit 0; fi
-          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit --quiet -m "Save HungerStation prices and alert status"
-          git push --quiet origin HEAD:refs/heads/hmarket-state
-          SCRIPT
-          printf '%s\n' "HMARKET_STATE_PATH=$worktree/hmarket-state.json" "HMARKET_CHECKPOINT_SCRIPT=$checkpoint" >> "$GITHUB_ENV"
+        run: bash scripts/setup-hmarket-state.sh
       - name: Check all catalog sections and send photo alerts
         if: steps.telegram.outputs.configured == 'true'
         env:
           HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN || (secrets.HUNGERSTATION_TELEGRAM_CHAT_ID == '' && secrets.HMARKET_TELEGRAM_BOT_TOKEN) || '' }}
           HMARKET_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
           HMARKET_TELEGRAM_TOPIC_ID: "43025"
-          HMARKET_CALLBACK_WINDOW_SECONDS: "540"
         run: node hmarket-scanner.mjs --send
+
+  start_next_run:
+    needs: scan
+    if: >-
+      ${{ always() && !cancelled() && needs.scan.outputs.configured == 'true' &&
+      (github.event_name == 'push' || inputs.continuous) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    concurrency:
+      group: hmarket-live-state
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Choose the rest before the next scan
+        id: rest
+        shell: bash
+        run: |
+          rest_seconds=$(shuf -i 240-540 -n 1)
+          printf 'Random rest: %dm %02ds (%ds)\n' "$((rest_seconds / 60))" "$((rest_seconds % 60))" "$rest_seconds"
+          echo "deadline=$(($(date +%s) + rest_seconds))" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Restore Telegram button state
+        run: bash scripts/setup-hmarket-state.sh
+      - name: Listen for Telegram buttons during the rest
+        env:
+          HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN || (secrets.HUNGERSTATION_TELEGRAM_CHAT_ID == '' && secrets.HMARKET_TELEGRAM_BOT_TOKEN) || '' }}
+          HMARKET_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
+          HMARKET_TELEGRAM_TOPIC_ID: "43025"
+          HMARKET_CALLBACK_DEADLINE: ${{ steps.rest.outputs.deadline }}
+        shell: bash
+        run: |
+          remaining=$((HMARKET_CALLBACK_DEADLINE - $(date +%s)))
+          if [ "$remaining" -gt 0 ]; then
+            listener_status=0
+            timeout "${remaining}s" node hmarket-scanner.mjs --buttons-only || listener_status=$?
+            if [ "$listener_status" -ne 0 ] && [ "$listener_status" -ne 124 ]; then
+              echo "::warning::Telegram button listener exited with status $listener_status."
+            fi
+          fi
+      - name: Start the next scan
+        if: ${{ always() && !cancelled() && steps.rest.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REST_DEADLINE: ${{ steps.rest.outputs.deadline }}
+        shell: bash
+        run: |
+          remaining=$((REST_DEADLINE - $(date +%s)))
+          if [ "$remaining" -gt 0 ]; then sleep "$remaining"; fi
+          gh workflow run hmarket-scanner.yml --repo "$GITHUB_REPOSITORY" --ref main -f send_alerts=true -f continuous=true

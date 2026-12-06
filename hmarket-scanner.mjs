@@ -312,19 +312,15 @@ function checkpoint(path, state) {
 }
 
 async function main() {
-  const started = Date.now();
   const env = process.env;
-  const live = process.argv.includes('--send');
+  const buttonsOnly = process.argv.includes('--buttons-only');
+  const live = buttonsOnly || process.argv.includes('--send');
   const path = env.HMARKET_STATE_PATH || 'hmarket-state.json';
   const limit = Number(env.HMARKET_SAMPLE_SECTIONS || 0);
   if (!Number.isSafeInteger(limit) || limit < 0 || (live && limit)) throw new Error('Invalid sample setting');
   if (live && (!env.HMARKET_TELEGRAM_BOT_TOKEN || !env.HMARKET_TELEGRAM_CHAT_ID)) {
     throw new Error('Configure HMARKET Telegram secrets before enabling delivery');
   }
-  const url = new URL(env.HMARKET_CATEGORY_URL || defaultCategory, origin);
-  if (url.origin !== origin || !url.pathname.startsWith('/sa-ar/hmarket/category/')) throw new Error('Invalid catalog URL');
-  console.log('Loading HungerStation catalog');
-  const catalog = readCatalog(await (await get(url)).text());
   let state = loadState(path);
   let nextPoll = 0;
   async function serviceButtons(force = false, timeout = 0) {
@@ -333,6 +329,21 @@ async function main() {
       nextPoll = Date.now() + 5000;
     }
   }
+  if (buttonsOnly) {
+    const deadline = Number(env.HMARKET_CALLBACK_DEADLINE) * 1000;
+    if (!Number.isSafeInteger(deadline) || deadline <= 0) throw new Error('Invalid Telegram listener deadline');
+    console.log('Listening for Telegram product buttons until the next scan');
+    while (Date.now() + 1000 < deadline) {
+      const timeout = Math.min(5, Math.floor((deadline - Date.now()) / 1000));
+      await serviceButtons(true, timeout);
+      await sleep(1000);
+    }
+    return;
+  }
+  const url = new URL(env.HMARKET_CATEGORY_URL || defaultCategory, origin);
+  if (url.origin !== origin || !url.pathname.startsWith('/sa-ar/hmarket/category/')) throw new Error('Invalid catalog URL');
+  console.log('Loading HungerStation catalog');
+  const catalog = readCatalog(await (await get(url)).text());
   await serviceButtons(true);
   const totalSections = limit ? Math.min(limit, catalog.sections.length) : catalog.sections.length;
   console.log(`Scanning ${totalSections} catalog sections for ${catalog.city} / ${catalog.district}`);
@@ -384,14 +395,6 @@ async function main() {
     await sleep(3200);
   }
   console.log(`Sent ${sent} Telegram photo alerts; ${Object.keys(pending).length} pending`);
-  const buttonWindow = Number(env.HMARKET_CALLBACK_WINDOW_SECONDS || 0);
-  const deadline = started + buttonWindow * 1000;
-  if (Date.now() < deadline) console.log('Listening for Telegram product buttons between scans');
-  while (Date.now() + 1000 < deadline) {
-    const timeout = Math.min(5, Math.floor((deadline - Date.now()) / 1000));
-    await serviceButtons(true, timeout);
-    await sleep(1000);
-  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
