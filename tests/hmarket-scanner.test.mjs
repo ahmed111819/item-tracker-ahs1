@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatAlert, productFrom, readCatalog, reconcile, scanCatalog } from '../hmarket-scanner.mjs';
+import { applyProductButton, formatAlert, productFrom, productKeyboard, readCatalog, reconcile, scanCatalog } from '../hmarket-scanner.mjs';
 
 const catalog = { vendor: 'store-1', district: 'الربوة', city: 'الرياض', darkstore: 'true', sections: ['a', 'b'] };
 const product = (price, original = 800) => ({
@@ -77,4 +77,43 @@ test('uses tested product link forms for hyphenated and slash-separated SKUs', (
   const link = sku => formatAlert({ product: productFrom({ ...item, sku }), strong: true, drop: null }, catalog).link;
   assert.match(decodeURIComponent(link('DW-002')), /\/دريم-ووتر-علكات-للنوم-1قطعة-DW-002$/);
   assert.match(link('FCC/570703'), /\/FCC%2F570703$/);
+});
+
+const telegramEnv = { HMARKET_TELEGRAM_CHAT_ID: '-10012345', HMARKET_TELEGRAM_TOPIC_ID: '43025' };
+const press = (state, action, price = 1000, topic = 43025) => applyProductButton(state, {
+  id: 'button', data: `hm:${action}:SKU01:${price}`,
+  message: { chat: { id: -10012345 }, message_thread_id: topic, message_id: 17 },
+}, telegramEnv);
+
+test('uses the Amazon block menu and keeps only callbacks in the keyboard', () => {
+  const state = scan(empty, product(1000, 2200));
+  assert.equal(productKeyboard('SKU01', 1000).inline_keyboard[0][0].text, '⏳ حجب مؤقت');
+  assert.equal(productKeyboard('SKU01', 1000).inline_keyboard.flat().some(button => button.url), false);
+  assert.equal(press(state, 'block', 1000, 43026), null);
+  assert.equal(state.vendors[catalog.vendor].pending.SKU01.product.price, 1000);
+  assert.match(press(state, 'block').note, /9\.50 SAR/);
+  assert.deepEqual(state.vendors[catalog.vendor].pending, {});
+  assert.equal(press(state, 'block', 970).markup.inline_keyboard[0][0].text, '⏸ محجوب');
+  assert.equal(state.blocks.SKU01.price, 1000);
+  assert.equal(press(state, 'edit').markup.inline_keyboard[0][0].text, '✅ فك الحجب');
+  assert.equal(press(state, 'back').markup.inline_keyboard[0][0].text, '⏸ محجوب');
+  assert.equal(press(state, 'unblock').markup.inline_keyboard[0][0].text, '⏳ حجب مؤقت');
+  assert.deepEqual(state.blocks, {});
+});
+
+test('blocks store discounts until exactly 5% below the saved block price and sends a release alert', () => {
+  let state = scan(empty, product(1000, 2400));
+  press(state, 'block');
+  state = scan(state, product(951, 2400));
+  assert.deepEqual(state.vendors[catalog.vendor].pending, {});
+  assert.equal(state.vendors[catalog.vendor].prices.SKU01.price, 951);
+  state = scan(state, product(950, 1000));
+  assert.deepEqual(state.blocks, {});
+  const alert = state.vendors[catalog.vendor].pending.SKU01;
+  assert.deepEqual(alert.released, { price: 1000, messageId: 17 });
+  assert.equal(alert.drop, null);
+  assert.match(formatAlert(alert, catalog).caption, /رجع التنبيه بعد تحسن السعر/);
+  assert.ok(scan(state, product(940, 1000)).vendors[catalog.vendor].pending.SKU01.released);
+  delete state.vendors[catalog.vendor].pending.SKU01;
+  assert.deepEqual(scan(state, product(950, 1000)).vendors[catalog.vendor].pending, {});
 });
