@@ -43,7 +43,7 @@ jobs:
           node-version: 22
       - run: node --test tests/hmarket-scanner.test.mjs
       - run: bash -n scripts/setup-hmarket-state.sh
-      - name: Verify the public catalog from GitHub Actions
+      - name: Verify both public catalogs from GitHub Actions
         if: github.event_name == 'pull_request'
         env:
           HMARKET_SAMPLE_SECTIONS: "4"
@@ -91,7 +91,7 @@ jobs:
       - name: Restore the last recorded prices
         if: steps.telegram.outputs.configured == 'true'
         run: bash scripts/setup-hmarket-state.sh
-      - name: Check all catalog sections and send photo alerts
+      - name: Scan HungerStation Market and Al Othaim and send photo alerts
         if: steps.telegram.outputs.configured == 'true'
         env:
           HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN || (secrets.HUNGERSTATION_TELEGRAM_CHAT_ID == '' && secrets.HMARKET_TELEGRAM_BOT_TOKEN) || '' }}
