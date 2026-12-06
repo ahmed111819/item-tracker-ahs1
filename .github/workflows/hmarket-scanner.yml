@@ -59,13 +59,13 @@ jobs:
         id: telegram
         shell: bash
         env:
-          HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HMARKET_TELEGRAM_BOT_TOKEN }}
-          HMARKET_TELEGRAM_CHAT_ID: ${{ secrets.HMARKET_TELEGRAM_CHAT_ID }}
+          HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN || (secrets.HUNGERSTATION_TELEGRAM_CHAT_ID == '' && secrets.HMARKET_TELEGRAM_BOT_TOKEN) || '' }}
+          HMARKET_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
         run: |
           if [ -n "$HMARKET_TELEGRAM_BOT_TOKEN" ] && [ -n "$HMARKET_TELEGRAM_CHAT_ID" ]; then
             echo "configured=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::Set HMARKET_TELEGRAM_BOT_TOKEN and HMARKET_TELEGRAM_CHAT_ID to start delivery."
+            echo "::notice::Set HUNGERSTATION_TELEGRAM_BOT_TOKEN and HUNGERSTATION_TELEGRAM_CHAT_ID to start delivery."
             if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then exit 1; fi
           fi
       - uses: actions/checkout@v4
@@ -102,7 +102,7 @@ jobs:
       - name: Check all catalog sections and send photo alerts
         if: steps.telegram.outputs.configured == 'true'
         env:
-          HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HMARKET_TELEGRAM_BOT_TOKEN }}
-          HMARKET_TELEGRAM_CHAT_ID: ${{ secrets.HMARKET_TELEGRAM_CHAT_ID }}
-          HMARKET_TELEGRAM_TOPIC_ID: ${{ secrets.HMARKET_TELEGRAM_TOPIC_ID }}
+          HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN || (secrets.HUNGERSTATION_TELEGRAM_CHAT_ID == '' && secrets.HMARKET_TELEGRAM_BOT_TOKEN) || '' }}
+          HMARKET_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
+          HMARKET_TELEGRAM_TOPIC_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_TOPIC_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HUNGERSTATION_TELEGRAM_CHAT_ID == '' && secrets.HMARKET_TELEGRAM_TOPIC_ID) || '' }}
         run: node hmarket-scanner.mjs --send
