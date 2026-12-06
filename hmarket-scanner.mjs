@@ -19,6 +19,8 @@ const stores = [
   },
 ];
 const safeSku = /^[A-Z\d]+(?:[-/][A-Z\d]+)*$/i;
+const strongDiscountThreshold = 70;
+const maxTelegramAttempts = 4;
 const checkpointRetry = new Int32Array(new SharedArrayBuffer(4));
 
 export function readCatalog(html, store) {
@@ -172,7 +174,8 @@ export function reconcile(state, catalog, products, { baseline, keepUnseen = fal
   const blocks = { ...storeBlocks(state)[store.key] };
   for (const [sku, product] of products) {
     const previous = (baseline ?? old.prices)[sku];
-    const strong = product.original !== null && product.price * 2 < product.original;
+    const strong = product.original > 0 &&
+      product.price * 100 < product.original * (100 - strongDiscountThreshold);
     const offers = product.quantityOffers ?? [];
     const quantitySignature = offers.length ? JSON.stringify(offers) : null;
     prices[sku] = { price: product.price, strong, ...(quantitySignature ? { quantitySignature } : {}) };
@@ -272,9 +275,10 @@ function nameFromAlert(message) {
   const buttons = message.reply_markup?.inline_keyboard?.flat() ?? [];
   const copied = buttons.find(button => typeof button.copy_text?.text === 'string');
   if (copied) return copied.copy_text.text;
-  const name = message.caption_entities?.find(entity => entity.type === 'code');
-  return name && typeof message.caption === 'string'
-    ? message.caption.slice(name.offset, name.offset + name.length) : '';
+  const text = message.caption ?? message.text;
+  const entities = message.caption_entities ?? message.entities;
+  const name = entities?.find(entity => entity.type === 'code');
+  return name && typeof text === 'string' ? text.slice(name.offset, name.offset + name.length) : '';
 }
 
 export function applyProductButton(state, callback, env) {
@@ -321,12 +325,14 @@ class TelegramRateLimit extends Error {
   }
 }
 
-class TelegramPhotoUnconfirmed extends Error {
+class TelegramDeliveryUnconfirmed extends Error {
   constructor(message, safeToRetry = false) {
     super(message);
     this.safeToRetry = safeToRetry;
   }
 }
+
+class TelegramPhotoRejected extends Error {}
 
 async function retryTelegram(request, signal) {
   let waitBudget = 61000;
@@ -335,9 +341,10 @@ async function retryTelegram(request, signal) {
       return await request();
     } catch (error) {
       const rateLimited = error instanceof TelegramRateLimit;
-      const connectionFailed = error instanceof TelegramPhotoUnconfirmed && error.safeToRetry;
-      if ((!rateLimited && !connectionFailed) || attempt >= 3) throw error;
-      const delay = rateLimited ? Math.max(0, error.retryAt - Date.now()) : 4000;
+      const connectionFailed = error instanceof TelegramDeliveryUnconfirmed && error.safeToRetry;
+      const photoRejected = error instanceof TelegramPhotoRejected;
+      if ((!rateLimited && !connectionFailed && !photoRejected) || attempt + 1 >= maxTelegramAttempts) throw error;
+      const delay = rateLimited ? Math.max(0, error.retryAt - Date.now()) : photoRejected ? 1000 : 4000;
       if (delay > waitBudget) throw error;
       console.warn(error.message);
       waitBudget -= delay;
@@ -348,7 +355,8 @@ async function retryTelegram(request, signal) {
 
 async function telegramApi(method, payload, env, signal) {
   const multipart = payload instanceof FormData;
-  const requestTimeout = AbortSignal.timeout(method === 'sendPhoto' ? 25000 : 20000);
+  const isDelivery = method === 'sendPhoto' || method === 'sendMessage';
+  const requestTimeout = AbortSignal.timeout(isDelivery ? 25000 : 20000);
   let response;
   try {
     response = await fetch(`https://api.telegram.org/bot${env.HMARKET_TELEGRAM_BOT_TOKEN}/${method}`, {
@@ -361,9 +369,9 @@ async function telegramApi(method, payload, env, signal) {
     const code = error?.cause?.code ?? error?.code ?? error?.name;
     const reason = typeof code === 'string' && /^[A-Z0-9_]{1,60}$/i.test(code) ? ` (${code})` : '';
     const message = `Telegram ${method} could not be reached${reason}`;
-    if (method === 'sendPhoto') {
+    if (isDelivery) {
       const preConnection = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT'].includes(code);
-      throw new TelegramPhotoUnconfirmed(message, preConnection);
+      throw new TelegramDeliveryUnconfirmed(message, preConnection);
     }
     throw new Error(message);
   }
@@ -375,8 +383,12 @@ async function telegramApi(method, payload, env, signal) {
     (method === 'answerCallbackQuery' && /query is too old|query id is invalid/i.test(description)) ||
     (method === 'editMessageReplyMarkup' && /message is not modified|message to edit not found|message can.t be edited/i.test(description))
   )) return null;
-  if (method === 'sendPhoto' && (response.ok || response.status >= 500)) {
-    throw new TelegramPhotoUnconfirmed(`Telegram sendPhoto delivery unconfirmed (HTTP ${response.status})`);
+  if (method === 'sendPhoto' && response.status === 400 &&
+      /PHOTO_INVALID_DIMENSIONS|IMAGE_PROCESS_FAILED|file is too big|wrong (?:remote )?file identifier|no photo in the request|caption is too long/i.test(description)) {
+    throw new TelegramPhotoRejected('Telegram rejected the photo (HTTP 400)');
+  }
+  if (isDelivery && (response.ok || response.status >= 500)) {
+    throw new TelegramDeliveryUnconfirmed(`Telegram ${method} delivery unconfirmed (HTTP ${response.status})`);
   }
   throw new Error(`Telegram ${method} HTTP ${response.status}`);
 }
@@ -462,33 +474,55 @@ async function runButtonWorker(currentState, path, env, signal) {
   }
 }
 
-async function sendPhoto(alert, catalog, env, canSend) {
-  if (!alert.product.image) return false;
-  const { caption, captionEntities } = formatAlert(alert, catalog);
-  let photo;
-  try {
-    const image = await fetch(alert.product.image, { redirect: 'error', signal: AbortSignal.timeout(20000) });
-    if (!image.ok) return false;
-    photo = await image.blob();
-  } catch {
-    return false;
+async function downloadAlertPhoto(imageUrl, canSend) {
+  for (let attempt = 1; imageUrl && canSend() && attempt <= maxTelegramAttempts; attempt++) {
+    try {
+      const response = await fetch(imageUrl, { redirect: 'error', signal: AbortSignal.timeout(12000) });
+      if (response.ok) {
+        const photo = await response.blob();
+        if (photo.type.startsWith('image/') && photo.size > 0 && photo.size <= 10_000_000) return photo;
+      } else {
+        await response.body?.cancel();
+      }
+    } catch {
+      // Retry the public image download before falling back to the text alert.
+    }
+    if (attempt < maxTelegramAttempts) await sleep(attempt * 350);
   }
-  if (!photo.type.startsWith('image/') || photo.size > 10_000_000) return false;
-  const form = new FormData();
-  form.set('chat_id', env.HMARKET_TELEGRAM_CHAT_ID);
-  form.set('photo', photo, 'product.' + (photo.type === 'image/png' ? 'png' : 'jpg'));
-  form.set('caption', caption);
-  if (captionEntities.length) form.set('caption_entities', JSON.stringify(captionEntities));
-  if (env.HMARKET_TELEGRAM_TOPIC_ID) form.set('message_thread_id', env.HMARKET_TELEGRAM_TOPIC_ID);
-  form.set('reply_markup', JSON.stringify(productKeyboard(
+  return null;
+}
+
+async function sendProductAlert(alert, catalog, env, canSend) {
+  const { caption, captionEntities } = formatAlert(alert, catalog);
+  const keyboard = productKeyboard(
     alert.product.sku, alert.product.price, 'open', catalog.store, alert.product.name,
-  )));
-  return retryTelegram(async () => {
+  );
+  const destination = { chat_id: env.HMARKET_TELEGRAM_CHAT_ID, message_thread_id: env.HMARKET_TELEGRAM_TOPIC_ID || undefined };
+  const confirm = (method, payload, mode) => retryTelegram(async () => {
     if (!canSend()) return null;
-    const result = await telegramApi('sendPhoto', form, env);
-    if (!result?.message_id) throw new TelegramPhotoUnconfirmed('Telegram photo delivery could not be confirmed');
-    return true;
+    const result = await telegramApi(method, payload, env);
+    if (!result?.message_id) throw new TelegramDeliveryUnconfirmed(`Telegram ${method} delivery could not be confirmed`);
+    return mode;
   });
+  const photo = await downloadAlertPhoto(alert.product.image, canSend);
+  if (photo) {
+    const form = new FormData();
+    form.set('chat_id', destination.chat_id);
+    if (destination.message_thread_id) form.set('message_thread_id', destination.message_thread_id);
+    form.set('photo', photo, 'product.' + (photo.type === 'image/png' ? 'png' : 'jpg'));
+    form.set('caption', caption);
+    if (captionEntities.length) form.set('caption_entities', JSON.stringify(captionEntities));
+    form.set('reply_markup', JSON.stringify(keyboard));
+    try {
+      return await confirm('sendPhoto', form, 'photo');
+    } catch (error) {
+      if (!(error instanceof TelegramPhotoRejected)) throw error;
+    }
+  }
+  return confirm('sendMessage', {
+    ...destination, text: caption, entities: captionEntities, reply_markup: keyboard,
+    link_preview_options: { is_disabled: true },
+  }, 'text');
 }
 
 function loadState(path) {
@@ -613,7 +647,8 @@ async function runScans(session, path, env, live, limit) {
     const pending = Object.values(session.state.vendors)
       .filter(vendor => (vendor.store ?? 'hmarket') === store.key)
       .reduce((count, vendor) => count + Object.keys(vendor.pending).length, 0);
-    console.log(`${store.name}: sent ${sentCounts.get(store.key) ?? 0} Telegram photo alerts; ${pending} pending`);
+    const sent = sentCounts.get(store.key) ?? { photo: 0, text: 0 };
+    console.log(`${store.name}: sent ${sent.photo} Telegram photo alerts, ${sent.text} text alerts; ${pending} pending`);
   }
 }
 
@@ -632,7 +667,7 @@ function nextQueuedPhoto(queue, state) {
   let best;
   for (const [key, entry] of queue) {
     const alert = state.vendors[entry.catalog.vendor]?.pending[entry.sku];
-    if (!alert?.product.image) { queue.delete(key); continue; }
+    if (!alert) { queue.delete(key); continue; }
     if ((alert.photoRetryAt ?? 0) > Date.now()) continue;
     const priority = alertPriority(alert);
     if (!best || priority > best.priority) best = { ...entry, key, alert, priority };
@@ -663,30 +698,26 @@ async function runPhotoQueue(queue, sentCounts, isScanning, session, path, env) 
     checkpoint(path, session.state);
     let result;
     try {
-      result = await sendPhoto(alert, catalog, env, () => pending()[sku] === alert);
+      result = await sendProductAlert(alert, catalog, env, () => pending()[sku] === alert);
     } catch (error) {
       if (error instanceof TelegramRateLimit) {
         session.state.telegramSendRetryAt = error.retryAt;
         if (pending()[sku] === alert) queue.set(key, { catalog, sku, sent });
         console.warn(`${error.message}; unsent alerts remain queued`);
-      } else if (error instanceof TelegramPhotoUnconfirmed) {
+      } else if (error instanceof TelegramDeliveryUnconfirmed) {
         if (pending()[sku] === alert) alert.photoRetryAt = Date.now() + 300000;
         photoFailures++;
         if (photoFailures >= 3) {
           session.state.telegramSendRetryAt = Date.now() + 120000;
           photoFailures = 0;
         }
-        console.warn(`${store.name}: ${error.message}; photo ${sku} deferred`);
+        console.warn(`${store.name}: ${error.message}; alert ${sku} deferred`);
       } else throw error;
       checkpoint(path, session.state);
       await sleep(4500);
       continue;
     }
     if (result === null) continue;
-    if (!result) {
-      console.warn(`${store.name}: waiting for product photo: ${sku}`);
-      continue;
-    }
     const current = pending()[sku];
     if (current?.quantitySignature && current.quantitySignature !== alert.quantitySignature) {
       current.strong = false;
@@ -705,11 +736,14 @@ async function runPhotoQueue(queue, sentCounts, isScanning, session, path, env) 
       });
     }
     checkpoint(path, session.state);
-    const count = (sentCounts.get(store.key) ?? 0) + 1;
+    const count = sentCounts.get(store.key) ?? { photo: 0, text: 0 };
+    count[result]++;
     sentCounts.set(store.key, count);
     remaining--;
-    if (count === 1 || count % 10 === 0) {
-      console.log(`${store.name}: sent ${count} Telegram photo alerts; latest queued priority ${priority.toFixed(2)}%`);
+    const total = count.photo + count.text;
+    if (result === 'text') console.log(`${store.name}: sent alert ${sku} without a photo`);
+    if (total === 1 || total % 10 === 0) {
+      console.log(`${store.name}: sent ${total} Telegram alerts; latest queued priority ${priority.toFixed(2)}%`);
     }
     await sleep(4500);
   }

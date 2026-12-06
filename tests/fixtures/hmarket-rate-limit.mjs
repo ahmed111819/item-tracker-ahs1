@@ -4,6 +4,7 @@ import { appendFileSync } from 'node:fs';
 const mode = process.env.SCANNER_RATE_TEST;
 const exerciseButtons = mode === 'short';
 const exercisePriority = mode === 'priority';
+const exerciseFallback = mode === 'photo-missing' || mode === 'photo-rejected';
 const log = event => appendFileSync(process.env.SCANNER_EVENTS, event + '\n');
 let allowCatalog;
 let allowEdit;
@@ -40,7 +41,7 @@ globalThis.fetch = async (url, options) => {
         log('later-section-read');
       }
       const skus = !market ? [['OTHER', 10]] : section === 'early'
-        ? [['EARLY', 4.5]] : [['LOW', 4], ['HIGH', 1]];
+        ? [['EARLY', 2.9]] : [['LOW', 2.5], ['HIGH', 1]];
       const items = skus.map(([sku, price]) => ({
         sku, name: sku, price, originalPrice: 10,
         images: [{ url: 'https://hungerstation.dhmedia.io/photo.png' }],
@@ -48,8 +49,8 @@ globalThis.fetch = async (url, options) => {
       return Response.json({ items, meta: { totalCount: items.length, isLastPage: true } });
     }
     const discountStore = mode === 'panda' ? vendor === 'panda' : market;
-    const items = (market ? ['SKU01', 'SKU02'] : ['SKU01']).map(sku => ({
-      sku, name: sku, price: 3.50, originalPrice: mode === 'quantity' ? 3.50 : discountStore ? 10 : 3.50,
+    const items = (market && !exerciseFallback ? ['SKU01', 'SKU02'] : ['SKU01']).map(sku => ({
+      sku, name: sku, price: 3.50, originalPrice: mode !== 'quantity' && discountStore ? 14 : 3.50,
       images: [{ url: 'https://hungerstation.dhmedia.io/photo.png' }],
       activePromotions: mode === 'quantity' && sku === 'SKU01' ? [{
         market: { quantity: 2, discountType: null, discountValue: 0 },
@@ -60,6 +61,10 @@ globalThis.fetch = async (url, options) => {
     return Response.json({ items, meta: { totalCount: items.length, isLastPage: true } });
   }
   if (target.hostname === 'hungerstation.dhmedia.io') {
+    if (mode === 'photo-missing') {
+      log('photo-404');
+      return new Response(null, { status: 404 });
+    }
     return new Response('mock bytes', { headers: { 'content-type': 'image/png' } });
   }
   assert.equal(target.hostname, 'api.telegram.org');
@@ -72,6 +77,10 @@ globalThis.fetch = async (url, options) => {
     assert.equal(plainCaption.slice(name.offset, name.offset + name.length), title);
     const copy = JSON.parse(options.body.get('reply_markup')).inline_keyboard[1][0];
     assert.deepEqual(copy.copy_text, { text: title });
+    if (mode === 'photo-rejected') {
+      log('send-photo-rejected');
+      return Response.json({ ok: false, description: 'Bad Request: IMAGE_PROCESS_FAILED' }, { status: 400 });
+    }
     if (mode === 'quantity') {
       const caption = options.body.get('caption');
       assert.match(caption, /عرض كمية/);
@@ -117,6 +126,21 @@ globalThis.fetch = async (url, options) => {
     return rateLimited ? limited(mode === 'long' ? 120 : 0) : success({ message_id: 20 });
   }
   const payload = JSON.parse(options.body);
+  if (target.pathname.endsWith('/sendMessage')) {
+    assert.ok(exerciseFallback);
+    assert.equal(String(payload.chat_id), '-100123456');
+    assert.equal(String(payload.message_thread_id), '43025');
+    assert.match(payload.text, /\/product\/SKU01/);
+    const [name] = payload.entities;
+    assert.equal(name.type, 'code');
+    assert.equal(payload.text.slice(name.offset, name.offset + name.length), 'SKU01');
+    assert.equal(payload.link_preview_options.is_disabled, true);
+    const [[block], [copy]] = payload.reply_markup.inline_keyboard;
+    assert.equal(block.callback_data, 'hm:block:SKU01:350');
+    assert.deepEqual(copy.copy_text, { text: 'SKU01' });
+    log('send-text');
+    return success({ message_id: 30 });
+  }
   if (target.pathname.endsWith('/getUpdates')) {
     return success(!exerciseButtons || payload.offset === 2 ? [] : [{ update_id: 1, callback_query: {
       id: 'cb', data: 'hm:block:SKU01:350',
