@@ -232,3 +232,47 @@ test('scans Panda with the existing bot and uses its own caption, link, and bloc
   assert.deepEqual(state.storeBlocks.hmarket, {});
   assert.deepEqual(state.storeBlocks.othaim, {});
 });
+
+test('quantity-only offers survive the queue and alert once until the promo changes', () => {
+  const item = { sku: 'SKU01', name: 'منتج', price: 5.50, originalPrice: 5.50 };
+  const offer = productFrom({ ...item, activePromotions: [{
+    quantity: 2, discountType: null, discountValue: 0, weightedDiscountValue: 0,
+  }] });
+  let state = scan(empty, offer);
+  let pending = state.vendors[catalog.vendor].pending;
+  assert.equal(pending.SKU01.strong, false);
+  assert.equal(pending.SKU01.drop, null);
+  assert.match(formatAlert(pending.SKU01, catalog).caption, /تحقّق من سعر العرض في التطبيق/);
+  state = scan(state, offer);
+  pending = state.vendors[catalog.vendor].pending;
+  assert.ok(pending.SKU01);
+  delete pending.SKU01;
+  state = scan(state, offer);
+  assert.deepEqual(state.vendors[catalog.vendor].pending, {});
+  state = scan(state, productFrom(item));
+  state = scan(state, offer);
+  assert.ok(state.vendors[catalog.vendor].pending.SKU01);
+});
+
+test('can alert on a quantity offer discovered after treating the same SKU as a normal discount', () => {
+  const item = { sku: 'SKU01', name: 'منتج', price: 3.5, originalPrice: 10 };
+  let state = scan(empty, productFrom(item));
+  delete state.vendors[catalog.vendor].pending.SKU01;
+  const sent = new Map([['SKU01', null]]);
+  const offer = productFrom({ ...item, activePromotions: [{ quantity: 2 }] });
+  state = reconcile(state, catalog, new Map([[offer.sku, offer]]), { baseline: {}, keepUnseen: true, sent });
+  const queued = state.vendors[catalog.vendor].pending.SKU01;
+  assert.equal(queued.strong, false);
+  assert.equal(queued.quantityOffers[0].quantity, 2);
+});
+
+test('all three stores send quantity alerts with the correct known value or manual-check message', () => {
+  const { state, events } = runRateLimitTest('quantity');
+  assert.deepEqual(events.filter(event => event.startsWith('send-')).sort(), [
+    'send-market-quantity', 'send-othaim-quantity', 'send-panda-quantity',
+  ]);
+  for (const vendor of Object.values(state.vendors)) {
+    assert.deepEqual(vendor.pending, {});
+    assert.ok(vendor.prices.SKU01.quantitySignature);
+  }
+});
