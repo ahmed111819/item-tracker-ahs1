@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { appendFileSync } from 'node:fs';
 
-const longLimit = process.env.SCANNER_RATE_TEST === 'long';
+const mode = process.env.SCANNER_RATE_TEST;
+const exerciseButtons = mode === 'short';
 const log = event => appendFileSync(process.env.SCANNER_EVENTS, event + '\n');
 let allowCatalog;
 let allowEdit;
@@ -15,7 +16,7 @@ const limited = delay => Response.json({ ok: false, parameters: { retry_after: d
 globalThis.fetch = async (url, options) => {
   const target = new URL(url);
   if (target.hostname === 'hungerstation.com' && target.pathname.includes('/category/')) {
-    if (!longLimit) await firstEdit;
+    if (exerciseButtons) await firstEdit;
     const market = target.pathname.includes('/hmarket/');
     const props = {
       vendor: { externalId: market ? 'market' : 'othaim', isDarkstore: market },
@@ -39,15 +40,21 @@ globalThis.fetch = async (url, options) => {
   }
   assert.equal(target.hostname, 'api.telegram.org');
   if (target.pathname.endsWith('/sendPhoto')) {
-    assert.match(options.body.get('caption'), new RegExp(longLimit ? '/product/SKU01' : '/product/SKU02'));
     photos++;
-    log(photos === 1 ? 'send-429' : 'send-ok');
+    const expectedSku = exerciseButtons || photos > 1 && mode === 'transport' ? 'SKU02' : 'SKU01';
+    assert.match(options.body.get('caption'), new RegExp(`/product/${expectedSku}`));
+    if (mode === 'transport' && photos === 1) {
+      log('send-unconfirmed');
+      throw new DOMException('simulated timeout after starting upload', 'TimeoutError');
+    }
+    const rateLimited = mode === 'long' || exerciseButtons && photos <= 2;
+    log(rateLimited ? 'send-429' : 'send-ok');
     allowEdit();
-    return photos === 1 ? limited(longLimit ? 120 : 0) : success({ message_id: 20 });
+    return rateLimited ? limited(mode === 'long' ? 120 : 0) : success({ message_id: 20 });
   }
   const payload = JSON.parse(options.body);
   if (target.pathname.endsWith('/getUpdates')) {
-    return success(longLimit || payload.offset === 2 ? [] : [{ update_id: 1, callback_query: {
+    return success(!exerciseButtons || payload.offset === 2 ? [] : [{ update_id: 1, callback_query: {
       id: 'cb', data: 'hm:block:SKU01:350',
       message: { chat: { id: -100123456 }, message_thread_id: 43025, message_id: 17 },
     } }]);
