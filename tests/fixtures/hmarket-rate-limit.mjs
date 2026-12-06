@@ -65,6 +65,11 @@ globalThis.fetch = async (url, options) => {
   assert.equal(target.hostname, 'api.telegram.org');
   if (target.pathname.endsWith('/sendPhoto')) {
     photos++;
+    const plainCaption = options.body.get('caption');
+    const [name] = JSON.parse(options.body.get('caption_entities'));
+    assert.equal(name.type, 'code');
+    assert.equal(plainCaption.slice(name.offset, name.offset + name.length),
+      plainCaption.split('\n').find(line => line.startsWith('📝 ')).slice('📝 '.length));
     if (mode === 'quantity') {
       const caption = options.body.get('caption');
       assert.match(caption, /عرض كمية/);

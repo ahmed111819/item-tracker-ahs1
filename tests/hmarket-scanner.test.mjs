@@ -84,6 +84,18 @@ test('uses tested product link forms for hyphenated and slash-separated SKUs', (
   assert.match(link('FCC/570703'), /\/FCC%2F570703$/);
 });
 
+test('formats only the complete product name as Telegram code', () => {
+  const name = 'خبز يومي 🍞 & حليب 1 لتر';
+  const alert = { product: { ...product(400), name }, strong: true, drop: 25, previous: 600 };
+  const { caption, captionEntities } = formatAlert(alert, catalog);
+  assert.equal(captionEntities.length, 1);
+  const [{ type, offset, length }] = captionEntities;
+  assert.equal(type, 'code');
+  assert.equal(caption.slice(offset, offset + length), name);
+  assert.match(caption.slice(0, offset), /📝 $/);
+  assert.match(caption.slice(offset + length), /^\n💰 /);
+});
+
 const telegramEnv = { HMARKET_TELEGRAM_CHAT_ID: '-10012345', HMARKET_TELEGRAM_TOPIC_ID: '43025' };
 const press = (state, action, price = 1000, topic = 43025, prefix = 'hm') => applyProductButton(state, {
   id: 'button', data: `${prefix}:${action}:SKU01:${price}`,
