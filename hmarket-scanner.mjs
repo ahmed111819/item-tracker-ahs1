@@ -102,7 +102,7 @@ export async function scanCatalog(catalog, { request = get, pace = 275, limit, o
       }
       if (seen.size <= before || seen.size >= total) throw new Error(`Pagination stalled in section ${id}`);
     }
-    onProgress?.(index + 1, sections.length, products.size);
+    await onProgress?.(index + 1, sections.length, products.size);
   }
   if (!products.size) throw new Error('The scan did not return any priced products');
   return products;
@@ -114,27 +114,33 @@ export function reconcile(state, catalog, products) {
   const old = state.vendors[catalog.vendor] ?? { prices: {}, pending: {} };
   const prices = { ...old.prices };
   const pending = {};
+  const blocks = { ...state.blocks };
   for (const [sku, product] of products) {
     const previous = old.prices[sku];
     const strong = product.original !== null && product.price * 2 < product.original;
+    prices[sku] = { price: product.price, strong };
+    const block = Object.hasOwn(blocks, sku) ? blocks[sku] : null;
+    if (block && product.price * 100 > block.price * 95) continue;
+    if (block) delete blocks[sku];
     const isDrop = previous && product.price * 4 <= previous.price * 3;
     const isNewStrong = strong && (!previous?.strong || product.price < previous.price);
     const queued = old.pending[sku];
     const keepQueued = queued?.product.price === product.price && (queued.drop !== null || strong);
-    if (keepQueued || isDrop || isNewStrong) {
+    const released = block ?? (queued?.released && product.price * 100 <= queued.released.price * 95 ? queued.released : null);
+    if (keepQueued || isDrop || isNewStrong || released) {
       pending[sku] = {
         product,
         strong,
         drop: isDrop ? discount(product.price, previous.price) : (keepQueued ? queued.drop : null),
         previous: isDrop ? previous.price : (keepQueued ? queued.previous : null),
+        ...(released ? { released } : {}),
       };
     }
-    prices[sku] = { price: product.price, strong };
   }
-  return { version: 1, vendors: { ...state.vendors, [catalog.vendor]: { prices, pending } } };
+  return { ...state, blocks, vendors: { ...state.vendors, [catalog.vendor]: { prices, pending } } };
 }
 
-export function formatAlert({ product, strong, drop, previous }, catalog) {
+export function formatAlert({ product, strong, drop, previous, released }, catalog) {
   const money = value => `${(value / 100).toFixed(2)} SAR`;
   const slug = product.name.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '');
   const productPath = product.sku.includes('-') ? `${slug}-${product.sku}` : product.sku;
@@ -144,6 +150,7 @@ export function formatAlert({ product, strong, drop, previous }, catalog) {
     caption: [
       ...(strong ? ['🔥 خصم قوي في هنقرماركت'] : []),
       ...(drop !== null ? ['📉 انخفاض في السعر'] : []),
+      ...(released ? ['🔔 رجع التنبيه بعد تحسن السعر'] : []),
       `📍 الفرع: ${[catalog.city, catalog.district].filter(Boolean).join('، ')}`,
       '', `📝 ${product.name}`, `💰 السعر الحالي: ${money(product.price)}`,
       ...(product.original > product.price ? [
@@ -154,14 +161,106 @@ export function formatAlert({ product, strong, drop, previous }, catalog) {
         `🏷️ آخر سعر رصده البوت: ${money(previous)}`,
         `📉 الانخفاض منذ آخر رصد: ${drop.toFixed(2)}%`,
       ] : []),
+      ...(released ? [`🔓 سعر الحجب: ${money(released.price)}`] : []),
       '', `🔗 ${link}`,
     ].join('\n'),
   };
 }
 
+export function productKeyboard(sku, price, state = 'open') {
+  const button = (text, action, style) => ({
+    text, callback_data: `hm:${action}:${sku}:${price}`, ...(style ? { style } : {}),
+  });
+  const row = state === 'edit'
+    ? [button('✅ فك الحجب', 'unblock'), button('↩️ رجوع', 'back')]
+    : state === 'blocked'
+      ? [button('⏸ محجوب', 'noop'), button('⚙️ تعديل', 'edit')]
+      : [button('⏳ حجب مؤقت', 'block', 'danger')];
+  return { inline_keyboard: [row] };
+}
+
+export function applyProductButton(state, callback, env) {
+  const message = callback.message;
+  const [prefix, action, sku, value, extra] = String(callback.data ?? '').split(':');
+  const price = Number(value);
+  if (!callback.id || String(message?.chat?.id) !== env.HMARKET_TELEGRAM_CHAT_ID ||
+      (env.HMARKET_TELEGRAM_TOPIC_ID && String(message.message_thread_id) !== env.HMARKET_TELEGRAM_TOPIC_ID) ||
+      !Number.isSafeInteger(message.message_id) || prefix !== 'hm' || extra !== undefined ||
+      typeof sku !== 'string' || !safeSku.test(sku) || !Number.isSafeInteger(price) || price <= 0 ||
+      !['block', 'noop', 'edit', 'unblock', 'back'].includes(action)) return null;
+  state.blocks ??= {};
+  const block = Object.hasOwn(state.blocks, sku) ? state.blocks[sku] : null;
+  let mode = block ? 'blocked' : 'open';
+  let note = 'تم تحديث زر الحجب.';
+  if (action === 'block') {
+    if (!block) state.blocks[sku] = { price, messageId: message.message_id };
+    for (const vendor of Object.values(state.vendors)) delete vendor.pending[sku];
+    mode = 'blocked';
+    const resume = Math.floor(state.blocks[sku].price * 95 / 100);
+    note = `حجب مؤقت. يرجع التنبيه عند ${(resume / 100).toFixed(2)} SAR أو أقل.`;
+  } else if (action === 'edit' && block) {
+    mode = 'edit';
+  } else if (action === 'unblock') {
+    delete state.blocks[sku];
+    mode = 'open';
+    note = block ? 'تم فك الحجب.' : 'المنتج متاح للتنبيه.';
+  } else if (action === 'noop' && block) {
+    note = 'المنتج محجوب مؤقتًا.';
+  }
+  return { note, markup: productKeyboard(sku, price, mode), messageId: message.message_id };
+}
+
+async function telegramApi(method, payload, env) {
+  let response;
+  try {
+    response = await fetch(`https://api.telegram.org/bot${env.HMARKET_TELEGRAM_BOT_TOKEN}/${method}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload), signal: AbortSignal.timeout(20000),
+    });
+  } catch {
+    throw new Error(`Telegram ${method} could not be reached`);
+  }
+  const data = await response.json().catch(() => null);
+  if (response.ok && data?.ok) return data.result;
+  const description = String(data?.description ?? '');
+  if (response.status === 400 && (
+    (method === 'answerCallbackQuery' && /query is too old|query id is invalid/i.test(description)) ||
+    (method === 'editMessageReplyMarkup' && /message is not modified|message to edit not found|message can.t be edited/i.test(description))
+  )) return null;
+  throw new Error(`Telegram ${method} HTTP ${response.status}`);
+}
+
+function editProductKeyboard(env, messageId, markup) {
+  return telegramApi('editMessageReplyMarkup', {
+    chat_id: env.HMARKET_TELEGRAM_CHAT_ID, message_id: messageId, reply_markup: markup,
+  }, env);
+}
+
+async function pollProductButtons(state, path, env, timeout = 0) {
+  const updates = await telegramApi('getUpdates', {
+    offset: state.telegramOffset, timeout, allowed_updates: ['callback_query'],
+  }, env);
+  if (!Array.isArray(updates)) throw new Error('Invalid Telegram update response');
+  for (const update of updates) {
+    if (!Number.isSafeInteger(update.update_id)) throw new Error('Invalid Telegram update ID');
+    const callback = update.callback_query;
+    const change = callback && applyProductButton(state, callback, env);
+    if (change) {
+      try {
+        await telegramApi('answerCallbackQuery', { callback_query_id: callback.id, text: change.note }, env);
+      } catch (error) {
+        console.warn(error.message);
+      }
+      await editProductKeyboard(env, change.messageId, change.markup);
+    }
+    state.telegramOffset = update.update_id + 1;
+    checkpoint(path, state);
+  }
+}
+
 async function sendPhoto(alert, catalog, env) {
   if (!alert.product.image) return false;
-  const { caption, link } = formatAlert(alert, catalog);
+  const { caption } = formatAlert(alert, catalog);
   let photo;
   try {
     const image = await fetch(alert.product.image, { redirect: 'error', signal: AbortSignal.timeout(20000) });
@@ -176,7 +275,7 @@ async function sendPhoto(alert, catalog, env) {
   form.set('photo', photo, 'product.' + (photo.type === 'image/png' ? 'png' : 'jpg'));
   form.set('caption', caption);
   if (env.HMARKET_TELEGRAM_TOPIC_ID) form.set('message_thread_id', env.HMARKET_TELEGRAM_TOPIC_ID);
-  form.set('reply_markup', JSON.stringify({ inline_keyboard: [[{ text: 'افتح المنتج', url: link }]] }));
+  form.set('reply_markup', JSON.stringify(productKeyboard(alert.product.sku, alert.product.price)));
   for (let attempt = 0; attempt < 2; attempt++) {
     let response;
     try {
@@ -213,6 +312,7 @@ function checkpoint(path, state) {
 }
 
 async function main() {
+  const started = Date.now();
   const env = process.env;
   const live = process.argv.includes('--send');
   const path = env.HMARKET_STATE_PATH || 'hmarket-state.json';
@@ -225,19 +325,29 @@ async function main() {
   if (url.origin !== origin || !url.pathname.startsWith('/sa-ar/hmarket/category/')) throw new Error('Invalid catalog URL');
   console.log('Loading HungerStation catalog');
   const catalog = readCatalog(await (await get(url)).text());
-  const state = loadState(path);
+  let state = loadState(path);
+  let nextPoll = 0;
+  async function serviceButtons(force = false, timeout = 0) {
+    if (live && (force || Date.now() >= nextPoll)) {
+      await pollProductButtons(state, path, env, timeout);
+      nextPoll = Date.now() + 5000;
+    }
+  }
+  await serviceButtons(true);
   const totalSections = limit ? Math.min(limit, catalog.sections.length) : catalog.sections.length;
   console.log(`Scanning ${totalSections} catalog sections for ${catalog.city} / ${catalog.district}`);
   const products = await scanCatalog(catalog, {
     limit,
-    onProgress(completed, total, count) {
+    async onProgress(completed, total, count) {
       if (completed === 1 || completed % 25 === 0 || completed === total) {
         console.log(`Scanned ${completed}/${total} sections; ${count} unique priced products so far`);
       }
+      await serviceButtons();
     },
   });
-  const next = reconcile(state, catalog, products);
-  const pending = next.vendors[catalog.vendor].pending;
+  await serviceButtons(true);
+  state = reconcile(state, catalog, products);
+  const pending = state.vendors[catalog.vendor].pending;
   const withPhoto = Object.values(pending).filter(alert => alert.product.image).length;
   console.log(`${catalog.city} / ${catalog.district}: ${totalSections} sections, ${products.size} products, ${Object.keys(pending).length} alerts, ${withPhoto} with photos`);
   if (!live) {
@@ -247,23 +357,41 @@ async function main() {
     return;
   }
   console.log('Saving recorded prices and pending alerts');
-  checkpoint(path, next);
+  checkpoint(path, state);
   const scheduledAlerts = Math.min(withPhoto, 120);
   if (scheduledAlerts) console.log(`Starting Telegram delivery for up to ${scheduledAlerts} photo alerts`);
   let sent = 0;
-  for (const [sku, alert] of Object.entries(pending)) {
+  for (const sku of Object.keys(pending)) {
     if (sent >= 120) break;
+    await serviceButtons();
+    const alert = pending[sku];
+    if (!alert) continue;
     if (!(await sendPhoto(alert, catalog, env))) {
       console.warn(`Waiting for product photo: ${sku}`);
       continue;
     }
     delete pending[sku];
-    checkpoint(path, next);
+    checkpoint(path, state);
     sent++;
     if (sent === 1 || sent % 10 === 0) console.log(`Sent ${sent}/${scheduledAlerts} Telegram photo alerts`);
+    if (alert.released?.messageId) {
+      try {
+        await editProductKeyboard(env, alert.released.messageId, productKeyboard(sku, alert.released.price));
+      } catch (error) {
+        console.warn(error.message);
+      }
+    }
     await sleep(3200);
   }
   console.log(`Sent ${sent} Telegram photo alerts; ${Object.keys(pending).length} pending`);
+  const buttonWindow = Number(env.HMARKET_CALLBACK_WINDOW_SECONDS || 0);
+  const deadline = started + buttonWindow * 1000;
+  if (Date.now() < deadline) console.log('Listening for Telegram product buttons between scans');
+  while (Date.now() + 1000 < deadline) {
+    const timeout = Math.min(5, Math.floor((deadline - Date.now()) / 1000));
+    await serviceButtons(true, timeout);
+    await sleep(1000);
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
