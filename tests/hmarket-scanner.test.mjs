@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { applyProductButton, formatAlert, productFrom, productKeyboard, readCatalog, reconcile, scanCatalog } from '../hmarket-scanner.mjs';
 
 const catalog = { vendor: 'store-1', district: 'الربوة', city: 'الرياض', darkstore: 'true', sections: ['a', 'b'] };
@@ -141,4 +146,56 @@ test('keeps separate prices and block buttons for the same SKU in both stores', 
   assert.equal(state.storeBlocks.othaim.SKU01.price, 600);
   assert.equal(state.storeBlocks.hmarket.SKU01.price, 1000);
   assert.deepEqual(state.vendors[othaim.vendor].pending, {});
+});
+
+function runRateLimitTest(mode) {
+  const dir = mkdtempSync(join(tmpdir(), 'hmarket-rates-'));
+  const statePath = join(dir, 'state.json');
+  const logPath = join(dir, 'events.txt');
+  try {
+    const fixture = new URL('fixtures/hmarket-rate-limit.mjs', import.meta.url).href;
+    const scanner = fileURLToPath(new URL('../hmarket-scanner.mjs', import.meta.url));
+    const result = spawnSync(process.execPath, ['--import', fixture, scanner, '--send'], {
+      timeout: 20000,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        HMARKET_STATE_PATH: statePath,
+        HMARKET_CHECKPOINT_SCRIPT: '',
+        HMARKET_SAMPLE_SECTIONS: '',
+        HMARKET_CATEGORY_URL: '',
+        HMARKET_TELEGRAM_BOT_TOKEN: 'test-token',
+        HMARKET_TELEGRAM_CHAT_ID: '-100123456',
+        HMARKET_TELEGRAM_TOPIC_ID: '43025',
+        SCANNER_EVENTS: logPath,
+        SCANNER_RATE_TEST: mode,
+      },
+    });
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+    return {
+      state: JSON.parse(readFileSync(statePath, 'utf8')),
+      events: readFileSync(logPath, 'utf8').trim().split('\n'),
+    };
+  } finally {
+    for (const file of [statePath, logPath]) {
+      try { unlinkSync(file); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    rmdirSync(dir);
+  }
+}
+
+test('a button edit waiting on 429 does not block the scan or the next photo', () => {
+  const { state, events } = runRateLimitTest('short');
+  assert.deepEqual(events.slice(0, 4), ['edit-429', 'catalog-market', 'catalog-othaim', 'send-429']);
+  assert.deepEqual(events.slice(4).sort(), ['edit-ok', 'send-ok']);
+  assert.equal(state.telegramOffset, 2);
+  assert.equal(state.storeBlocks.hmarket.SKU01.price, 350);
+  assert.deepEqual(state.vendors.market.pending, {});
+});
+
+test('a long Telegram 429 leaves photos queued for the following run', () => {
+  const { state, events } = runRateLimitTest('long');
+  assert.deepEqual(events, ['catalog-market', 'catalog-othaim', 'send-429']);
+  assert.ok(state.telegramSendRetryAt > Date.now());
+  assert.deepEqual(Object.keys(state.vendors.market.pending), ['SKU01', 'SKU02']);
 });

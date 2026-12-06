@@ -239,18 +239,44 @@ export function applyProductButton(state, callback, env) {
   return { note, markup: productKeyboard(sku, price, mode, store), messageId: message.message_id };
 }
 
-async function telegramApi(method, payload, env) {
+class TelegramRateLimit extends Error {
+  constructor(method, retryAfter) {
+    const seconds = Number.isSafeInteger(retryAfter) && retryAfter >= 0 ? retryAfter : 10;
+    super(`Telegram ${method} HTTP 429; retry after ${seconds}s`);
+    this.retryAt = Date.now() + (seconds + 1) * 1000;
+  }
+}
+
+async function retryTelegram(request, signal) {
+  try {
+    return await request();
+  } catch (error) {
+    if (!(error instanceof TelegramRateLimit)) throw error;
+    const delay = Math.max(0, error.retryAt - Date.now());
+    if (delay > 61000) throw error;
+    console.warn(error.message);
+    await sleep(delay, undefined, { signal });
+    return request();
+  }
+}
+
+async function telegramApi(method, payload, env, signal) {
+  const multipart = payload instanceof FormData;
+  const requestTimeout = AbortSignal.timeout(method === 'sendPhoto' ? 25000 : 20000);
   let response;
   try {
     response = await fetch(`https://api.telegram.org/bot${env.HMARKET_TELEGRAM_BOT_TOKEN}/${method}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload), signal: AbortSignal.timeout(20000),
+      method: 'POST',
+      ...(multipart ? {} : { headers: { 'Content-Type': 'application/json' } }),
+      body: multipart ? payload : JSON.stringify(payload),
+      signal: signal ? AbortSignal.any([signal, requestTimeout]) : requestTimeout,
     });
   } catch {
     throw new Error(`Telegram ${method} could not be reached`);
   }
   const data = await response.json().catch(() => null);
   if (response.ok && data?.ok) return data.result;
+  if (response.status === 429) throw new TelegramRateLimit(method, data?.parameters?.retry_after);
   const description = String(data?.description ?? '');
   if (response.status === 400 && (
     (method === 'answerCallbackQuery' && /query is too old|query id is invalid/i.test(description)) ||
@@ -259,35 +285,88 @@ async function telegramApi(method, payload, env) {
   throw new Error(`Telegram ${method} HTTP ${response.status}`);
 }
 
-function editProductKeyboard(env, messageId, markup) {
+function editProductKeyboard(env, messageId, markup, signal) {
   return telegramApi('editMessageReplyMarkup', {
     chat_id: env.HMARKET_TELEGRAM_CHAT_ID, message_id: messageId, reply_markup: markup,
-  }, env);
+  }, env, signal);
 }
 
-async function pollProductButtons(state, path, env, timeout = 0) {
-  const updates = await telegramApi('getUpdates', {
-    offset: state.telegramOffset, timeout, allowed_updates: ['callback_query'],
-  }, env);
+async function pollProductButtons(currentState, path, env, signal) {
+  const updates = await retryTelegram(() => telegramApi('getUpdates', {
+    offset: currentState().telegramOffset, timeout: 5, allowed_updates: ['callback_query'],
+  }, env, signal), signal);
   if (!Array.isArray(updates)) throw new Error('Invalid Telegram update response');
   for (const update of updates) {
+    if (signal.aborted) return;
     if (!Number.isSafeInteger(update.update_id)) throw new Error('Invalid Telegram update ID');
     const callback = update.callback_query;
-    const change = callback && applyProductButton(state, callback, env);
+    const change = callback && applyProductButton(currentState(), callback, env);
     if (change) {
+      checkpoint(path, currentState());
       try {
-        await telegramApi('answerCallbackQuery', { callback_query_id: callback.id, text: change.note }, env);
+        await retryTelegram(() => telegramApi('answerCallbackQuery', {
+          callback_query_id: callback.id, text: change.note,
+        }, env, signal), signal);
       } catch (error) {
+        if (error instanceof TelegramRateLimit || signal.aborted) throw error;
         console.warn(error.message);
       }
-      await editProductKeyboard(env, change.messageId, change.markup);
+      await retryTelegram(() => editProductKeyboard(env, change.messageId, change.markup, signal), signal);
     }
+    const state = currentState();
+    const previous = state.telegramOffset;
     state.telegramOffset = update.update_id + 1;
-    checkpoint(path, state);
+    try {
+      checkpoint(path, state);
+    } catch (error) {
+      state.telegramOffset = previous;
+      throw error;
+    }
   }
 }
 
-async function sendPhoto(alert, catalog, env) {
+async function runButtonWorker(currentState, path, env, signal) {
+  while (!signal.aborted) {
+    try {
+      const cooldown = Math.max(0, (currentState().telegramButtonRetryAt ?? 0) - Date.now());
+      if (cooldown) {
+        await sleep(Math.min(cooldown, 60000), undefined, { signal });
+        continue;
+      }
+      await pollProductButtons(currentState, path, env, signal);
+      const edit = currentState().telegramKeyboardEdits?.[0];
+      if (edit && !signal.aborted) {
+        const store = stores.find(item => item.key === edit.store);
+        const markup = productKeyboard(edit.sku, edit.price, 'open', store);
+        await retryTelegram(() => editProductKeyboard(env, edit.messageId, markup, signal), signal);
+        const state = currentState();
+        state.telegramKeyboardEdits.shift();
+        try {
+          checkpoint(path, state);
+        } catch (error) {
+          state.telegramKeyboardEdits.unshift(edit);
+          throw error;
+        }
+      }
+      await sleep(1000, undefined, { signal });
+    } catch (error) {
+      if (signal.aborted) return;
+      console.warn(`Telegram button worker: ${error.message}`);
+      if (error instanceof TelegramRateLimit) {
+        const state = currentState();
+        state.telegramButtonRetryAt = error.retryAt;
+        try {
+          checkpoint(path, state);
+        } catch (saveError) {
+          console.warn(`Telegram button worker: ${saveError.message}`);
+        }
+      }
+      await sleep(5000, undefined, { signal }).catch(() => {});
+    }
+  }
+}
+
+async function sendPhoto(alert, catalog, env, canSend) {
   if (!alert.product.image) return false;
   const { caption } = formatAlert(alert, catalog);
   let photo;
@@ -305,23 +384,12 @@ async function sendPhoto(alert, catalog, env) {
   form.set('caption', caption);
   if (env.HMARKET_TELEGRAM_TOPIC_ID) form.set('message_thread_id', env.HMARKET_TELEGRAM_TOPIC_ID);
   form.set('reply_markup', JSON.stringify(productKeyboard(alert.product.sku, alert.product.price, 'open', catalog.store)));
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let response;
-    try {
-      response = await fetch(`https://api.telegram.org/bot${env.HMARKET_TELEGRAM_BOT_TOKEN}/sendPhoto`, {
-        method: 'POST', body: form, signal: AbortSignal.timeout(25000),
-      });
-    } catch {
-      throw new Error('Telegram response could not be confirmed');
-    }
-    const result = await response.json().catch(() => null);
-    if (response.ok && result?.ok && result.result?.message_id) return true;
-    if (response.status === 429 && attempt === 0 && result?.parameters?.retry_after <= 60) {
-      await sleep(1000 * (result.parameters.retry_after + 1));
-      continue;
-    }
-    throw new Error(`Telegram sendPhoto HTTP ${response.status}`);
-  }
+  return retryTelegram(async () => {
+    if (!canSend()) return null;
+    const result = await telegramApi('sendPhoto', form, env);
+    if (!result?.message_id) throw new Error('Telegram photo delivery could not be confirmed');
+    return true;
+  });
 }
 
 function loadState(path) {
@@ -350,25 +418,26 @@ async function main() {
   if (live && (!env.HMARKET_TELEGRAM_BOT_TOKEN || !env.HMARKET_TELEGRAM_CHAT_ID)) {
     throw new Error('Configure HMARKET Telegram secrets before enabling delivery');
   }
-  let state = loadState(path);
-  let nextPoll = 0;
-  async function serviceButtons(force = false, timeout = 0) {
-    if (live && (force || Date.now() >= nextPoll)) {
-      await pollProductButtons(state, path, env, timeout);
-      nextPoll = Date.now() + 5000;
+  const session = { state: loadState(path) };
+  const controller = new AbortController();
+  if (live && !buttonsOnly) console.log('Telegram button worker started alongside scanning and delivery');
+  const worker = live ? runButtonWorker(() => session.state, path, env, controller.signal) : null;
+  try {
+    if (buttonsOnly) {
+      const deadline = Number(env.HMARKET_CALLBACK_DEADLINE) * 1000;
+      if (!Number.isSafeInteger(deadline) || deadline <= 0) throw new Error('Invalid Telegram listener deadline');
+      console.log('Listening for Telegram product buttons until the next scan');
+      await sleep(Math.max(0, deadline - Date.now()));
+    } else {
+      await runScans(session, path, env, live, limit);
     }
+  } finally {
+    controller.abort();
+    await worker;
   }
-  if (buttonsOnly) {
-    const deadline = Number(env.HMARKET_CALLBACK_DEADLINE) * 1000;
-    if (!Number.isSafeInteger(deadline) || deadline <= 0) throw new Error('Invalid Telegram listener deadline');
-    console.log('Listening for Telegram product buttons until the next scan');
-    while (Date.now() + 1000 < deadline) {
-      const timeout = Math.min(5, Math.floor((deadline - Date.now()) / 1000));
-      await serviceButtons(true, timeout);
-      await sleep(1000);
-    }
-    return;
-  }
+}
+
+async function runScans(session, path, env, live, limit) {
   const scanned = [];
   for (const store of stores) {
     try {
@@ -379,25 +448,22 @@ async function main() {
       }
       console.log(`Loading ${store.name} catalog`);
       const catalog = readCatalog(await (await get(url)).text(), store);
-      await serviceButtons(true);
       const totalSections = limit ? Math.min(limit, catalog.sections.length) : catalog.sections.length;
       console.log(`Scanning ${totalSections} sections for ${store.name} / ${catalog.city} / ${catalog.district}`);
       const products = await scanCatalog(catalog, {
         limit,
-        async onProgress(completed, total, count) {
+        onProgress(completed, total, count) {
           if (completed === 1 || completed % 25 === 0 || completed === total) {
             console.log(`${store.name}: scanned ${completed}/${total} sections; ${count} unique priced products so far`);
           }
-          await serviceButtons();
         },
       });
-      await serviceButtons(true);
-      state = reconcile(state, catalog, products);
-      const pending = state.vendors[catalog.vendor].pending;
+      session.state = reconcile(session.state, catalog, products);
+      const pending = session.state.vendors[catalog.vendor].pending;
       const withPhoto = Object.values(pending).filter(alert => alert.product.image).length;
       console.log(`${store.name} / ${catalog.city} / ${catalog.district}: ${totalSections} sections, ${products.size} products, ${Object.keys(pending).length} alerts, ${withPhoto} with photos`);
       if (live) {
-        checkpoint(path, state);
+        checkpoint(path, session.state);
         scanned.push(catalog);
       } else {
         for (const alert of Object.values(pending).slice(0, 3)) {
@@ -409,35 +475,48 @@ async function main() {
       process.exitCode = 1;
     }
   }
+  if ((session.state.telegramSendRetryAt ?? 0) > Date.now()) {
+    console.log('Telegram delivery is paused until its saved retry time; alerts remain queued');
+    return;
+  }
   let remaining = 120;
   for (const catalog of scanned) {
     const store = catalog.store;
-    const pending = state.vendors[catalog.vendor].pending;
+    const pending = session.state.vendors[catalog.vendor].pending;
     const scheduled = Math.min(Object.values(pending).filter(alert => alert.product.image).length, remaining);
     if (scheduled) console.log(`${store.name}: starting Telegram delivery for up to ${scheduled} photo alerts`);
     let sent = 0;
     for (const sku of Object.keys(pending)) {
       if (!remaining) break;
-      await serviceButtons();
       const alert = pending[sku];
       if (!alert) continue;
-      if (!(await sendPhoto(alert, catalog, env))) {
+      let result;
+      try {
+        result = await sendPhoto(alert, catalog, env, () => pending[sku] === alert);
+      } catch (error) {
+        if (!(error instanceof TelegramRateLimit)) throw error;
+        session.state.telegramSendRetryAt = error.retryAt;
+        checkpoint(path, session.state);
+        console.warn(`${error.message}; unsent alerts remain queued`);
+        return;
+      }
+      if (result === null) continue;
+      if (!result) {
         console.warn(`${store.name}: waiting for product photo: ${sku}`);
         continue;
       }
       delete pending[sku];
-      checkpoint(path, state);
+      if (alert.released?.messageId) {
+        session.state.telegramKeyboardEdits ??= [];
+        session.state.telegramKeyboardEdits.push({
+          messageId: alert.released.messageId, sku, price: alert.released.price, store: store.key,
+        });
+      }
+      checkpoint(path, session.state);
       sent++;
       remaining--;
       if (sent === 1 || sent % 10 === 0) console.log(`${store.name}: sent ${sent}/${scheduled} Telegram photo alerts`);
-      if (alert.released?.messageId) {
-        try {
-          await editProductKeyboard(env, alert.released.messageId, productKeyboard(sku, alert.released.price, 'open', store));
-        } catch (error) {
-          console.warn(error.message);
-        }
-      }
-      await sleep(3200);
+      await sleep(4500);
     }
     console.log(`${store.name}: sent ${sent} Telegram photo alerts; ${Object.keys(pending).length} pending`);
   }
