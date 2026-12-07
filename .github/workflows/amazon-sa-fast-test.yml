@@ -182,8 +182,10 @@ jobs:
 
           python -u experiments/amazon-fast/run_fast_scanner.py experiments/amazon-fast/scanner_amazon_sa_bot1.py fast-test-bot1 &
           bot1_pid=$!
+          sleep 5
           python -u experiments/amazon-fast/run_fast_scanner.py experiments/amazon-fast/scanner_amazon_sa_bot2.py fast-test-bot2 &
           bot2_pid=$!
+          sleep 5
           python -u experiments/amazon-fast/run_fast_scanner.py experiments/amazon-fast/scanner_amazon_sa_bot3.py fast-test-bot3 &
           bot3_pid=$!
 
