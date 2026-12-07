@@ -28,6 +28,27 @@ test('a 25% drop uses the immediately preceding price and triggers without a sto
   assert.match(formatAlert(alert, catalog).link, /\/product\/SKU01$/);
 });
 
+test('does not alert when a discount returns after a one-scan price increase', () => {
+  const state = scan(empty, product(600));
+  const baseline = state.vendors[catalog.vendor].prices;
+  const higherPrice = new Map([['SKU01', product(1000)]]);
+  let raised = reconcile(state, catalog, higherPrice, { baseline, keepUnseen: true });
+  raised = reconcile(raised, catalog, higherPrice, { baseline, keepUnseen: true });
+  assert.deepEqual(scan(raised, product(600)).vendors[catalog.vendor].pending, {});
+  const genuineDrop = scan(raised, product(450)).vendors[catalog.vendor].pending.SKU01;
+  assert.equal(genuineDrop.previous, 600);
+  assert.equal(genuineDrop.drop, 25);
+});
+
+test('uses a price increase as the drop reference when seen in two scans', () => {
+  let state = scan(empty, product(600));
+  state = scan(state, product(1000));
+  state = scan(state, product(1000));
+  const alert = scan(state, product(600)).vendors[catalog.vendor].pending.SKU01;
+  assert.equal(alert.previous, 1000);
+  assert.equal(alert.drop, 40);
+});
+
 test('store discount is strictly above 70% and stable prices do not send again', () => {
   let state = scan(empty, product(240));
   assert.equal(Object.keys(state.vendors[catalog.vendor].pending).length, 0);
