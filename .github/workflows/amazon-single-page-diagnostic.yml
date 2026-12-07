@@ -50,8 +50,8 @@ jobs:
               )
 
 
-          def direct_get():
-              r = requests.get(TARGET, timeout=(10, 25), allow_redirects=False)
+          def direct_get(url):
+              r = requests.get(url, timeout=(10, 25), allow_redirects=False)
               dom = LexborHTMLParser(r.content)
               title = dom.css_first("title")
               found = [
@@ -72,8 +72,10 @@ jobs:
               record("direct GET", response, cards=len(found),
                      cache=r.headers.get("X-Cache"), pop=r.headers.get("X-Amz-Cf-Pop"),
                      size=len(r.content))
-              print(f"RESULT direct GET priced cards={prices}")
-              return response
+              selected = dom.css_first(".s-pagination-selected")
+              current = selected.text(strip=True) if selected else None
+              print(f"RESULT direct GET selected_page={current!r}; priced_cards={prices}")
+              return response, {node.attributes["data-asin"] for node in found}
 
 
           async def browser_fetch():
@@ -104,19 +106,33 @@ jobs:
                       record("browser fetch", snapshot, cards=len(valid),
                              cache=headers.get("x-cache"), pop=headers.get("x-amz-cf-pop"))
                       print(f"RESULT browser fetch priced cards={sum(bool(card['price_text']) for card in valid)}")
+                      if snapshot["status"] == 200:
+                          raw = await network_response.body()
+                          dom = LexborHTMLParser(raw)
+                          raw_count = sum(
+                              bool(node.attributes["data-asin"]) and node.css_first("h2") is not None
+                              for node in dom.css(CARDS)
+                          )
+                          print(f"RESULT browser raw HTML: body_bytes={len(raw)}; Lexbor cards={raw_count}")
+                      return snapshot
                   finally:
                       await browser.close()
 
 
           async def main():
-              r = await asyncio.to_thread(direct_get)
+              r, first_asins = await asyncio.to_thread(direct_get, TARGET)
               if is_access_denied(r) or r["status"] == 429 or r["retry_after"]:
                   print("RESULT Browser comparison skipped to respect the access response.")
                   return
               if 300 <= r["status"] < 400 and urlsplit(r["url"]).path.startswith("/ap/signin"):
                   return
               await asyncio.sleep(5)
-              await browser_fetch()
+              fetched = await browser_fetch()
+              if r["status"] == 200 and first_asins and fetched and fetched["status"] == 200:
+                  if not is_access_denied(fetched) and not fetched["retry_after"]:
+                      await asyncio.sleep(5)
+                      _, second_asins = await asyncio.to_thread(direct_get, TARGET + "&page=2")
+                      print(f"RESULT direct GET page 2: new_asins={len(second_asins - first_asins)}")
 
 
           asyncio.run(main())
