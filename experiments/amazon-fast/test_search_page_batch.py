@@ -29,7 +29,7 @@ from search_retry_rounds import (
     ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY, MAX_SEARCH_ATTEMPTS, SERVICE_PAUSED, AccessDenials,
     is_amazon_apology, mark_scan_phase, retry_deadline, retry_unfinished_searches, wait_for_first_passes,
 )
-from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
+from search_page_batch import PageRequestPacer, ProductPagePool, SearchTiming, confirms_no_results, page_tasks
 
 
 HERE = Path(__file__).parent
@@ -202,6 +202,29 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(processed, attempts)
         self.assertEqual(states[BASE_URL]["end_reason"], "MAX_PAGES_SAFETY_CAP")
 
+    async def test_page_attempts_share_random_start_spacing(self):
+        clock = 100.0
+        starts = []
+
+        async def advance(seconds):
+            nonlocal clock
+            clock += seconds
+
+        async def request(pacer):
+            await pacer.wait()
+            starts.append(clock)
+
+        with (
+            patch("search_page_batch.monotonic", side_effect=lambda: clock),
+            patch("search_page_batch.asyncio.sleep", side_effect=advance),
+            patch("search_page_batch.uniform", side_effect=[1, 3, 1.5, 2]) as sample,
+        ):
+            pacer = PageRequestPacer()
+            await asyncio.gather(*(request(pacer) for _ in range(4)))
+
+        self.assertEqual(starts, [100, 101, 104, 105.5])
+        self.assertEqual([call.args for call in sample.call_args_list], [(1, 3)] * 4)
+
     async def test_retry_wait_releases_the_shared_fetch_slot(self):
         for bot in (1, 2, 3):
             retry_wait = asyncio.Event()
@@ -233,7 +256,7 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
             timing = SearchTiming()
             namespace = dict(
                 asyncio=SimpleNamespace(sleep=pause), time=SimpleNamespace(monotonic=monotonic),
-                nullcontext=nullcontext, PAGE_SEMAPHORE=asyncio.Semaphore(1), AMAZON_ACCESS=AccessDenials(),
+                nullcontext=nullcontext, PAGE_SEMAPHORE=asyncio.Semaphore(1), PAGE_PACER=None, AMAZON_ACCESS=AccessDenials(),
                 MAX_ATTEMPTS_PER_PAGE=2, RETRY_DELAYS_SECONDS=[30],
                 fetch_search_page=fetch, confirms_no_results=confirms_no_results,
                 is_amazon_apology=is_amazon_apology, AMAZON_APOLOGY=AMAZON_APOLOGY,
@@ -564,7 +587,7 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
             func = next(node for node in source.body if getattr(node, "name", None) == "_scan_one_page")
             namespace = dict(
                 time=SimpleNamespace(monotonic=monotonic), nullcontext=nullcontext,
-                PAGE_SEMAPHORE=asyncio.Semaphore(1), AMAZON_ACCESS=AccessDenials(),
+                PAGE_SEMAPHORE=asyncio.Semaphore(1), PAGE_PACER=None, AMAZON_ACCESS=AccessDenials(),
                 ACCESS_DENIED=ACCESS_DENIED, ACCESS_PAUSED=ACCESS_PAUSED, SERVICE_PAUSED=SERVICE_PAUSED,
                 MAX_ATTEMPTS_PER_PAGE=4,
                 fetch_search_page=fetch, print=lambda *a, **k: None,
