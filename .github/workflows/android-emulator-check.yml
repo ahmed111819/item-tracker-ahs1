@@ -20,9 +20,14 @@ jobs:
         run: |
           test -c /dev/kvm
           sudo chown "$(id -un)" /dev/kvm
-          sdkmanager --install "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64"
-          avdmanager create avd --force --name keeta-check \
+          sdk_manager="$(find -L "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          test -x "$sdk_manager"
+          tools_bin="$(dirname "$sdk_manager")"
+          "$sdk_manager" --sdk_root="$ANDROID_HOME" --install \
+            "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64"
+          "$tools_bin/avdmanager" create avd --force --name keeta-check \
             --package "system-images;android-35;google_apis;x86_64" <<<'no'
+          echo "$ANDROID_HOME/platform-tools" >>"$GITHUB_PATH"
 
       - name: Boot Android and check ARM64 app support
         shell: bash
