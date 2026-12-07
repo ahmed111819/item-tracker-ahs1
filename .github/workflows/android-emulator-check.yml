@@ -25,8 +25,13 @@ jobs:
           tools_bin="$(dirname "$sdk_manager")"
           "$sdk_manager" --sdk_root="$ANDROID_HOME" --install \
             "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/keeta-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           "$tools_bin/avdmanager" create avd --force --name keeta-check \
-            --package "system-images;android-35;google_apis;x86_64" <<<'no'
+            --package "system-images;android-35;google_apis;x86_64" \
+            --path "$ANDROID_AVD_HOME/keeta-check.avd" <<<'no'
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx keeta-check
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >>"$GITHUB_ENV"
           echo "$ANDROID_HOME/platform-tools" >>"$GITHUB_PATH"
 
       - name: Boot Android and check ARM64 app support
@@ -40,12 +45,11 @@ jobs:
           emulator_pid=$!
           trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
 
-          if ! timeout 180 adb wait-for-device; then
-            tail -n 80 "$log"
-            exit 1
-          fi
-
           for attempt in {1..90}; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              tail -n 80 "$log"
+              exit 1
+            fi
             booted="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
             if [[ "$booted" == 1 ]]; then
               break
@@ -70,4 +74,4 @@ jobs:
             else
               echo "- Image does not advertise ARM64 support for the Keeta APK split"
             fi
-          } >>"$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
