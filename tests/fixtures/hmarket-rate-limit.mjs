@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 
 const mode = process.env.SCANNER_RATE_TEST;
 const exerciseButtons = mode === 'short';
 const exercisePriority = mode === 'priority';
 const exerciseFallback = mode === 'photo-missing' || mode === 'photo-rejected';
+const exerciseBulk = mode === 'bulk' || mode === 'bulk-below';
+const bulkSections = mode === 'bulk' ? ['early', 'near', 'threshold', 'after'] : ['early', 'near'];
 const log = event => appendFileSync(process.env.SCANNER_EVENTS, event + '\n');
 let allowCatalog;
 let allowEdit;
@@ -25,7 +27,8 @@ globalThis.fetch = async (url, options) => {
       vendor: { externalId: vendor, isDarkstore: market },
       city: { name: { ar: 'الرياض' } },
       district: { name: { ar: { market: 'الربوة', othaim: 'أم سليم', panda: 'المعذر الشمالي' }[vendor] } },
-      categories: exercisePriority && market ? [{ id: 'early' }, { id: 'later' }] : [{ id: 'section' }],
+      categories: exerciseBulk && vendor === 'othaim' ? bulkSections.map(id => ({ id })) :
+        exercisePriority && market ? [{ id: 'early' }, { id: 'later' }] : [{ id: 'section' }],
     };
     log(`catalog-${vendor}`);
     return new Response('<script id="__NEXT_DATA__">' + JSON.stringify({ props: { pageProps: props } }) + '</script>');
@@ -34,6 +37,31 @@ globalThis.fetch = async (url, options) => {
     const vendor = target.searchParams.get('vendorId');
     const market = vendor === 'market';
     assert.equal(target.searchParams.get('isDarkstore'), String(market));
+    if (exerciseBulk) {
+      const section = target.searchParams.get('categoryId');
+      const page = Number(target.searchParams.get('page'));
+      let totalCount = 1;
+      let skus = [vendor === 'panda' ? 'PANDA01' : 'EARLY'];
+      if (vendor === 'othaim' && section === 'near') {
+        await firstPhoto;
+        totalCount = 699;
+        const first = (page - 1) * 100;
+        skus = Array.from({ length: Math.min(100, totalCount - first) }, (_, index) =>
+          first + index ? `BULK${first + index}` : 'EARLY');
+      } else if (vendor === 'othaim' && section === 'threshold') {
+        const saved = JSON.parse(readFileSync(process.env.HMARKET_STATE_PATH, 'utf8'));
+        assert.equal(saved.bulkAlertWarnings, undefined);
+        skus = ['THRESHOLD'];
+        log('threshold-section-read');
+      } else if (vendor === 'othaim' && section === 'after') {
+        skus = ['AFTER'];
+      }
+      const items = skus.map(sku => ({
+        sku, name: sku, price: 2, originalPrice: market ? 2 : 10,
+        images: [{ url: 'https://hungerstation.dhmedia.io/photo.png' }],
+      }));
+      return Response.json({ items, meta: { totalCount, isLastPage: page * 100 >= totalCount } });
+    }
     if (exercisePriority) {
       const section = target.searchParams.get('categoryId');
       if (section === 'later') {
@@ -77,6 +105,12 @@ globalThis.fetch = async (url, options) => {
     assert.equal(plainCaption.slice(name.offset, name.offset + name.length), title);
     const copy = JSON.parse(options.body.get('reply_markup')).inline_keyboard[1][0];
     assert.deepEqual(copy.copy_text, { text: title });
+    if (exerciseBulk) {
+      assert.ok(title === 'EARLY' || title === 'PANDA01', `Unexpected alert during bulk hold: ${title}`);
+      log(`send-${title}`);
+      allowEdit();
+      return mode === 'bulk-below' ? limited(120) : success({ message_id: photos });
+    }
     if (mode === 'photo-rejected') {
       log('send-photo-rejected');
       return Response.json({ ok: false, description: 'Bad Request: IMAGE_PROCESS_FAILED' }, { status: 400 });
@@ -127,6 +161,15 @@ globalThis.fetch = async (url, options) => {
   }
   const payload = JSON.parse(options.body);
   if (target.pathname.endsWith('/sendMessage')) {
+    if (mode === 'bulk') {
+      assert.equal(String(payload.chat_id), '-100123456');
+      assert.equal(String(payload.message_thread_id), '43025');
+      assert.match(payload.text, /العثيم.*أم سليم/);
+      assert.match(payload.text, /700 منتج/);
+      assert.equal(payload.reply_markup, undefined);
+      log('send-bulk-warning');
+      return success({ message_id: 30 });
+    }
     assert.ok(exerciseFallback);
     assert.equal(String(payload.chat_id), '-100123456');
     assert.equal(String(payload.message_thread_id), '43025');
