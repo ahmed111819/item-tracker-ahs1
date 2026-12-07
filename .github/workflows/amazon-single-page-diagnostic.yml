@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   mixed-fetch:
-    name: "Full grocery scan: GET, fetch, and Chrome navigation"
+    name: "Full grocery scan: fetch first, then GET and Chrome"
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:

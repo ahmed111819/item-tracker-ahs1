@@ -109,7 +109,7 @@ async def scan(read, sleep=asyncio.sleep):
 
     number = 1
     while number <= MAX_PAGES:
-        methods = ("chrome",) if chrome_remaining else ("get", "fetch")
+        methods = ("chrome",) if chrome_remaining else ("fetch", "get")
         while True:
             accepted = None
             for index, delay in enumerate((0, *RETRY_DELAYS_SECONDS), 1):
