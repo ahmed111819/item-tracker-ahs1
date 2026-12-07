@@ -26,7 +26,7 @@ from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_
 from fast_telegram_queue import enqueue
 from fast_tracking_state import load_state as load_postgres_state, save_state as save_postgres_state
 from search_assignment import assigned_search_urls, restore_moved_search_history
-from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
+from search_page_batch import PageRequestPacer, ProductPagePool, SearchTiming, confirms_no_results, page_tasks
 from retry_policy import MAX_ATTEMPTS, RETRY_DELAYS_SECONDS
 from search_retry_rounds import (
     ACCESS_DENIED, ACCESS_PAUSED, AMAZON_APOLOGY, MAX_SEARCH_ATTEMPTS, SERVICE_PAUSED, AccessDenials,
@@ -1130,6 +1130,9 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
             try:
                 async with PAGE_SEMAPHORE if PAGE_SEMAPHORE is not None else nullcontext():
                     stop_reason = AMAZON_ACCESS.stop_reason(search_url)
+                    if not stop_reason and PAGE_PACER is not None:
+                        await PAGE_PACER.wait()
+                        stop_reason = AMAZON_ACCESS.stop_reason(search_url)
                     if stop_reason:
                         reason = {
                             ACCESS_DENIED: "HTTP 403",
@@ -1354,6 +1357,7 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
 # Global cap shared by all search URLs. Each attempt releases its slot
 # before waiting to retry. Product parsing has its own cap.
 PAGE_SEMAPHORE = None
+PAGE_PACER = None
 PRODUCT_SEMAPHORE = None
 
 
@@ -1737,7 +1741,7 @@ async def scan_all_searches():
         total_pages = 0
         total_products = 0
 
-        global PAGE_SEMAPHORE, PRODUCT_SEMAPHORE, PRODUCT_ALERTS, AMAZON_ACCESS
+        global PAGE_SEMAPHORE, PAGE_PACER, PRODUCT_SEMAPHORE, PRODUCT_ALERTS, AMAZON_ACCESS
         AMAZON_ACCESS = AccessDenials()
 
         try:
@@ -1765,6 +1769,7 @@ async def scan_all_searches():
             # Keep a bounded pool of searches so page-1 requests from all
             # URLs do not queue ahead of later pages from active searches.
             PAGE_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_PAGES)
+            PAGE_PACER = PageRequestPacer()
             PRODUCT_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_PRODUCTS)
 
             for search_index, search_url in enumerate(SEARCH_URLS, start=1):
