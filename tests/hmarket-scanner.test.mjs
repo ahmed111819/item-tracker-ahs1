@@ -11,8 +11,10 @@ const catalog = { vendor: 'store-1', district: 'الربوة', city: 'الريا
 const product = (price, original = 800) => ({
   sku: 'SKU01', name: 'منتج', price, original, image: 'https://hungerstation.dhmedia.io/test.png',
 });
-const scan = (state, item, store = catalog) => reconcile(state, store, new Map([[item.sku, item]]));
+const scan = (state, item, store = catalog, now) => reconcile(state, store, new Map([[item.sku, item]]), { now });
 const empty = { version: 1, vendors: {} };
+const overnight = Date.parse('2026-12-07T05:00:00+03:00');
+const othaimCatalog = { ...catalog, store: { key: 'othaim' } };
 
 test('a 25% drop uses the immediately preceding price and triggers without a store discount', () => {
   let state = scan(empty, product(1000));
@@ -29,24 +31,38 @@ test('a 25% drop uses the immediately preceding price and triggers without a sto
 });
 
 test('does not alert when a discount returns after a one-scan price increase', () => {
-  const state = scan(empty, product(600));
+  const state = scan(empty, product(600), othaimCatalog, overnight);
   const baseline = state.vendors[catalog.vendor].prices;
   const higherPrice = new Map([['SKU01', product(1000)]]);
-  let raised = reconcile(state, catalog, higherPrice, { baseline, keepUnseen: true });
-  raised = reconcile(raised, catalog, higherPrice, { baseline, keepUnseen: true });
-  assert.deepEqual(scan(raised, product(600)).vendors[catalog.vendor].pending, {});
-  const genuineDrop = scan(raised, product(450)).vendors[catalog.vendor].pending.SKU01;
+  let raised = reconcile(state, othaimCatalog, higherPrice, { baseline, keepUnseen: true, now: overnight });
+  raised = reconcile(raised, othaimCatalog, higherPrice, { baseline, keepUnseen: true, now: overnight });
+  assert.deepEqual(scan(raised, product(600), othaimCatalog, overnight).vendors[catalog.vendor].pending, {});
+  const genuineDrop = scan(raised, product(450), othaimCatalog, overnight).vendors[catalog.vendor].pending.SKU01;
   assert.equal(genuineDrop.previous, 600);
   assert.equal(genuineDrop.drop, 25);
 });
 
 test('uses a price increase as the drop reference when seen in two scans', () => {
-  let state = scan(empty, product(600));
-  state = scan(state, product(1000));
-  state = scan(state, product(1000));
-  const alert = scan(state, product(600)).vendors[catalog.vendor].pending.SKU01;
+  let state = scan(empty, product(600), othaimCatalog, overnight);
+  state = scan(state, product(1000), othaimCatalog, overnight);
+  state = scan(state, product(1000), othaimCatalog, overnight + 15 * 60000);
+  const alert = scan(state, product(600), othaimCatalog, overnight + 30 * 60000).vendors[catalog.vendor].pending.SKU01;
   assert.equal(alert.previous, 1000);
   assert.equal(alert.drop, 40);
+});
+
+test('scopes rise confirmation to Othaim and Panda between 02:00 and 07:00 in Riyadh', () => {
+  for (const [key, time, suppressed] of [
+    ['othaim', '01:59:59', false], ['othaim', '02:00:00', true],
+    ['panda', '06:59:59', true], ['panda', '07:00:00', false],
+    ['hmarket', '05:00:00', false],
+  ]) {
+    const now = Date.parse(`2026-12-07T${time}+03:00`);
+    const store = { ...catalog, store: { key } };
+    const raised = scan(scan(empty, product(600), store, now - 60000), product(1000), store, now);
+    const returned = scan(raised, product(600), store, now + 60000);
+    assert.equal(!returned.vendors[catalog.vendor].pending.SKU01, suppressed, `${key} at ${time}`);
+  }
 });
 
 test('store discount is strictly above 70% and stable prices do not send again', () => {

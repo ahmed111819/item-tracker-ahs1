@@ -22,6 +22,7 @@ const safeSku = /^[A-Z\d]+(?:[-/][A-Z\d]+)*$/i;
 const strongDiscountThreshold = 70;
 const maxTelegramAttempts = 4;
 const checkpointRetry = new Int32Array(new SharedArrayBuffer(4));
+const saudiHour = new Intl.DateTimeFormat('en', { timeZone: 'Asia/Riyadh', hour: '2-digit', hourCycle: 'h23' });
 
 export function readCatalog(html, store) {
   const match = html.match(/<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
@@ -166,18 +167,22 @@ function storeBlocks(state) {
   return state.storeBlocks ?? { hmarket: state.blocks ?? {} };
 }
 
-export function reconcile(state, catalog, products, { baseline, keepUnseen = false, sent } = {}) {
+export function reconcile(state, catalog, products, { baseline, keepUnseen = false, sent, now = Date.now() } = {}) {
   const store = catalog.store ?? stores[0];
+  const overnightStore = store.key === 'othaim' || store.key === 'panda';
+  const hour = Number(saudiHour.format(now));
+  const confirmRise = overnightStore && hour >= 2 && hour < 7;
   const old = state.vendors[catalog.vendor] ?? { prices: {}, pending: {} };
   const prices = { ...old.prices };
   const pending = keepUnseen ? { ...old.pending } : {};
   const blocks = { ...storeBlocks(state)[store.key] };
   for (const [sku, product] of products) {
     const previous = (baseline ?? old.prices)[sku];
-    const referencePrice = previous?.dropReferencePrice ?? previous?.price;
-    // A higher price becomes the drop reference after the same rise is seen in a second scan.
-    const unconfirmedRise = product.price > referencePrice &&
-      (previous.dropReferencePrice === undefined || product.price !== previous.price);
+    // An overnight rise still needs to be reconciled on the first scan after the window.
+    const overnightReference = overnightStore ? previous?.dropReferencePrice : undefined;
+    const referencePrice = overnightReference ?? previous?.price;
+    const unconfirmedRise = confirmRise && product.price > referencePrice &&
+      (overnightReference === undefined || product.price !== previous.price);
     const strong = product.original > 0 &&
       product.price * 100 < product.original * (100 - strongDiscountThreshold);
     const offers = product.quantityOffers ?? [];
@@ -606,6 +611,7 @@ async function runScans(session, path, env, live, limit) {
       }
       console.log(`Loading ${store.name} catalog`);
       const catalog = readCatalog(await (await get(url)).text(), store);
+      const scanStartedAt = Date.now();
       const baseline = session.state.vendors[catalog.vendor]?.prices ?? {};
       const sent = new Map();
       const totalSections = limit ? Math.min(limit, catalog.sections.length) : catalog.sections.length;
@@ -613,7 +619,7 @@ async function runScans(session, path, env, live, limit) {
       const products = await scanCatalog(catalog, {
         limit,
         onSection: live ? changed => {
-          session.state = reconcile(session.state, catalog, changed, { baseline, keepUnseen: true, sent });
+          session.state = reconcile(session.state, catalog, changed, { baseline, keepUnseen: true, sent, now: scanStartedAt });
           const pending = session.state.vendors[catalog.vendor].pending;
           for (const sku of changed.keys()) {
             const key = `${catalog.vendor}:${sku}`;
@@ -627,7 +633,7 @@ async function runScans(session, path, env, live, limit) {
           }
         },
       });
-      if (!live) session.state = reconcile(session.state, catalog, products);
+      if (!live) session.state = reconcile(session.state, catalog, products, { now: scanStartedAt });
       const pending = session.state.vendors[catalog.vendor].pending;
       if (live) {
         for (const sku of Object.keys(pending)) {
