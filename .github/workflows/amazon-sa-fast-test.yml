@@ -83,7 +83,6 @@ jobs:
       CONTINUOUS_MODE: "false"
       SCAN_REPORT_DIR: ${{ github.workspace }}/scan-report-events
       UNKNOWN_OFFERS_DIR: ${{ github.workspace }}/unknown-offers
-      AMAZON_SCAN_NETWORK_DIR: ${{ runner.temp }}/amazon-fast-network
     steps:
       - uses: actions/checkout@v4
         id: checkout_scan
@@ -123,6 +122,7 @@ jobs:
       - name: Measure runner network (best effort)
         continue-on-error: true
         env:
+          AMAZON_SCAN_NETWORK_DIR: ${{ runner.temp }}/amazon-fast-network
           AMAZON_NETWORK_FINGERPRINT_KEY: ${{ secrets.AMAZON_NETWORK_FINGERPRINT_KEY }}
         run: python -u experiments/amazon-fast/amazon_network_report.py collect
       - name: Check Amazon cooldown before starting scanners
@@ -137,6 +137,7 @@ jobs:
       - name: Scan and deliver Telegram alerts concurrently
         id: scan_bots
         env:
+          AMAZON_SCAN_NETWORK_DIR: ${{ runner.temp }}/amazon-fast-network
           POSTGRES_REUSE_CONNECTIONS: "true"
           FAST_TELEGRAM_QUEUE: "true"
           GREEN_DEALS_DB_PASSWORD: ${{ secrets.GREEN_DEALS_DB_PASSWORD }}
@@ -221,6 +222,8 @@ jobs:
       - name: Summarize Amazon network diagnostics
         if: always()
         continue-on-error: true
+        env:
+          AMAZON_SCAN_NETWORK_DIR: ${{ runner.temp }}/amazon-fast-network
         run: python -u experiments/amazon-fast/amazon_network_report.py summary >> "$GITHUB_STEP_SUMMARY"
       - name: Summarize scanner links
         id: scan_report
