@@ -2,7 +2,7 @@ name: Amazon.sa fast scanners (test)
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/amazon-six-page-test]
     paths:
       - '.github/workflows/amazon-sa-fast-test.yml'
       - 'experiments/amazon-fast/**'
@@ -27,7 +27,7 @@ env:
 
 jobs:
   probe:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_name == 'main'
     runs-on: ubuntu-latest
     # Allow retries and server cooldowns for the home page and five search pages.
     timeout-minutes: 110
@@ -68,7 +68,7 @@ jobs:
           if-no-files-found: ignore
 
   scan:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_name == 'codex/amazon-six-page-test')
     runs-on: ubuntu-latest
     timeout-minutes: 355
     outputs:
