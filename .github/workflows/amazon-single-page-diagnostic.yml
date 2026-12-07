@@ -1,0 +1,79 @@
+name: Amazon.sa single-page diagnostic
+on:
+  push:
+    branches: [codex/amazon-single-page-diagnostic]
+    paths: [.github/workflows/amazon-single-page-diagnostic.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  single-page:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "playwright>=1.52,<2"
+      - name: Check one search URL with the scanner's fetch
+        env:
+          PYTHONPATH: .:experiments/amazon-fast
+          TARGET: 'https://www.amazon.sa/s?k=%D8%B9%D8%A7%D9%85&s=price-asc-rank&crid=KYEJZB6U9R34&qid=1791555435&sprefix=%252Caps%252C274&xpid=vA-56XcT-7YjF&ref=sr_st_price-asc-rank&ds=v1%253AOSs3cNcUkeJgw5Z%252FAYcLGD29XIr9o5n%252BvlZvtKnOMm8'
+        run: |
+          python -u - <<'PY'
+          import asyncio
+          import os
+          from datetime import datetime, timezone
+
+          from playwright.async_api import Error, async_playwright
+
+          from fast_search_fetch import fetch_search_page
+          from fast_search_probe import first_page_failure, open_home, request_probe_page
+
+
+          def record(label, result):
+              stamp = datetime.now(timezone.utc).isoformat()
+              if result is None:
+                  print(f"{stamp} {label}: no response")
+              else:
+                  print(
+                      f"{stamp} {label}: HTTP {result['status']}; "
+                      f"Retry-After={result.get('retry_after')!r}; "
+                      f"products={len(result['cards']) if 'cards' in result else 'n/a'}"
+                  )
+              return result
+
+
+          async def main():
+              target = os.environ["TARGET"]
+              async with async_playwright() as playwright:
+                  browser = await playwright.chromium.launch(channel="chrome")
+                  try:
+                      page = await browser.new_page(locale="ar-SA", timezone_id="Asia/Riyadh")
+
+                      async def restrict_requests(route):
+                          if route.request.url in {"https://www.amazon.sa/", target}:
+                              await route.continue_()
+                          else:
+                              await route.abort()
+
+                      await page.route("**/*", restrict_requests)
+
+                      async def home():
+                          return record("Amazon home", await open_home(page))
+
+                      async def search():
+                          return record("Search", await fetch_search_page(page, target))
+
+                      await request_probe_page(home, "Amazon home", retry_errors=(Error,))
+                      await request_probe_page(
+                          search, "Search", validate=first_page_failure, retry_errors=(Error,)
+                      )
+                  finally:
+                      await browser.close()
+
+
+          asyncio.run(main())
+          PY
