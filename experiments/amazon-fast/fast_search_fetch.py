@@ -16,6 +16,12 @@ async url => {
     const result = {
         status: response.status, url: response.url, title: '', body: '',
         retry_after: response.headers.get('Retry-After'),
+        network_headers: {
+            'retry-after': response.headers.get('Retry-After'),
+            'x-amz-cf-pop': response.headers.get('X-Amz-Cf-Pop'),
+            'x-cache': response.headers.get('X-Cache'),
+            'x-amzn-waf-action': response.headers.get('x-amzn-waf-action'),
+        },
         waf_action: response.headers.get('x-amzn-waf-action') || '',
         count_text: '', cards: [], next_href: '', next_exists: false,
         next_disabled: false, next_state: 'unknown',

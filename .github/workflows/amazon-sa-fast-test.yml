@@ -83,6 +83,7 @@ jobs:
       CONTINUOUS_MODE: "false"
       SCAN_REPORT_DIR: ${{ github.workspace }}/scan-report-events
       UNKNOWN_OFFERS_DIR: ${{ github.workspace }}/unknown-offers
+      AMAZON_SCAN_NETWORK_DIR: ${{ runner.temp }}/amazon-fast-network
     steps:
       - uses: actions/checkout@v4
         id: checkout_scan
@@ -119,6 +120,11 @@ jobs:
           fi
       - name: Initialize experimental tracking state
         run: python -u experiments/amazon-fast/seed_fast_scanner_state.py
+      - name: Measure runner network (best effort)
+        continue-on-error: true
+        env:
+          AMAZON_NETWORK_FINGERPRINT_KEY: ${{ secrets.AMAZON_NETWORK_FINGERPRINT_KEY }}
+        run: python -u experiments/amazon-fast/amazon_network_report.py collect
       - name: Check Amazon cooldown before starting scanners
         id: amazon_recovery
         run: python -u experiments/amazon-fast/amazon_recovery.py
@@ -212,6 +218,10 @@ jobs:
           stop_callback_listener
           trap - EXIT
           exit "$status"
+      - name: Summarize Amazon network diagnostics
+        if: always()
+        continue-on-error: true
+        run: python -u experiments/amazon-fast/amazon_network_report.py summary >> "$GITHUB_STEP_SUMMARY"
       - name: Summarize scanner links
         id: scan_report
         if: ${{ always() && steps.checkout_scan.outcome == 'success' }}

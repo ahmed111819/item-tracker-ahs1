@@ -22,6 +22,7 @@ from datetime import datetime
 from urllib.parse import urljoin
 from playwright.async_api import async_playwright
 from fast_product_alerts import ProductAlert, ProductAlertBuffer, inspect_product_alerts
+from amazon_network_report import record_response
 from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_entry, is_search_results_url
 from fast_telegram_queue import enqueue
 from fast_tracking_state import load_state as load_postgres_state, save_state as save_postgres_state
@@ -1143,6 +1144,7 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
                         if fast_page is not None:
                             fetched = await fetch_search_page(fast_page, page_url)
                         if fetched is not None:
+                            record_response(BOT_ID, "fetch", fetched["status"], fetched.get("network_headers", {}))
                             status = fetched["status"]
                             title = fetched["title"]
                             title_lower = title.lower()
@@ -1174,6 +1176,8 @@ async def _scan_one_page(context, search_url, page_number, search_index, page_ur
                                 timeout=60000,
                             )
                             status = response.status if response else None
+                            if response is not None:
+                                record_response(BOT_ID, "navigation", status, response.headers)
                             retry_after = response.headers.get("retry-after") if status == 503 else None
                             title = await page.title()
                             body_text = ""
