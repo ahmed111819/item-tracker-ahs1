@@ -4,7 +4,6 @@ import asyncio
 import json
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
-from random import uniform
 from tempfile import TemporaryDirectory
 from time import monotonic
 
@@ -31,21 +30,6 @@ async def page_tasks():
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks.values(), return_exceptions=True)
-
-
-class PageRequestPacer:
-    """Space page attempt starts across all search workers in one scanner."""
-
-    def __init__(self):
-        self.lock = asyncio.Lock()
-        self.next_start = 0.0
-
-    async def wait(self):
-        async with self.lock:
-            remaining = self.next_start - monotonic()
-            if remaining > 0:
-                await asyncio.sleep(remaining)
-            self.next_start = monotonic() + uniform(1, 3)
 
 
 class SearchTiming:
