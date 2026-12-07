@@ -9,9 +9,9 @@ permissions:
 
 jobs:
   mixed-fetch:
-    name: "Experiment 3: GET, fetch, and Chrome navigation"
+    name: "Full grocery scan: GET, fetch, and Chrome navigation"
     runs-on: ubuntu-latest
-    timeout-minutes: 13
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

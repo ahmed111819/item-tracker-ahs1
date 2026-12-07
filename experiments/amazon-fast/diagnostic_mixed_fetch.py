@@ -1,4 +1,4 @@
-"""Compare sequential Amazon.sa request methods on a small number of grocery pages."""
+"""Scan the Amazon.sa grocery listing with the mixed fetching diagnostic."""
 
 import asyncio
 import re
@@ -9,7 +9,7 @@ import requests
 from playwright.async_api import Error as BrowserError, async_playwright
 from selectolax.lexbor import LexborHTMLParser
 
-from retry_policy import RETRY_DELAYS_SECONDS
+from retry_policy import RETRY_DELAYS_SECONDS, random_rest_seconds
 
 HOME = "https://www.amazon.sa/"
 TARGET = (
@@ -17,7 +17,7 @@ TARGET = (
     "&rh=n%3A16636903031%2Cp_n_deal_type%3A26902957031%2Cp_98%3A16895730031"
     "&s=price-asc-rank&dc&fs=true"
 )
-MAX_PAGES = 5
+MAX_PAGES = 200
 DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 CARDS = '[data-component-type="s-search-result"][data-asin]'
 BROWSER_FETCH = """async (url) => {
@@ -100,15 +100,15 @@ async def scan(read, sleep=asyncio.sleep):
     previous_page = set()
     seen = set()
     chrome_remaining = 0
+    rested_for_page = False
 
     async def attempt(number, method, round_number):
         print(f"RESULT attempt page={number} method={method} round={round_number}", flush=True)
         page = await read(number, method)
         return page if page and page.products != previous_page else None
 
-    last_test_page = MAX_PAGES
     number = 1
-    while number <= last_test_page:
+    while number <= MAX_PAGES:
         methods = ("chrome",) if chrome_remaining else ("get", "fetch")
         while True:
             accepted = None
@@ -126,16 +126,32 @@ async def scan(read, sleep=asyncio.sleep):
             print(f"RESULT switching to Chrome for two consecutive pages from page {number}", flush=True)
             methods = ("chrome",)
             chrome_remaining = 2
-            last_test_page = max(last_test_page, min(MAX_PAGES + 3, number + 2))
 
         if not accepted:
-            print(f"RESULT stopped page={number}: Chrome did not confirm the page", flush=True)
-            return
+            if rested_for_page:
+                print(
+                    f"RESULT incomplete: page={number} remained unconfirmed after cooldown; "
+                    f"pages_confirmed={number - 1} unique={len(seen)}",
+                    flush=True,
+                )
+                return
+            rest = random_rest_seconds()
+            print(
+                f"RESULT resting {rest}s after exhausting requests for page={number}; "
+                f"pages_confirmed={number - 1} unique={len(seen)}",
+                flush=True,
+            )
+            rested_for_page = True
+            await sleep(rest)
+            continue
+
+        rested_for_page = False
 
         new = accepted.products - seen
         print(
             f"RESULT accepted page={number} method={method} "
-            f"products={len(accepted.products)} priced={accepted.priced} new={len(new)}",
+            f"products={len(accepted.products)} priced={accepted.priced} new={len(new)} "
+            f"unique={len(seen | accepted.products)}",
             flush=True,
         )
         previous_page = accepted.products
@@ -148,9 +164,9 @@ async def scan(read, sleep=asyncio.sleep):
             print(f"RESULT Amazon marked page {number} as the last page; unique={len(seen)}", flush=True)
             return
         number += 1
-        if number <= last_test_page:
+        if number <= MAX_PAGES:
             await sleep(2)
-    print(f"RESULT diagnostic limit reached; unique={len(seen)}", flush=True)
+    print(f"RESULT page safety limit reached; pages_confirmed={MAX_PAGES} unique={len(seen)}", flush=True)
 
 
 async def main():
