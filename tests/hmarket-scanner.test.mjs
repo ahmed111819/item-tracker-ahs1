@@ -294,6 +294,22 @@ test('starts Telegram delivery during scanning and takes the biggest available d
   assert.deepEqual(state.vendors.market.pending, {});
 });
 
+test('stops a store at 700 distinct new alerts and sends one warning after prior deliveries', () => {
+  const { state, events } = runRateLimitTest('bulk');
+  assert.deepEqual(events.filter(event => event.startsWith('send-')), ['send-EARLY', 'send-bulk-warning', 'send-PANDA01']);
+  assert.ok(events.indexOf('send-EARLY') < events.indexOf('threshold-section-read'));
+  assert.deepEqual(state.vendors.othaim.pending, {});
+  assert.equal(state.vendors.othaim.prices.AFTER.price, 200);
+  assert.equal(state.bulkAlertWarnings, undefined);
+});
+
+test('does not stop a batch with 699 different products even when a SKU appears in two sections', () => {
+  const { state, events } = runRateLimitTest('bulk-below');
+  assert.deepEqual(events.filter(event => event.startsWith('send-')), ['send-EARLY']);
+  assert.equal(Object.keys(state.vendors.othaim.pending).length, 699);
+  assert.equal(state.bulkAlertWarnings, undefined);
+});
+
 test('scans Panda with the existing bot and uses its own caption, link, and block button', () => {
   const { state, events } = runRateLimitTest('panda');
   assert.deepEqual(events.filter(event => event.startsWith('send-')), ['send-panda']);
