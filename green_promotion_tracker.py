@@ -313,6 +313,7 @@ def init_db():
                 ADD COLUMN IF NOT EXISTS scan_failures integer NOT NULL DEFAULT 0,
                 ADD COLUMN IF NOT EXISTS scan_retry_after timestamptz,
                 ADD COLUMN IF NOT EXISTS scan_failed_at timestamptz,
+                ADD COLUMN IF NOT EXISTS scan_503_streak integer NOT NULL DEFAULT 0,
                 ADD COLUMN IF NOT EXISTS scan_missing_candidate text[],
                 ADD COLUMN IF NOT EXISTS scan_missing_candidate_at timestamptz
         """)
@@ -837,7 +838,7 @@ def menu_callback(query, message, data):
                 if action == "remove":
                     conn.execute("DELETE FROM green_deal_pages WHERE id=%s", (page_id,))
                 else:
-                    conn.execute("UPDATE green_deal_pages SET active=%s,scan_started_at=NULL,scan_failures=0,scan_retry_after=NULL WHERE id=%s", (action == "enable", page_id))
+                    conn.execute("UPDATE green_deal_pages SET active=%s,scan_started_at=NULL,scan_failures=0,scan_retry_after=NULL,scan_503_streak=0 WHERE id=%s", (action == "enable", page_id))
         answer_callback(answer)
         if action == "remove":
             show_pages("pages", page, message)
@@ -949,7 +950,7 @@ def callback(update):
         return
     with db() as conn:
         if action in {"pause", "resume"}:
-            conn.execute("UPDATE green_deal_pages SET active=%s,scan_started_at=NULL,scan_failures=0,scan_retry_after=NULL WHERE id=%s", (action == "resume", page_id))
+            conn.execute("UPDATE green_deal_pages SET active=%s,scan_started_at=NULL,scan_failures=0,scan_retry_after=NULL,scan_503_streak=0 WHERE id=%s", (action == "resume", page_id))
         elif action == "delete":
             conn.execute("DELETE FROM green_deal_pages WHERE id=%s", (page_id,))
     answer_callback({"callback_query_id": query["id"], "text": "تم"})
@@ -1248,6 +1249,10 @@ def load_next_promotion_batch(page, previous):
 class PromotionPageUnavailable(RuntimeError):
     """Amazon did not provide a usable promotion listing."""
 
+    def __init__(self, message, *, http_status=None):
+        super().__init__(message)
+        self.http_status = http_status
+
 
 PROMOTION_GRID_STATE = r"""
 expected => {
@@ -1312,7 +1317,9 @@ def collect_products(url, on_batch, on_offer_title, browser_channel=None, *, obs
             if not response or not response.ok:
                 if status in {429, 503}:
                     defer_amazon_requests()
-                raise PromotionPageUnavailable(f"أمازون ردّ بحالة HTTP {status or 'unknown'}")
+                raise PromotionPageUnavailable(
+                    f"أمازون ردّ بحالة HTTP {status or 'unknown'}", http_status=status,
+                )
             if re.fullmatch(r"(?:نعتذر|sorry|robot check)[!. ]*", title.strip(), re.I):
                 if re.fullmatch(r"robot check[!. ]*", title.strip(), re.I):
                     capture_amazon_challenge(page)
@@ -1596,7 +1603,7 @@ def confirm_promotion_availability(conn, page_id, previous_present, observed_asi
                 """, (page_id, missing))
             conn.execute("""
                 UPDATE green_deal_pages SET last_checked_at=now(),last_error=NULL,
-                    scan_started_at=NULL,scan_failures=0,scan_retry_after=NULL,
+                    scan_started_at=NULL,scan_failures=0,scan_retry_after=NULL,scan_503_streak=0,
                     scan_missing_candidate=NULL,scan_missing_candidate_at=NULL
                 WHERE id=%s
             """, (page_id,))
@@ -2166,6 +2173,32 @@ def is_database_disconnect(error):
     return state is None or state.startswith("08") or state in {"57P01", "57P02", "57P03"}
 
 
+def schedule_promotion_retry(conn, page_id, attempt, detail, is_503):
+    row = conn.execute("""
+        SELECT scan_503_streak,scan_failures
+        FROM green_deal_pages WHERE id=%s AND active FOR UPDATE
+    """, (page_id,)).fetchone()
+    if row is None:
+        return None
+    previous_streak, failures = row
+    streak = previous_streak + 1 if is_503 else 0
+    later_round = attempt >= 4 or streak >= 2
+    if streak >= 2:
+        delay = min(1800, 120 * 2 ** min(streak - 2, 4))
+    elif later_round:
+        delay = min(1800, 300 * (failures + 1))
+    else:
+        delay = 30 if streak else (10, 20, 40)[attempt - 1]
+    conn.execute("""
+        UPDATE green_deal_pages
+        SET last_error=%s,scan_started_at=NULL,scan_retry_after=now()+make_interval(secs=>%s),
+            scan_503_streak=%s,scan_failures=scan_failures+%s,
+            scan_failed_at=CASE WHEN %s THEN now() ELSE scan_failed_at END
+        WHERE id=%s
+    """, (detail, delay, streak, int(later_round), later_round, page_id))
+    return delay, later_round, streak
+
+
 def scan_promotion_pages(stop, browser_channel, watchdog):
     today = datetime.now(ZoneInfo("Asia/Riyadh")).date()
     with db() as conn:
@@ -2177,7 +2210,6 @@ def scan_promotion_pages(stop, browser_channel, watchdog):
         """).fetchall()
     next_attempts = [(0, order, 1, page_id, url) for order, (page_id, url) in enumerate(pages)]
     heapq.heapify(next_attempts)
-    retry_delays = (10, 20, 40)
 
     while next_attempts and not stop.is_set():
         due, order, attempt, page_id, url = heapq.heappop(next_attempts)
@@ -2203,28 +2235,20 @@ def scan_promotion_pages(stop, browser_channel, watchdog):
             message = str(exc).replace(TOKEN, "[redacted]") if TOKEN else str(exc)
             detail = f"{type(exc).__name__}: {message[:300]}"
             print(f"Page {page_id}, attempt {attempt}/4 failed: {detail}")
-            if attempt <= len(retry_delays):
-                delay = retry_delays[attempt - 1]
-                with db() as conn:
-                    row = conn.execute("""
-                        UPDATE green_deal_pages SET last_error=%s,scan_started_at=NULL,
-                            scan_retry_after=now()+make_interval(secs=>%s)
-                        WHERE id=%s AND active RETURNING id
-                    """, (detail, delay, page_id)).fetchone()
-                if row:
+            is_503 = isinstance(exc, PromotionPageUnavailable) and exc.http_status == 503
+            with db() as conn:
+                retry = schedule_promotion_retry(conn, page_id, attempt, detail, is_503)
+            if retry:
+                delay, later_round, streak = retry
+                if later_round:
+                    if streak >= 2:
+                        print(f"Page {page_id} cooldown after {streak} consecutive HTTP 503 responses: "
+                              f"{delay}s; continuing with other pages and keeping saved availability.")
+                    else:
+                        print(f"Page {page_id} will retry in {delay // 60} minutes; saved availability was preserved.")
+                else:
                     heapq.heappush(next_attempts, (time.monotonic() + delay, order, attempt + 1, page_id, url))
                     print(f"Page {page_id} deferred for at least {delay}s; scanning other pages first.")
-            else:
-                with db() as conn:
-                    row = conn.execute("""
-                        UPDATE green_deal_pages
-                        SET last_error=%s,scan_started_at=NULL,
-                            scan_retry_after=now()+make_interval(mins=>LEAST(30, 5*(scan_failures+1))),
-                            scan_failures=scan_failures+1,scan_failed_at=now()
-                        WHERE id=%s AND active RETURNING LEAST(30,5*scan_failures)
-                    """, (detail, page_id)).fetchone()
-                if row:
-                    print(f"Page {page_id} will retry in {row[0]} minutes; saved availability was preserved.")
         watchdog.advance(f"page {page_id}: attempt {attempt}/4 finished")
 
 
