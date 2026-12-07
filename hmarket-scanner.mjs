@@ -174,17 +174,26 @@ export function reconcile(state, catalog, products, { baseline, keepUnseen = fal
   const blocks = { ...storeBlocks(state)[store.key] };
   for (const [sku, product] of products) {
     const previous = (baseline ?? old.prices)[sku];
+    const referencePrice = previous?.dropReferencePrice ?? previous?.price;
+    // A higher price becomes the drop reference after the same rise is seen in a second scan.
+    const unconfirmedRise = product.price > referencePrice &&
+      (previous.dropReferencePrice === undefined || product.price !== previous.price);
     const strong = product.original > 0 &&
       product.price * 100 < product.original * (100 - strongDiscountThreshold);
     const offers = product.quantityOffers ?? [];
     const quantitySignature = offers.length ? JSON.stringify(offers) : null;
-    prices[sku] = { price: product.price, strong, ...(quantitySignature ? { quantitySignature } : {}) };
+    prices[sku] = {
+      price: product.price,
+      strong,
+      ...(unconfirmedRise ? { dropReferencePrice: referencePrice } : {}),
+      ...(quantitySignature ? { quantitySignature } : {}),
+    };
     delete pending[sku];
     const block = Object.hasOwn(blocks, sku) ? blocks[sku] : null;
     if (block && product.price * 100 > block.price * 95) continue;
     if (block) delete blocks[sku];
     const alreadySent = sent?.has(sku);
-    const isDrop = !alreadySent && previous && product.price * 4 <= previous.price * 3;
+    const isDrop = !alreadySent && product.price * 4 <= referencePrice * 3;
     const isNewStrong = !alreadySent && strong && (!previous?.strong || product.price < previous.price);
     const queued = old.pending[sku];
     const keepQueued = !alreadySent && queued?.product.price === product.price && (queued.drop !== null || strong);
@@ -196,8 +205,8 @@ export function reconcile(state, catalog, products, { baseline, keepUnseen = fal
       pending[sku] = {
         product,
         strong: strong && (!alreadySent || Boolean(block)),
-        drop: isDrop ? discount(product.price, previous.price) : (keepQueued ? queued.drop : null),
-        previous: isDrop ? previous.price : (keepQueued ? queued.previous : null),
+        drop: isDrop ? discount(product.price, referencePrice) : (keepQueued ? queued.drop : null),
+        previous: isDrop ? referencePrice : (keepQueued ? queued.previous : null),
         ...(released ? { released } : {}),
         ...(quantityAlert ? { quantitySignature, quantityOffers: offers } : {}),
         ...(photoRetryAt ? { photoRetryAt } : {}),
