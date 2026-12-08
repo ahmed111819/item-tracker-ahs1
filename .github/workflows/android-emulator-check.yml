@@ -469,6 +469,12 @@ jobs:
                   r"open in keeta|open keeta|افتح التطبيق|التطبيق مثبت|فتح في كيتا",
                   actions, "share page open-app button", pause=12)
               link_nodes = snapshot()
+          notification_controls = [node for node in link_nodes if node.get("package") in permission_packages]
+          if any(re.search(r"send you notifications|إرسال الإشعارات", caption(node), re.I)
+                 for node in notification_controls):
+              if tap(notification_controls, r"allow|سماح|السماح", actions,
+                     "share link notification prompt", pause=8):
+                  link_nodes = snapshot()
           packages = sorted({node.get("package") for node in link_nodes if node.get("package")})
           link_labels = list(dict.fromkeys(text for node in link_nodes if (text := caption(node))))
           print("- Visible Android packages: " + (", ".join(packages) or "unavailable"))
@@ -495,6 +501,11 @@ jobs:
               time.sleep(5)
               search_nodes = keeta_ui()
               summarize("Keemart search page", search_nodes)
+              search_fields = [node for node in search_nodes if node.get("class") == "android.widget.EditText"]
+              if search_fields and not any(node.get("focused") == "true" for node in search_fields):
+                  if tap(search_fields[:1], re.escape(caption(search_fields[0])), actions,
+                         "focus Keemart search box", pause=2):
+                      search_nodes = keeta_ui()
               if any(node.get("class") == "android.widget.EditText" and node.get("focused") == "true"
                      for node in search_nodes):
                   subprocess.run(["adb", "shell", "input", "text", "milk"], timeout=8, check=True)
