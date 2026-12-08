@@ -17,6 +17,7 @@ on:
           - reuse-smoke
           - category-survey
           - locale-probe
+          - full-catalog
 
 permissions: {}
 
@@ -124,7 +125,7 @@ jobs:
   boot-android:
     if: ${{ !(github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Send one Keemart Telegram delivery test') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 330
     steps:
       - name: Install the Google Play Android 35 image
         shell: bash
@@ -146,7 +147,7 @@ jobs:
           echo "$ANDROID_HOME/platform-tools" >>"$GITHUB_PATH"
 
       - name: Prepare category screen reader
-        if: ${{ (inputs.check_mode || 'catalog-benchmark') == 'catalog-benchmark' || (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan') }}
+        if: ${{ (inputs.check_mode || 'catalog-benchmark') == 'catalog-benchmark' || (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan') || inputs.check_mode == 'full-catalog' }}
         shell: bash
         run: |
           if ! command -v tesseract >/dev/null || ! /usr/bin/python3 -c 'import PIL' 2>/dev/null || ! tesseract --list-langs 2>/dev/null | grep -Fxq ara; then
@@ -158,7 +159,8 @@ jobs:
         shell: bash
         env:
           KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
-          KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || (github.event_name == 'push' && github.event.head_commit.message == 'Verify the Arabic Keemart flower grid from Account language settings' && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
+          KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || (github.event_name == 'push' && github.event.head_commit.message == 'Verify the Arabic Keemart flower grid from Account language settings' && 'catalog-alerts') || ((github.event.head_commit.message == 'Start the timed full Keemart category scan' || inputs.check_mode == 'full-catalog') && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
+          KEETA_FULL_SCAN: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Start the timed full Keemart category scan' || inputs.check_mode == 'full-catalog' }}
           KEETA_SCREEN_PUBLIC_KEY: MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9WuqhkadqSumbrJHZpxY+0LgrsjsmaZdQjS2eJENkHnZqP5ZOdcOGfJddUkwK075J5b2TvpWdskORoJbyF3gb46F9pSGfUlhL2HIleB4sxFscjbOXOm+J7wYjm4iqKMdV9xbCZe9RKltwfRb/M+M7BKBhKPEJmaaE0dteWNwwskjA52onnxuMZdgKdNrCaTo7iiynJNoIcJwCBMcEo2wcHiwk2jmzbcPgBUs+HgixFMY+/f103kz80GCjoAxlTda0JCROvcFnlgyTlsRQf6RmR2P/Y4zuOq6YpplloAkcq2137iHvjOe/XWN50mQuIwSLg+yL2TVKvrP59qQMwylLOa4n3kpEldW5W6V6jSb11k9aCjdB5XXy38LgifXVJLe+g+tnRdmv5beui2PBTAZbxDMhGfI1A8K68YkBOEQaUBLWKaUShYCIraVADKaupvTknyWAkq6yhi5bKFTv5eLilIsQ/qlKmyFeDtMKUNIPKBY1t/xxHUUE4e42KU0E25XAgMBAAE=
         run: |
           export ANDROID_SERIAL=emulator-5554
@@ -455,6 +457,7 @@ jobs:
           permission_packages = {"com.android.permissioncontroller", "com.google.android.permissioncontroller"}
           temp_xml = "/sdcard/keeta-smoke-ui.xml"
           mode = os.environ["KEETA_CHECK_MODE"]
+          full_scan = os.environ["KEETA_FULL_SCAN"] == "true"
           legal = re.compile(r"by continuing|i agree|i accept|بالمتابعة|أوافق|أقرّ", re.I)
           setup = re.compile(r"welcome|language|country|region|english|العربية|اللغة|البلد|الدولة|المنطقة|أهل", re.I)
 
@@ -1007,9 +1010,108 @@ jobs:
                   ocr_card_count = 0
                   arabic_catalog = any(re.search(r"توصيل|تسوق|العروض", label) for label in visible_labels(storefront))
 
-                  def category_grid_is_visible(category):
+                  arabic_category_aliases = {
+                      "Fruits & Flowers": "الفواكه والورود|الفواكة والورود|الفواكه والزهور",
+                      "Vegetables": "الخضار|الخضروات",
+                      "Poultry": "الدواجن",
+                      "Beef&Lamb": "لحم البقر والغنم|لحم البقر والضأن|اللحوم",
+                      "Dairy & Eggs": "الألبان والبيض|ألبان وبيض",
+                      "Cheese & Butter": "الجبن والزبدة|الأجبان والزبدة",
+                      "Milk": "الحليب",
+                      "Bread & Bakery": "الخبز والمخبوزات|المخبوزات",
+                      "Deli delights": "أطعمة ديلي|أطعمة الديلي|ديلي",
+                      "Ready to Eat": "جاهز للأكل|أكل جاهز|الأطعمة الجاهزة",
+                      "Seafood": "المأكولات البحرية|الأسماك والمأكولات البحرية",
+                      "Imports": "المستوردات|المنتجات المستوردة",
+                      "Frozen Food": "الأطعمة المجمدة|المجمدات",
+                      "Frozen Poultry & Meat": "الدواجن واللحوم المجمدة|لحوم ودواجن مجمدة",
+                      "Pasta, Rice & Grains": "المعكرونة والأرز والحبوب|المكرونة والأرز والحبوب",
+                      "Cooking Needs": "مستلزمات الطبخ|احتياجات الطبخ",
+                      "Sauces & Dressings": "الصلصات والتتبيلات",
+                      "Spices & Seasoning": "البهارات والتوابل",
+                      "Spread, Honey & Jam": "العسل والمربى|الأطعمة القابلة للدهن والعسل والمربى",
+                      "Flour & Baking Needs": "الدقيق ومستلزمات الخبز",
+                      "Canned Food": "المعلبات",
+                      "Instant Foods": "الأطعمة سريعة التحضير",
+                      "Breakfast": "الإفطار|الفطور",
+                      "Organic & Healthy Food": "الأطعمة العضوية والصحية|الأطعمة الصحية والعضوية",
+                      "Water & lce": "المياه والثلج|الماء والثلج",
+                      "Juices": "العصائر",
+                      "Soft Drinks": "المشروبات الغازية",
+                      "Energy Drinks & Malt": "مشروبات الطاقة والشعير",
+                      "Specialty Coffee": "القهوة المختصة",
+                      "Coffee": "القهوة",
+                      "Tea": "الشاي",
+                      "Healthy Drinks": "المشروبات الصحية",
+                      "Chocolate": "الشوكولاتة|الشوكولاته",
+                      "Biscuits & Cookies": "البسكويت والكوكيز",
+                      "Cake&Bread": "الكيك والخبز",
+                      "Candies & Gums": "الحلوى والعلكة",
+                      "Sweets": "الحلويات",
+                      "Ice Cream": "الآيس كريم|المثلجات",
+                      "Salty Snacks": "الوجبات الخفيفة المالحة|السناكات المالحة",
+                      "Nuts & Dried Fruits": "المكسرات والفواكه المجففة",
+                      "Korean Beauty": "الجمال الكوري|العناية الكورية",
+                      "Makeup": "المكياج",
+                      "Lenses": "العدسات",
+                      "Makeup Tools & Accessories": "أدوات وإكسسوارات المكياج",
+                      "Perfumes": "العطور",
+                      "Skin & Face Care": "العناية بالبشرة والوجه",
+                      "Hair Care": "العناية بالشعر",
+                      "Body & Shower": "العناية بالجسم والاستحمام",
+                      "Deodorants": "مزيلات العرق",
+                      "Oral Care": "العناية بالفم",
+                      "Shaving Care": "العناية بالحلاقة",
+                      "Feminine Care": "العناية النسائية",
+                      "Supplements": "المكملات|المكملات الغذائية",
+                      "Self Medications": "أدوية العناية الذاتية",
+                      "First Aid": "الإسعافات الأولية",
+                      "Medical Devices": "الأجهزة الطبية",
+                      "Family Care & Planning": "العناية بالأسرة وتنظيمها|رعاية الأسرة وتنظيمها",
+                      "Sports & Nutrition": "الرياضة والتغذية",
+                      "Elderly Care": "العناية بكبار السن|رعاية كبار السن",
+                      "Pain Relief": "مسكنات الألم",
+                      "Formula": "حليب الأطفال|الحليب الصناعي",
+                      "Baby Food": "أغذية الأطفال|طعام الأطفال",
+                      "Diapers & Wipes": "الحفاضات والمناديل|الحفاظات والمناديل",
+                      "Toiletries & Accessories": "مستلزمات العناية والإكسسوارات|أدوات العناية والإكسسوارات",
+                      "Laundry": "الغسيل",
+                      "Cleaning": "التنظيف",
+                      "Tissues & Rolls": "المناديل واللفائف",
+                      "Disposables": "مستلزمات الاستخدام الواحد|المستلزمات أحادية الاستخدام",
+                      "Kitchen Tools": "أدوات المطبخ",
+                      "Outdoor": "الأماكن الخارجية|المستلزمات الخارجية|الأنشطة الخارجية",
+                      "Stationery": "القرطاسية",
+                      "Pet Food": "طعام الحيوانات الأليفة|طعام الحيوانات",
+                      "Pet Treat": "مكافآت الحيوانات الأليفة|مكافآت الحيوانات",
+                      "Pet Supplies": "مستلزمات الحيوانات الأليفة|مستلزمات الحيوانات",
+                      "Mobile & Computer Accessories": "إكسسوارات الجوال والكمبيوتر|ملحقات الجوال والكمبيوتر",
+                      "Headphones & Speakers": "سماعات الرأس ومكبرات الصوت",
+                      "Kitchen Appliances": "أجهزة المطبخ",
+                      "Home Appliances": "الأجهزة المنزلية",
+                  }
+                  category_patterns = {
+                      name: re.escape(name) + "|" + aliases for name, aliases in arabic_category_aliases.items()
+                  }
+                  category_patterns["Fruits & Flowers"] += r"|fruits\s*(?:&|and)\s*flowers"
+                  progress = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-full-scan.json"
+                  deadline = time.monotonic() + 5 * 60 * 60
+                  coverage = {"planned_categories": list(arabic_category_aliases), "categories": {},
+                              "arabic_verified": arabic_catalog, "status": "running"}
+
+                  def save_progress():
+                      coverage["elapsed_seconds"] = round(time.monotonic() - scan_started, 1)
+                      pending = progress.with_suffix(".tmp")
+                      pending.write_text(json.dumps(coverage, ensure_ascii=False, indent=2), encoding="utf-8")
+                      pending.replace(progress)
+
+                  if full_scan:
+                      save_progress()
+
+                  def category_grid_is_visible(category, capture=None):
                       try:
-                          capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
+                          if capture is None:
+                              capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
                           with Image.open(io.BytesIO(capture)) as full:
                               w, h = full.size
                               header = full.crop((0, h * 81 // 640, w, h * 134 // 640)).convert("RGB")
@@ -1032,7 +1134,9 @@ jobs:
                                                   input=buffer.getvalue(), capture_output=True, timeout=8, check=True)
                           label = result.stdout.decode(errors="replace").strip()
                           print(f"- Active grid tab for {category}: {label}", flush=True)
-                          expected = {"Fruits & Flowers": r"fruits|flowers|الفواكه|الورود|الفاكهة"}[category]
+                          expected = (category_patterns[category] if full_scan else r"fruits|flowers|الفواكه|الورود|الفاكهة")
+                          if full_scan:
+                              return bool(re.fullmatch(expected, " ".join(label.split()), re.I))
                           return bool(re.search(expected, label, re.I))
                       except (subprocess.SubprocessError, OSError):
                           return False
@@ -1165,26 +1269,55 @@ jobs:
                             f"{time.monotonic() - started:.1f}s.", flush=True)
                       return rows, frame, buttons, natural_flowers, capture
 
-                  for category in ("Storefront offers", "Fruits & Flowers"):
+                  targets = tuple(arabic_category_aliases) if full_scan else ("Fruits & Flowers",)
+                  for category in ("Storefront offers", *targets):
+                      if time.monotonic() >= deadline:
+                          break
                       category_started = time.monotonic()
-                      category_pattern = r"fruits\s*(?:&|and)\s*flowers|الفواكه\s*و\s*(?:الورود|الزهور)|فواكه\s*و\s*(?:ورود|زهور)"
+                      category_pattern = category_patterns.get(category)
+                      if full_scan and category_pattern:
+                          coverage["categories"][category] = {"status": "seeking"}
+                          save_progress()
                       if category != "Storefront offers":
                           nodes = keeta_ui()
-                          for seek in range(7):
-                              choice = [node for node in nodes if re.fullmatch(category_pattern, caption(node), re.I)]
+                          choice = []
+                          duplicate_views = 0
+                          previous_view = []
+                          directions = (False, True) if full_scan else (False,)
+                          for searching_up in directions:
+                              duplicate_views = 0
+                              for seek in range(32 if full_scan else 7):
+                                  if time.monotonic() >= deadline:
+                                      break
+                                  choice = [node for node in nodes if re.fullmatch(category_pattern, caption(node), re.I)]
+                                  if choice:
+                                      break
+                                  labels = visible_labels(nodes)
+                                  duplicate_views = duplicate_views + 1 if labels == previous_view else 0
+                                  previous_view = labels
+                                  if duplicate_views >= 2:
+                                      break
+                                  top = height * 235 // 640
+                                  bottom = height * 474 // 640
+                                  from_y, to_y = (top, bottom) if searching_up else (bottom, top)
+                                  if not try_android_input("swipe", str(width * 155 // 320), str(from_y),
+                                                           str(width * 155 // 320), str(to_y), "430"):
+                                      break
+                                  time.sleep(1.5)
+                                  nodes = keeta_ui()
                               if choice:
                                   break
-                              if not try_android_input("swipe", str(width * 155 // 320),
-                                                       str(height * 474 // 640), str(width * 155 // 320),
-                                                       str(height * 235 // 640), "430"):
-                                  break
-                              time.sleep(1.5)
-                              nodes = keeta_ui()
-                          else:
+                          if not choice:
                               print(f"- Benchmark category {category}: no visible category link.", flush=True)
+                              if full_scan:
+                                  coverage["categories"][category].update(status="category_link_not_found", seconds=round(time.monotonic()-category_started, 1))
+                                  save_progress()
                               continue
                           if not choice or not tap(choice, category_pattern, actions, f"benchmark open {category}", pause=4):
                               print(f"- Benchmark category {category}: could not tap its category link.", flush=True)
+                              if full_scan:
+                                  coverage["categories"][category].update(status="category_input_failed", seconds=round(time.monotonic()-category_started, 1))
+                                  save_progress()
                               continue
 
                       if category != "Storefront offers":
@@ -1192,6 +1325,9 @@ jobs:
                               time.sleep(2)
                               if not category_grid_is_visible(category):
                                   print(f"- Grid {category}: active category could not be verified; skipping its prices.", flush=True)
+                                  if full_scan:
+                                      coverage["categories"][category].update(status="category_header_not_verified", seconds=round(time.monotonic()-category_started, 1))
+                                      save_progress()
                                   try_android_input("keyevent", "KEYCODE_BACK")
                                   time.sleep(2)
                                   continue
@@ -1204,11 +1340,28 @@ jobs:
                           prior_capture = None
                           pre_expansion = set()
                           footer_tapped = False
-                          for page in range(28):
+                          invalid_category_frames = 0
+                          stop_reason = "viewport_limit"
+                          for page in range(70 if full_scan else 28):
+                              if time.monotonic() >= deadline:
+                                  stop_reason = "job_time_budget"
+                                  break
                               rows, frame, more_buttons, natural_flowers, capture = read_category_image(category)
                               if frame is None:
+                                  stop_reason = "unreadable_screen"
                                   print(f"- Grid {category}: scan stopped at an unreadable screen.", flush=True)
                                   break
+                              if full_scan and page > 0:
+                                  same_category = category_grid_is_visible(category, capture)
+                                  invalid_category_frames = 0 if same_category else invalid_category_frames + 1
+                                  if invalid_category_frames >= 2:
+                                      stop_reason = "active_category_changed_or_unreadable"
+                                      print(f"- Grid {category}: could not verify the active category after scrolling.", flush=True)
+                                      break
+                                  if not same_category:
+                                      time.sleep(1)
+                                      continue
+                              expanded_previous_view = prior_capture is not None
                               flower_card = any(re.search(r"\brose\b|\bcarnation\b|\bbouquet\b|باقة\s+ورد|ورد\s+(?:طبيعي|أبيض|أحمر)",
                                                           name, re.I) for name, _ in rows)
                               if natural_flowers or flower_card:
@@ -1246,7 +1399,7 @@ jobs:
                                           more_buttons = [(width // 2, height * 606 // 640)]
                                           footer_tapped = True
                                           print("- Located the flower More footer below the delivery banner.", flush=True)
-                              if more_buttons and page - last_flowers <= 4 and frame != previous_expansion:
+                              if more_buttons and (full_scan or page - last_flowers <= 4) and frame != previous_expansion:
                                   x, y = more_buttons[0]
                                   previous_expansion = frame
                                   if try_android_input("tap", str(x), str(y)):
@@ -1257,17 +1410,26 @@ jobs:
                                       time.sleep(4)
                                       continue
                               if unchanged >= 2:
+                                  stop_reason = "no_screen_movement"
                                   print(f"- Grid {category}: no screen movement after two scrolls.", flush=True)
                                   break
-                              swipe_end = 407 if page - last_flowers <= 4 else 260
+                              swipe_end = 407 if expanded_previous_view or page - last_flowers <= 4 else 260
                               if not try_android_input("swipe", str(width * 155 // 320), str(height * 505 // 640),
                                                        str(width * 155 // 320), str(height * swipe_end // 640), "490"):
+                                  stop_reason = "swipe_failed"
                                   break
                               time.sleep(1.2)
                           else:
-                              print(f"- Grid {category}: reached the 28-screen trial limit.", flush=True)
+                              print(f"- Grid {category}: reached the viewport limit.", flush=True)
                           print(f"- Grid {category}: {expansions} Show more buttons selected.", flush=True)
                           ocr_card_count += len(category_cards)
+                          if full_scan:
+                              coverage["categories"][category] = {
+                                  "status": stop_reason, "seconds": round(time.monotonic()-category_started, 1),
+                                  "viewports": page + 1, "more_presses": expansions,
+                                  "cards": [{"name": name, "prices_as_read": list(prices)} for name, prices in sorted(category_cards)],
+                              }
+                              save_progress()
                           print(f"- Timing: {category} grid took {time.monotonic() - category_started:.1f}s; "
                                 f"observed price cards: {len(category_cards)}", flush=True)
                           try_android_input("keyevent", "KEYCODE_BACK")
@@ -1347,6 +1509,9 @@ jobs:
                           try_android_input("keyevent", "KEYCODE_BACK")
                           time.sleep(3)
 
+                  if full_scan:
+                      coverage["status"] = "time_budget_reached" if time.monotonic() >= deadline else "targets_attempted"
+                      save_progress()
                   print(f"- Benchmark price pairs verified: {len(listing_names)}", flush=True)
                   print(f"- Benchmark category cards with OCR price text: {ocr_card_count}", flush=True)
                   print(f"- Benchmark candidates with at least 70% discount: {len(qualifying)}", flush=True)
@@ -1362,6 +1527,12 @@ jobs:
                       print(f"- Offers verified on product cards with stock and 70% or more: {len(rows)}", flush=True)
               else:
                   summarize("Benchmark blocked before opening the storefront", storefront or link_nodes)
+                  if full_scan:
+                      report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-full-scan.json"
+                      report.write_text(json.dumps({"status": "storefront_not_reached",
+                                                    "arabic_verified": arabic_selected,
+                                                    "categories": {}}, ensure_ascii=False, indent=2),
+                                        encoding="utf-8")
           else:
               print("\n### Keemart catalog and delivery area survey", flush=True)
               display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
@@ -1550,6 +1721,15 @@ jobs:
           }
           console.log("Verified alerts delivered: " + sent.size + ".");
           JS
+
+      - name: Save full catalog timing and coverage
+        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || inputs.check_mode == 'full-catalog') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: keeta-full-scan
+          path: ${{ runner.temp }}/keeta-full-scan.json
+          if-no-files-found: warn
+          retention-days: 2
 
       - name: Save the encrypted diagnostic screenshot
         if: always()
