@@ -617,7 +617,7 @@ jobs:
           nodes = []
           refresh_rounds = 0
           empty_rounds = 0
-          for page in range(24 if mode == "locale-probe" else 17):
+          for page in range(24 if mode in {"locale-probe", "catalog-alerts"} else 17):
               all_nodes = snapshot()
               if recover_keeta_dialog(all_nodes, actions, "setup"):
                   continue
@@ -632,7 +632,7 @@ jobs:
                        node.get("package") in permission_packages]
               labels = list(dict.fromkeys(label for node in nodes if (label := caption(node))))
               print(f"- Screen {page + 1}: " + " | ".join(label[:200] for label in labels[:22]), flush=True)
-              if not labels and mode in {"catalog-benchmark", "catalog-alerts"} and "confirm test location" in actions:
+              if not labels and mode == "catalog-benchmark" and "confirm test location" in actions:
                   break
               if (not labels and empty_rounds == 2 and mode == "catalog-alerts"
                       and "approved Saudi Arabia delivery region" in actions
@@ -649,7 +649,7 @@ jobs:
                       continue
                   except subprocess.SubprocessError:
                       print("- Android could not reopen Keeta after the country setup.", flush=True)
-              if not labels and empty_rounds < (7 if mode == "locale-probe" else 3):
+              if not labels and empty_rounds < (7 if mode in {"locale-probe", "catalog-alerts"} else 3):
                   empty_rounds += 1
                   time.sleep(5)
                   continue
@@ -687,7 +687,7 @@ jobs:
                       (pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-prices-shown").touch()
                       print("- Keemart visible prices: " + " | ".join(prices[:10]))
                       break
-              if mode == "locale-probe" and (
+              if mode in {"locale-probe", "catalog-alerts"} and (
                   any(re.fullmatch(r"account|my account|الحساب|حسابي", label, re.I) for label in labels)
                   or re.search(r"homepage address bar|homepage header searchbar|search for stores or items", screen, re.I)
               ):
@@ -773,8 +773,8 @@ jobs:
               print(f"- Verified Arabic interface in dedicated Keeta language probe: {probe_arabic}", flush=True)
               raise SystemExit(0)
 
-          arabic_selected = False
-          if mode == "catalog-alerts":
+          arabic_selected = probe_arabic
+          if mode == "catalog-alerts" and not arabic_selected:
               for attempt in range(4):
                   language_snapshot = snapshot()
                   if recover_keeta_dialog(language_snapshot, actions, "language settings"):
@@ -1202,6 +1202,8 @@ jobs:
                           expansions = 0
                           last_flowers = -10
                           prior_capture = None
+                          pre_expansion = set()
+                          footer_tapped = False
                           for page in range(28):
                               rows, frame, more_buttons, natural_flowers, capture = read_category_image(category)
                               if frame is None:
@@ -1221,6 +1223,7 @@ jobs:
                                       proof.paste(after, (before.width, 0))
                                       proof.save(diagnostic)
                                   prior_capture = None
+                                  print(f"- Grid {category}: {len(rows - pre_expansion)} additional card reads after waiting four seconds on the same page.", flush=True)
                               new_rows = rows - category_cards
                               category_cards.update(rows)
                               print(f"- Grid {category} page {page + 1}: {len(new_rows)} new price cards.", flush=True)
@@ -1230,14 +1233,28 @@ jobs:
                               previous_frame = frame
                               if more_buttons:
                                   print(f"- Grid {category}: {len(more_buttons)} More controls on page {page + 1}.", flush=True)
+                              if not more_buttons and not footer_tapped and 0 <= page - last_flowers <= 2:
+                                  with Image.open(io.BytesIO(capture)) as full:
+                                      footer = full.convert("L")
+                                      pixels = [footer.getpixel((width * x // 320, height * 600 // 640))
+                                                for x in range(108, 213)]
+                                      sides = [footer.getpixel((width * x // 320, height * 600 // 640))
+                                               for x in (80, 90, 230, 240)]
+                                      light_fill = sum(215 <= level <= 248 for level in pixels) >= 77
+                                      dark_label = any(level < 125 for level in pixels[24:83])
+                                      if light_fill and dark_label and min(sides) > 247:
+                                          more_buttons = [(width // 2, height * 606 // 640)]
+                                          footer_tapped = True
+                                          print("- Located the flower More footer below the delivery banner.", flush=True)
                               if more_buttons and page - last_flowers <= 4 and frame != previous_expansion:
                                   x, y = more_buttons[0]
                                   previous_expansion = frame
                                   if try_android_input("tap", str(x), str(y)):
                                       expansions += 1
                                       prior_capture = capture
+                                      pre_expansion = rows
                                       print(f"- Grid {category}: selected Show more ({expansions}).", flush=True)
-                                      time.sleep(2)
+                                      time.sleep(4)
                                       continue
                               if unchanged >= 2:
                                   print(f"- Grid {category}: no screen movement after two scrolls.", flush=True)
