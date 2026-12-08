@@ -553,6 +553,44 @@ jobs:
                   print(f"- Android could not reopen Keeta during {stage}.", flush=True)
                   return False
 
+          def complete_keeta_address(nodes, used):
+              labels = " ".join(map(caption, nodes))
+              in_selector = "homepage address selector popup" in labels.lower()
+              in_map = bool(re.search(r"google map|خرائط جوجل", labels, re.I))
+              if not in_selector and not in_map:
+                  return False
+              if re.search(r"العليا|الرياض|\briyadh\b|\bal olaya\b", labels, re.I):
+                  if tap(nodes, r"confirm (?:address|location)|تأكيد (?:العنوان|الموقع)", used,
+                         "confirm visible Riyadh address", pause=5):
+                      return True
+              if in_selector:
+                  if tap(nodes, r"use (?:my )?current location|استخدم الموقع الحالي|استخدم موقعي الحالي|استخدم موقعي",
+                         used, "resolve Riyadh from current location", pause=7):
+                      return True
+                  if tap(nodes, r"new address|add (?:new |an )?address|عنوان جديد|إضافة عنوان(?: جديد)?", used,
+                         "open address selection map", pause=6):
+                      return True
+                  if "dismiss address selector" not in used:
+                      used.add("dismiss address selector")
+                      subprocess.run(["adb", "shell", "input", "keyevent", "KEYCODE_BACK"], timeout=8, check=True)
+                      time.sleep(4)
+                      print("- Dismissed the address selector to reach account settings.", flush=True)
+                      return True
+              if not in_selector and tap(nodes, r"enter an address|search(?: for (?:a place|an address))?|أدخل عنوانًا|ابحث عن عنوان",
+                                         used, "search the map for the Riyadh test location", pause=2):
+                  subprocess.run(["adb", "shell", "input", "text", "Al%sOlaya%sRiyadh"], timeout=8, check=True)
+                  time.sleep(5)
+                  return True
+              if "search the map for the Riyadh test location" in used:
+                  matches = [node for node in nodes if re.search(r"العليا|\bal\s+olaya\b", caption(node), re.I)
+                             and not re.fullmatch(r"Al Olaya Riyadh", caption(node), re.I)]
+                  if tap(matches, r".+", used, "select the Al Olaya map suggestion", pause=6):
+                      return True
+              if not in_selector and "skip map for account settings" not in used:
+                  if tap(nodes, r"skip|تخطي|تخطّ", used, "skip map for account settings", pause=5):
+                      return True
+              return False
+
           def set_keeta_arabic(initial_nodes=None):
               print("\n### Keeta in-app language", flush=True)
               language_actions = set()
@@ -748,6 +786,8 @@ jobs:
                       print("- Keeta Android location permissions: " + ", ".join(f"{kind}={value}" for kind, value in granted))
                       time.sleep(2)
                       continue
+              if mode in {"locale-probe", "catalog-alerts"} and complete_keeta_address(nodes, actions):
+                  continue
               if tap(nodes, r"use (?:my |current )?location|use my current location|current location|locate me|استخدم موقعي|استخدم الموقع الحالي", actions, "test landmark location"):
                   continue
               if tap(nodes, r"confirm(?: delivery)? location|use this location|deliver here|تأكيد الموقع|استخدم هذا الموقع|التوصيل هنا", actions, "confirm test location"):
@@ -797,6 +837,8 @@ jobs:
                   if recover_keeta_dialog(language_snapshot, actions, "language settings"):
                       language_snapshot = snapshot()
                   current = [node for node in language_snapshot if node.get("package") == app]
+                  if complete_keeta_address(current, actions):
+                      continue
                   labels = " ".join(map(caption, current))
                   if re.search(r"homepage address bar|homepage header searchbar|search for stores or items", labels, re.I) or any(
                       re.fullmatch(r"account|my account|الحساب|حسابي", caption(node), re.I) for node in current
@@ -911,6 +953,38 @@ jobs:
                      actions, "reopened share page open-app button", pause=6):
                   link_nodes = snapshot()
               link_nodes = wait_for_shared_item(link_nodes)
+          strict_arabic = full_scan or flower_check
+          if strict_arabic and not arabic_selected:
+              # The first shared view can load while the home screen is still finishing address setup.
+              print("- Returning to Keeta home to finish the delivery address and select Arabic before scanning.", flush=True)
+              language_recovery = set()
+              try:
+                  subprocess.run(["adb", "shell", "am", "force-stop", app], timeout=8, check=True)
+                  subprocess.run(["adb", "shell", "monkey", "-p", app, "-c", "android.intent.category.LAUNCHER", "1"],
+                                 capture_output=True, timeout=18, check=True)
+              except subprocess.SubprocessError:
+                  print("- Could not relaunch Keeta home while restoring Arabic.", flush=True)
+              for attempt in range(8):
+                  time.sleep(4)
+                  current = [node for node in snapshot() if node.get("package") == app]
+                  labels = " | ".join(dict.fromkeys(caption(node) for node in current if caption(node)))
+                  print("- Language recovery screen: " + labels[:500], flush=True)
+                  if complete_keeta_address(current, language_recovery):
+                      continue
+                  if tap(current, r"confirm(?: delivery)? location|تأكيد الموقع", language_recovery,
+                         "confirm Riyadh test location", pause=5):
+                      continue
+                  if any(re.fullmatch(r"account|my account|الحساب|حسابي|homepage address bar|homepage header searchbar",
+                                      caption(node), re.I) for node in current):
+                      arabic_selected = set_keeta_arabic(current)
+                      if arabic_selected:
+                          break
+              if arabic_selected:
+                  subprocess.run(["adb", "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
+                                  "-c", "android.intent.category.BROWSABLE", "-d", link],
+                                 capture_output=True, text=True, timeout=35)
+                  time.sleep(4)
+                  link_nodes = wait_for_shared_item(snapshot())
           packages = sorted({node.get("package") for node in link_nodes if node.get("package")})
           link_labels = list(dict.fromkeys(text for node in link_nodes if (text := caption(node))))
           print("- Visible Android packages: " + (", ".join(packages) or "unavailable"))
@@ -1001,7 +1075,9 @@ jobs:
               print(f"- Timing: share link to storefront took {time.monotonic() - shared_started:.1f}s", flush=True)
               arabic_catalog = any(re.search(r"توصيل|تسوق|العروض", label) for label in visible_labels(storefront))
               print(f"- Keemart storefront Arabic verified before reading categories: {arabic_catalog}", flush=True)
-              if sizes and storefront_is_visible(storefront):
+              if strict_arabic and not arabic_catalog:
+                  print("- Stopped category reading because the Keemart storefront was not verified in Arabic.", flush=True)
+              if sizes and storefront_is_visible(storefront) and (arabic_catalog or not strict_arabic):
                   storefront_labels = visible_labels(storefront)
                   print("- Confirmed Keemart storefront: " + " | ".join(storefront_labels[:18]), flush=True)
                   scan_started = time.monotonic()
@@ -1219,7 +1295,7 @@ jobs:
                             skipped_badges += 1
                     return category_seen, page_candidates, skipped_badges
 
-                  def read_category_image(category, near_flowers=False):
+                  def read_category_image(category):
                       from concurrent.futures import ThreadPoolExecutor
                       import csv
 
@@ -1320,32 +1396,6 @@ jobs:
                               upper = min(int(word["top"]) for word in line)
                               lower = max(int(word["top"]) + int(word["height"]) for word in line)
                               buttons.append(((left + right) // 6, top + (upper + lower) // 6))
-                          if not buttons and (natural_flowers or near_flowers):
-                              # The centered More button may be too small in the full-screen OCR pass.
-                              center_x = screen_w * 30 // 100
-                              center = body.crop((center_x, 0, screen_w - center_x, body.height))
-                              center = center.resize((center.width * 4, center.height * 4), Image.Resampling.LANCZOS)
-                              center_buffer = io.BytesIO()
-                              center.save(center_buffer, format="PNG")
-                              try:
-                                  centered = subprocess.run(
-                                      ["tesseract", "stdin", "stdout", "--psm", "11", "-l",
-                                       "ara+eng" if arabic_catalog else "eng", "tsv"],
-                                      input=center_buffer.getvalue(), capture_output=True, timeout=6, check=True,
-                                      env={**os.environ, "OMP_THREAD_LIMIT": "1"},
-                                  )
-                                  for word in csv.DictReader(io.StringIO(centered.stdout.decode(errors="replace")), delimiter="\t"):
-                                      if word["level"] != "5" or float(word["conf"]) < 48:
-                                          continue
-                                      name = re.sub(r"[^\w]", "", word["text"], flags=re.UNICODE)
-                                      if not re.fullmatch(r"more|المزيد", name, re.I):
-                                          continue
-                                      x = center_x + (int(word["left"]) * 2 + int(word["width"])) // 8
-                                      y = top + (int(word["top"]) * 2 + int(word["height"])) // 8
-                                      if abs(x - screen_w // 2) <= screen_w * 12 // 100 and y < screen_h * 542 // 640:
-                                          buttons.append((x, y))
-                              except subprocess.SubprocessError:
-                                  pass
                           if not buttons:
                               # The free-delivery banner can hide the upper part of the More control.
                               footer_y = body.height - screen_h * 22 // 640
@@ -1456,17 +1506,16 @@ jobs:
                           high_discount_views = 0
                           verified_category_alerts = set()
                           stop_reason = "viewport_limit"
-                          for page in range(70 if full_scan or flower_check else 28):
+                          for page in range(70 if full_scan else 28):
                               if time.monotonic() >= deadline:
                                   stop_reason = "job_time_budget"
                                   break
-                              near_flowers = category == "Fruits & Flowers" and page - last_flowers <= 5
-                              rows, frame, more_buttons, natural_flowers, capture, high_discount_hint = read_category_image(category, near_flowers)
+                              rows, frame, more_buttons, natural_flowers, capture, high_discount_hint = read_category_image(category)
                               if frame is None:
                                   stop_reason = "unreadable_screen"
                                   print(f"- Grid {category}: scan stopped at an unreadable screen.", flush=True)
                                   break
-                              if (full_scan or flower_check) and page > 0:
+                              if strict_arabic and page > 0:
                                   active_category = category_for_tab(selected_category_tab(capture))
                                   if active_category and active_category != category:
                                       if active_category == different_category:
@@ -1517,16 +1566,6 @@ jobs:
                                   print(f"- Grid card {category}: {name} | SAR {', '.join(prices)}", flush=True)
                               unchanged = unchanged + 1 if frame == previous_frame else 0
                               previous_frame = frame
-                              if not more_buttons and near_flowers and not expansions:
-                                  for node in keeta_ui(compressed_only=True):
-                                      if not re.fullmatch(r"(?:show |view |see |load )?more|(?:عرض )?المزيد", caption(node), re.I):
-                                          continue
-                                      bounds = [int(n) for n in re.findall(r"\d+", node.get("bounds", ""))]
-                                      if len(bounds) == 4 and bounds[0] < bounds[2] and bounds[1] < bounds[3]:
-                                          x = (bounds[0] + bounds[2]) // 2
-                                          y = (bounds[1] + bounds[3]) // 2
-                                          if abs(x - width // 2) <= width * 15 // 100 and height * 190 // 640 < y < height * 610 // 640:
-                                              more_buttons.append((x, y))
                               if more_buttons:
                                   print(f"- Grid {category}: {len(more_buttons)} More controls on page {page + 1}.", flush=True)
                               if not more_buttons and not footer_tapped and 0 <= page - last_flowers <= 2:
@@ -1558,8 +1597,7 @@ jobs:
                                   stop_reason = "no_screen_movement"
                                   print(f"- Grid {category}: no screen movement after two scrolls.", flush=True)
                                   break
-                              reading_expansion = rows_before_first_more is not None and more_result_pages < 4
-                              swipe_end = 449 if expanded_previous_view or reading_expansion or page - last_flowers <= 5 else 260
+                              swipe_end = 407 if expanded_previous_view or page - last_flowers <= 4 else 260
                               if not try_android_input("swipe", str(width * 155 // 320), str(height * 505 // 640),
                                                        str(width * 155 // 320), str(height * swipe_end // 640), "490"):
                                   stop_reason = "swipe_failed"
@@ -1637,7 +1675,7 @@ jobs:
                   summarize("Benchmark blocked before opening the storefront", storefront or link_nodes)
                   if full_scan or flower_check:
                       report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-full-scan.json"
-                      report.write_text(json.dumps({"status": "storefront_not_reached",
+                      report.write_text(json.dumps({"status": "arabic_storefront_not_verified" if not arabic_catalog else "storefront_not_reached",
                                                     "arabic_verified": arabic_catalog,
                                                     "categories": {}}, ensure_ascii=False, indent=2),
                                         encoding="utf-8")
@@ -1709,7 +1747,7 @@ jobs:
                       print("- The storefront was not confirmed after closing the product.")
               else:
                   print("- The share link did not reach the verified product screen.")
-          if mode == "catalog-alerts" and not arabic_selected and not (full_scan or flower_check):
+          if mode == "catalog-alerts" and not arabic_selected and not strict_arabic:
               print("- Reopening Keeta home to reach its language preference after the completed scan.", flush=True)
               try:
                   subprocess.run(["adb", "shell", "am", "force-stop", app], timeout=8, check=True)
@@ -1839,7 +1877,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 2
 
-      - name: Check flower expansion and report storefront language
+      - name: Check Arabic storefront and flower expansion
         if: ${{ github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || inputs.check_mode == 'arabic-flower-check' }}
         shell: bash
         run: |
@@ -1848,12 +1886,13 @@ jobs:
           report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-full-scan.json"
           result = json.loads(report.read_text()) if report.exists() else {}
           flowers = result.get("categories", {}).get("Fruits & Flowers", {})
-          print(f"Storefront verified in Arabic: {result.get('arabic_verified', False)}.", flush=True)
+          if not result.get("arabic_verified"):
+              raise SystemExit("Arabic storefront was not verified.")
           if not flowers.get("more_presses"):
               raise SystemExit("Flower grid check did not select More.")
           if not flowers.get("new_card_reads_after_more"):
               raise SystemExit("No new card was read after More and the follow-up scrolls.")
-          print(f"Flower More presses: {flowers['more_presses']}.")
+          print(f"Arabic storefront verified. Flower More presses: {flowers['more_presses']}.")
           print(f"New card reads after More: {flowers['new_card_reads_after_more']}.")
           PY
 
