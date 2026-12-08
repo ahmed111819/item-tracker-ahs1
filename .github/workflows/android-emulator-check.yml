@@ -624,6 +624,15 @@ jobs:
                   print("- No supported next control was visible.")
               break
           print(f"- Timing: initial Keeta setup ended after {time.monotonic() - ui_started:.1f}s", flush=True)
+          def try_android_input(*args):
+              try:
+                  subprocess.run(["adb", "shell", "input", *args], timeout=8, check=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  return True
+              except subprocess.SubprocessError:
+                  print("- Android UI input stalled: " + args[0], flush=True)
+                  return False
+
           def set_keeta_arabic():
               print("\n### Keeta in-app language", flush=True)
               language_actions = set()
@@ -912,22 +921,24 @@ jobs:
                               choice = [node for node in nodes if re.fullmatch(category_pattern, caption(node), re.I)]
                               if choice:
                                   break
-                              subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
-                                              str(height * 474 // 640), str(width * 155 // 320),
-                                              str(height * 235 // 640), "430"], timeout=8, check=True)
+                              if not try_android_input("swipe", str(width * 155 // 320),
+                                                       str(height * 474 // 640), str(width * 155 // 320),
+                                                       str(height * 235 // 640), "430"):
+                                  break
                               time.sleep(1.5)
                               nodes = keeta_ui()
                           else:
                               print(f"- Benchmark category {category}: no visible category link.", flush=True)
                               continue
-                          if not tap(choice, category_pattern, actions, f"benchmark open {category}", pause=4):
+                          if not choice or not tap(choice, category_pattern, actions, f"benchmark open {category}", pause=4):
                               print(f"- Benchmark category {category}: could not tap its category link.", flush=True)
                               continue
 
                       previous = []
                       category_seen = set()
                       for page in range(3):
-                          listing_nodes = keeta_ui(compressed_only=(category != "Storefront offers"))
+                          listing_nodes = (storefront if category == "Storefront offers" and page == 0
+                                           else keeta_ui(compressed_only=(category != "Storefront offers")))
                           labels = summarize(f"Benchmark {category} viewport {page + 1}", listing_nodes, limit=55)
                           if not labels and category != "Storefront offers":
                               print(f"- Benchmark {category}: reading the screen because Android had no accessible labels.", flush=True)
@@ -999,16 +1010,17 @@ jobs:
                                                  timeout=8, check=True)
                                   time.sleep(3)
                           if page < 2:
-                              subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
-                                              str(height * 474 // 640), str(width * 155 // 320),
-                                              str(height * 235 // 640), "430"], timeout=8, check=True)
+                              if not try_android_input("swipe", str(width * 155 // 320),
+                                                       str(height * 474 // 640), str(width * 155 // 320),
+                                                       str(height * 235 // 640), "430"):
+                                  break
                               time.sleep(2)
                       for name, current, original, percent in sorted(category_seen)[:8]:
                           print(f"- Verified {category} listing: {name} | SAR {current} / SAR {original} | {percent}%", flush=True)
                       print(f"- Timing: {category} took {time.monotonic() - category_started:.1f}s; "
                             f"verified price pairs: {len(category_seen)}", flush=True)
                       if category != "Storefront offers":
-                          subprocess.run(["adb", "shell", "input", "keyevent", "KEYCODE_BACK"], timeout=8, check=True)
+                          try_android_input("keyevent", "KEYCODE_BACK")
                           time.sleep(3)
 
                   print(f"- Benchmark price pairs verified: {len(listing_names)}", flush=True)
@@ -1096,9 +1108,12 @@ jobs:
                   print("- The share link did not reach the verified product screen.")
           if mode == "catalog-alerts" and not arabic_selected:
               print("- Reopening Keeta home to reach its language preference after the completed scan.", flush=True)
-              subprocess.run(["adb", "shell", "am", "force-stop", app], timeout=8, check=True)
-              subprocess.run(["adb", "shell", "monkey", "-p", app, "-c", "android.intent.category.LAUNCHER", "1"],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=18, check=False)
+              try:
+                  subprocess.run(["adb", "shell", "am", "force-stop", app], timeout=8, check=True)
+                  subprocess.run(["adb", "shell", "monkey", "-p", app, "-c", "android.intent.category.LAUNCHER", "1"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=18, check=True)
+              except subprocess.SubprocessError:
+                  print("- Keeta home could not reopen for the language check.", flush=True)
               for locale_retry in range(3):
                   time.sleep(5)
                   if set_keeta_arabic():
