@@ -153,11 +153,16 @@ jobs:
 
       - name: Prepare category screen reader
         if: ${{ inputs.check_mode == 'arabic-flower-check' || (inputs.check_mode || 'catalog-benchmark') == 'catalog-benchmark' || (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan') || inputs.check_mode == 'full-catalog' }}
+        timeout-minutes: 4
         shell: bash
         run: |
           if ! command -v tesseract >/dev/null || ! /usr/bin/python3 -c 'import PIL' 2>/dev/null || ! tesseract --list-langs 2>/dev/null | grep -Fxq ara; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-ara python3-pil
+            apt_options=(-o Acquire::Retries=1 -o Acquire::http::Timeout=12 -o Acquire::https::Timeout=12 -o DPkg::Lock::Timeout=15)
+            packages=(tesseract-ocr tesseract-ocr-ara python3-pil)
+            if ! sudo timeout 65s apt-get "${apt_options[@]}" install -y -qq --no-install-recommends "${packages[@]}"; then
+              sudo timeout 65s apt-get "${apt_options[@]}" update -qq
+              sudo timeout 65s apt-get "${apt_options[@]}" install -y -qq --no-install-recommends "${packages[@]}"
+            fi
           fi
 
       - name: Boot Android and launch Keeta
