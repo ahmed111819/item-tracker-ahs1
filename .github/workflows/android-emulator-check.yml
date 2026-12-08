@@ -20,7 +20,7 @@ on:
           - full-catalog
           - arabic-flower-check
       send_full_alerts:
-        description: "Send verified 70% or higher deals after the full scan"
+        description: "Send verified 70% or higher deals during the full scan"
         type: boolean
         default: false
 
@@ -225,19 +225,20 @@ jobs:
               });
               for (const row of JSON.parse(data)) {
                 const current = Math.round(Number(row.current) * 100);
-                const original = Math.round(Number(row.original) * 100);
+                const original = row.original ? Math.round(Number(row.original) * 100) : null;
                 if (typeof row.name !== "string" || !row.name.trim() || !Number.isSafeInteger(current) ||
-                    !Number.isSafeInteger(original) || current <= 0 || original <= current ||
-                    !Number.isInteger(row.percent) || row.percent < 70 || (original - current) * 100 < original * 70) continue;
-                const key = [row.name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase(), current, original].join("|");
+                    current <= 0 || !Number.isInteger(row.percent) || row.percent < 70 || row.percent > 99) continue;
+                if (original !== null && (!Number.isSafeInteger(original) || original <= current ||
+                    Math.abs((original - current) * 100 / original - row.percent) > 1)) continue;
+                const key = [row.name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase(), current, row.percent].join("|");
                 if (attempted.has(key)) continue;
                 attempted.add(key);
-                const discount = Math.floor((original - current) * 100 / original);
+                const discount = row.percent;
                 const text = [
                   "🔥 عرض كيتا مارت | خصم " + discount + "٪",
                   row.name,
                   "السعر الحالي: " + row.current + " ريال",
-                  "السعر السابق: " + row.original + " ريال",
+                  ...(row.original ? ["السعر السابق: " + row.original + " ريال"] : []),
                   "الموقع: الرياض، حسب عنوان التوصيل في المحاكي",
                 ].join("\n");
                 try {
@@ -557,7 +558,8 @@ jobs:
             echo "- An Android system activity or another screen was in the foreground" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
-          /usr/bin/python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          scan_status=0
+          /usr/bin/python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY" || scan_status=$?
           import os
           import pathlib
           import json
@@ -916,6 +918,29 @@ jobs:
                   print("- No supported next control was visible.")
               break
           print(f"- Timing: initial Keeta setup ended after {time.monotonic() - ui_started:.1f}s", flush=True)
+          issue_paths = {}
+
+          def record_issue(kind, category=None, capture=None):
+              identity = (kind, category)
+              if identity in issue_paths:
+                  return issue_paths[identity]
+              slug = re.sub(r"[^A-Za-z0-9]+", "-", category or "catalog").strip("-").lower()
+              filename = f"{len(issue_paths) + 1:03d}-{kind}-{slug}.png"
+              try:
+                  if capture is None:
+                      capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=4)
+                  if not capture.startswith(b"\x89PNG\r\n\x1a\n"):
+                      return None
+                  directory = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-issues"
+                  directory.mkdir(mode=0o700, exist_ok=True)
+                  (directory / filename).write_bytes(capture)
+                  issue_paths[identity] = filename
+                  print(f"- Captured {kind} screen for {category or 'catalog'}: {filename}", flush=True)
+                  return filename
+              except (OSError, subprocess.SubprocessError):
+                  print(f"- Could not capture {kind} screen for {category or 'catalog'}.", flush=True)
+                  return None
+
           def try_android_input(*args):
               try:
                   subprocess.run(["adb", "shell", "input", *args], timeout=8, check=True,
@@ -1154,6 +1179,37 @@ jobs:
                       current = wait_for_shared_item(snapshot())
               return storefront
 
+          def recover_storefront(sizes):
+              controls_used = set()
+              nodes = keeta_ui(compressed_only=True, dump_timeout=6)
+              if storefront_is_visible(nodes):
+                  return nodes
+              for attempt in range(3):
+                  labels = " ".join(visible_labels(nodes))
+                  if re.search(r"locating|جاري تحديد|جارٍ تحديد|تحديد موقعك", labels, re.I):
+                      record_issue("locating")
+                      try:
+                          subprocess.run(["adb", "emu", "geo", "fix", "46.6753758", "24.7118668"],
+                                         timeout=5, check=False, capture_output=True)
+                      except subprocess.SubprocessError:
+                          print("- Android did not accept the location refresh.", flush=True)
+                  try:
+                      if complete_keeta_address(nodes, controls_used):
+                          nodes = keeta_ui(compressed_only=True, dump_timeout=6)
+                          if storefront_is_visible(nodes):
+                              return nodes
+                  except subprocess.SubprocessError:
+                      pass
+                  if tap(nodes, r"keemart|كيمارت|كي مارت|كيتا مارت", controls_used, "reopen Keemart from home", pause=3):
+                      nodes = keeta_ui(compressed_only=True, dump_timeout=6)
+                      if storefront_is_visible(nodes):
+                          return nodes
+                  time.sleep(3)
+                  nodes = keeta_ui(compressed_only=True, dump_timeout=6)
+                  if storefront_is_visible(nodes):
+                      return nodes
+              return open_storefront(nodes, sizes)
+
           display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
           sizes = re.findall(r"(\d+)x(\d+)", display)
           if mode == "reuse-smoke":
@@ -1195,13 +1251,33 @@ jobs:
               arabic_catalog = any(re.search(r"توصيل|تسوق|العروض", label) for label in visible_labels(storefront))
               print(f"- Keemart storefront Arabic verified before reading categories: {arabic_catalog}", flush=True)
               if full_scan and not arabic_catalog:
+                  record_issue("arabic-unavailable")
                   print("- Arabic was unavailable. Continuing the full catalog scan in English.", flush=True)
               if sizes and storefront_is_visible(storefront) and (arabic_catalog or not strict_arabic or category_swipe_probe or full_scan):
                   storefront_labels = visible_labels(storefront)
                   print("- Confirmed Keemart storefront: " + " | ".join(storefront_labels[:18]), flush=True)
                   scan_started = time.monotonic()
                   width, height = map(int, sizes[-1])
-                  discount_badge = re.compile(r"(?:(\d{1,2})[%٪]\s*off|خصم\s*[%٪]?\s*(\d{1,2})\s*[%٪]?|(\d{1,2})\s*[%٪]\s*خصم)", re.I)
+                  discount_badge = re.compile(
+                      r"(?:(\d{1,2})\s*[%٪]\s*off|خصم\s*[%٪]?\s*(\d{1,2})\s*[%٪]?|"
+                      r"(\d{1,2})\s*[%٪]\s*خصم|[-−]\s*(\d{1,2})\s*[%٪])", re.I,
+                  )
+                  normalized_digits = str.maketrans("٠١٢٣٤٥٦٧٨٩٫", "0123456789.")
+                  discount_title_exclusions = re.compile(
+                      r"out of stock|free delivery|only \d|day low|add to cart|options|select|sold out|per unit|"
+                      r"first.order|voucher|combo deals|buy\s+\d+|متبق|نفد|غير متوفر|خيارات|أضف إلى السلة|"
+                      r"توصيل مجاني|الطلب الأول|قسيمة|اشتر\s+\d+", re.I,
+                  )
+
+                  def text_price_pair(prices, percent):
+                      positive = sorted({price for price in prices if price > 0})
+                      if len(positive) == 1:
+                          return str(positive[0]), ""
+                      if len(positive) == 2:
+                          current, original = positive
+                          if abs((original - current) * 100 / original - percent) <= 1:
+                              return str(current), str(original)
+                      return None
                   currency_price = re.compile(r"(?:SAR|﷼|⃁|ر\.?س\.?)?\s*(\d+\.\d{2})\s*(?:SAR|﷼|⃁|ر\.?س\.?)?", re.I)
 
                   def prices_in(labels):
@@ -1219,7 +1295,7 @@ jobs:
 
                   def publish_verified_alerts():
                       pending = alert_report.with_suffix(".tmp")
-                      rows = [{"name": item[0], "current": item[1], "original": item[2], "percent": item[3]}
+                      rows = [{"name": item[0], "current": item[1], "original": item[2] or None, "percent": item[3]}
                               for item in sorted(verified_alerts)]
                       pending.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
                       pending.replace(alert_report)
@@ -1368,16 +1444,27 @@ jobs:
                   english_categories = {category_key(name): name for name in category_patterns}
                   english_categories["waterandice"] = "Water & lce"
 
-                  def category_for_tab(label):
-                      return english_categories.get(category_key(label)) or next(
+                  def category_for_tab(label, *, tolerate_ocr=False):
+                      key = category_key(label)
+                      exact = english_categories.get(key) or next(
                           (name for name, pattern in category_patterns.items()
                            if re.fullmatch(pattern, label, re.I)), None
                       )
+                      if exact or not tolerate_ocr or len(key) < 8:
+                          return exact
+                      from difflib import SequenceMatcher
+                      ranked = sorted(
+                          (max(SequenceMatcher(None, key, category_key(alias)).ratio()
+                               for alias in [name, *aliases.split("|")]), name)
+                          for name, aliases in arabic_category_aliases.items()
+                      )
+                      score, closest = ranked[-1]
+                      return closest if score >= 0.86 and score - ranked[-2][0] >= 0.09 else None
 
                   def category_grid_is_visible(category):
                       label = selected_category_tab()
                       print(f"- Active grid tab for {category}: {label or 'unreadable'}", flush=True)
-                      return category_for_tab(label) == category
+                      return category_for_tab(label, tolerate_ocr=True) == category
 
                   def strip_image():
                       capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
@@ -1509,60 +1596,116 @@ jobs:
                       raise SystemExit(0 if result["opened"] else 1)
 
                   def verify_cards(listing_nodes):
-                    page_candidates = set()
-                    category_seen = set()
-                    skipped_badges = 0
-                    for node in listing_nodes:
-                        badge = discount_badge.fullmatch(caption(node))
-                        if not badge:
-                            continue
-                        percent = int(next(group for group in badge.groups() if group is not None))
-                        ancestor = node
-                        paired = False
-                        for depth in range(6):
-                            ancestor = node_parents.get(ancestor)
-                            if ancestor is None:
-                                break
-                            cluster = visible_labels(list(ancestor.iter("node")))
-                            if len(cluster) > 12:
-                                break
-                            prices = prices_in(cluster)
-                            if len(prices) != 2 or len(set(prices)) != 2:
-                                continue
-                            if sum(bool(discount_badge.fullmatch(label)) for label in cluster) != 1:
-                                continue
-                            names = [label for label in cluster if len(label) >= 8 and len(label.split()) >= 2
-                                     and not discount_badge.fullmatch(label)
-                                     and not re.search(r"out of stock|free delivery|only \d|day low|"
-                                                       r"add to cart|options|select|sold out|per unit|متبق|نفد|غير متوفر|خيارات|أضف إلى السلة|توصيل مجاني",
-                                                       label, re.I)
-                                     and re.search(r"[A-Za-z\u0600-\u06ff]{3}", label)]
-                            if len(names) != 1:
-                                continue
-                            current, original = sorted(prices)
-                            difference = (original - current) * 100 / original
-                            if current <= 0 or abs(difference - percent) > 1 or any(re.search(
-                                  r"first.order|combo deals|buy\s+\d+|voucher|عرض أول طلب|الطلب الأول|قسيمة|اشتر\s+\d+",
-                                  label, re.I) for label in cluster
-                              ):
-                                continue
-                            available = any(re.search(r"^add(?: to cart)?$|^أضف(?: إلى السلة)?$|"
-                                                      r"^only \d+ left$|متبق[يٍ]", caption(child), re.I)
-                                            for child in ancestor.iter("node"))
-                            available = available and not any(re.search(
-                                r"out of stock|sold out|نفد|غير متوفر", text, re.I) for text in cluster
-                            )
-                            item = (names[0], str(current), str(original), percent)
-                            category_seen.add(item)
-                            if percent >= 70 and difference >= 70 and available:
-                                page_candidates.add(item)
-                            paired = True
-                            break
-                        if percent >= 70 and not paired:
-                            skipped_badges += 1
-                    return category_seen, page_candidates, skipped_badges
+                      page_candidates = set()
+                      category_seen = set()
+                      skipped_badges = 0
+                      for node in listing_nodes:
+                          badge = discount_badge.fullmatch(caption(node).translate(normalized_digits))
+                          if not badge:
+                              continue
+                          percent = int(next(group for group in badge.groups() if group is not None))
+                          ancestor = node
+                          paired = False
+                          for depth in range(6):
+                              ancestor = node_parents.get(ancestor)
+                              if ancestor is None:
+                                  break
+                              cluster = visible_labels(list(ancestor.iter("node")))
+                              if len(cluster) > 12:
+                                  break
+                              if sum(bool(discount_badge.fullmatch(label.translate(normalized_digits)))
+                                     for label in cluster) != 1:
+                                  continue
+                              pair = text_price_pair(prices_in(cluster), percent)
+                              if not pair:
+                                  continue
+                              names = [label for label in cluster if len(label) >= 4
+                                       and not discount_badge.fullmatch(label.translate(normalized_digits))
+                                       and not discount_title_exclusions.search(label)
+                                       and re.search(r"[A-Za-z\u0600-\u06ff]{3}", label)
+                                       and not re.fullmatch(r"\d+\s*(?:ml|kg|g|pc|غ|مل)", label, re.I)]
+                              if len(names) != 1:
+                                  continue
+                              item = (names[0], *pair, percent)
+                              category_seen.add(item)
+                              if 70 <= percent <= 99:
+                                  page_candidates.add(item)
+                              paired = True
+                              break
+                          if 70 <= percent <= 99 and not paired:
+                              skipped_badges += 1
+                      return category_seen, page_candidates, skipped_badges
 
-                  def read_category_image(category):
+                  def confirm_visible_ocr_offers(capture):
+                      import csv
+                      from concurrent.futures import ThreadPoolExecutor
+
+                      def inspect_column(column):
+                          with Image.open(io.BytesIO(capture)) as image:
+                              width, height = image.size
+                              tile = image.crop((column * width // 3, height * 174 // 640,
+                                                 (column + 1) * width // 3, height * 586 // 640)).convert("L")
+                          transcripts = []
+                          for scale in (3, 4):
+                              enlarged = tile.resize((tile.width * scale, tile.height * scale), Image.Resampling.LANCZOS)
+                              bitmap = io.BytesIO()
+                              enlarged.save(bitmap, format="PNG")
+                              result = subprocess.run(
+                                  ["tesseract", "stdin", "stdout", "--psm", "11", "-l", "ara+eng" if arabic_catalog else "eng", "tsv"],
+                                  input=bitmap.getvalue(), capture_output=True, timeout=5, check=True,
+                                  env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+                              )
+                              lines = {}
+                              for word in csv.DictReader(io.StringIO(result.stdout.decode(errors="replace")), delimiter="\t"):
+                                  if word["level"] != "5" or not word["text"] or float(word["conf"]) < 55:
+                                      continue
+                                  identity = tuple(word[key] for key in ("block_num", "par_num", "line_num"))
+                                  top, labels = lines.setdefault(identity, (int(word["top"]) // scale, []))
+                                  labels.append(word["text"].translate(normalized_digits))
+                              labels = sorted((top, " ".join(words).strip("\u200e\u200f\u2066\u2067\u2068\u2069"))
+                                              for top, words in lines.values())
+                              offers = set()
+                              for index, (y, label) in enumerate(labels):
+                                  price_strings = re.findall(r"(?<![\d.])\d{1,4}\.\d{2}(?![\d.])", label)
+                                  if not price_strings:
+                                      continue
+                                  # Require the discount close to this price, in this column, with
+                                  # no intervening price, title or checkout/marketing banner.
+                                  region = [(y, label)]
+                                  for yy, line in reversed(labels[max(0, index - 2):index]):
+                                      if y - yy > tile.height * 0.075 or re.search(r"\d+\.\d{2}", line):
+                                          break
+                                      region.append((yy, line))
+                                  matches = []
+                                  for yy, line in region:
+                                      discount = re.search(
+                                          r"(?:(?<!\d)([7-9]\d)\s*[%٪]\s*(?:off\b|خصم)|"
+                                          r"(?:خصم\s*[%٪]?|[-−])\s*([7-9]\d)\s*[%٪])",
+                                          line, re.I,
+                                      )
+                                      if discount and not discount_title_exclusions.search(line):
+                                          matches.append(int(next(group for group in discount.groups() if group)))
+                                  if len(matches) != 1:
+                                      continue
+                                  pair = text_price_pair([Decimal(price) for price in price_strings], matches[0])
+                                  if not pair:
+                                      continue
+                                  for yy, name in labels[index + 1:index + 4]:
+                                      if yy - y > tile.height * 0.095 or re.search(r"[٪%]|\d+\.\d{2}", name):
+                                          break
+                                      if not discount_title_exclusions.search(name) and re.search(r"[A-Za-z\u0621-\u064a]{4}", name):
+                                          offers.add((name.strip(" .…|"), *pair, matches[0]))
+                                          break
+                              transcripts.append(offers)
+                          return transcripts[0] & transcripts[1]
+
+                      try:
+                          with ThreadPoolExecutor(max_workers=3) as workers:
+                              return set().union(*workers.map(inspect_column, range(3)))
+                      except (OSError, subprocess.SubprocessError, ValueError):
+                          return set()
+
+                  def read_category_image(category, *, near_flowers=False):
                       from concurrent.futures import ThreadPoolExecutor
                       import csv
 
@@ -1663,6 +1806,32 @@ jobs:
                               upper = min(int(word["top"]) for word in line)
                               lower = max(int(word["top"]) + int(word["height"]) for word in line)
                               buttons.append(((left + right) // 6, top + (upper + lower) // 6))
+                          if not buttons and (natural_flowers or near_flowers):
+                              center_x = screen_w * 29 // 100
+                              center = body.crop((center_x, 0, screen_w - center_x, body.height))
+                              center = center.resize((center.width * 4, center.height * 4), Image.Resampling.LANCZOS)
+                              bitmap = io.BytesIO()
+                              center.save(bitmap, format="PNG")
+                              try:
+                                  result = subprocess.run(
+                                      ["tesseract", "stdin", "stdout", "--psm", "11", "-l",
+                                       "ara+eng" if arabic_catalog else "eng", "tsv"],
+                                      input=bitmap.getvalue(), capture_output=True, timeout=5, check=True,
+                                      env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+                                  )
+                                  for word in csv.DictReader(io.StringIO(result.stdout.decode(errors="replace")),
+                                                             delimiter="\t"):
+                                      if word["level"] != "5" or float(word["conf"]) < 52:
+                                          continue
+                                      name = re.sub(r"[^\w]", "", word["text"])
+                                      if not re.fullmatch(r"more|المزيد", name, re.I):
+                                          continue
+                                      x = center_x + (int(word["left"]) * 2 + int(word["width"])) // 8
+                                      y = top + (int(word["top"]) * 2 + int(word["height"])) // 8
+                                      if abs(x - screen_w // 2) <= screen_w * 12 // 100 and y < screen_h * 542 // 640:
+                                          buttons.append((x, y))
+                              except (OSError, subprocess.SubprocessError, ValueError):
+                                  pass
                           if not buttons:
                               # The free-delivery banner can hide the upper part of the More control.
                               footer_y = body.height - screen_h * 22 // 640
@@ -1699,14 +1868,19 @@ jobs:
                   else:
                       targets = tuple(arabic_category_aliases) if full_scan else ("Fruits & Flowers",)
                   coverage["planned_categories"] = list(targets)
-                  retryable_categories = {"category_link_not_found", "category_input_failed", "category_header_not_verified"}
+                  retryable_categories = {
+                      "category_link_not_found", "category_input_failed", "category_header_not_verified",
+                      "storefront_recovery_failed", "unreadable_screen", "keeta_ui_unavailable",
+                  }
                   scan_order = ("Storefront offers", *targets, *(targets if full_scan else ()))
                   last_grid = None
+                  storefront_lost = False
+                  failed_recoveries = 0
                   for index, category in enumerate(scan_order):
                       retry = index > len(targets)
                       if retry:
                           prior = coverage["categories"].get(category, {})
-                          if prior.get("status") not in retryable_categories:
+                          if prior.get("status") not in retryable_categories and prior.get("cards"):
                               continue
                           actions.discard(f"benchmark open {category}")
                           print(f"- Retrying {category} after {prior['status']}.", flush=True)
@@ -1718,6 +1892,26 @@ jobs:
                           coverage["categories"][category] = {"status": "seeking", "attempt": 2 if retry else 1}
                           save_progress()
                       entered_from_strip = False
+                      if full_scan and storefront_lost:
+                          if failed_recoveries == 2:
+                              try:
+                                  subprocess.run(["adb", "shell", "am", "force-stop", app],
+                                                 timeout=8, check=True, capture_output=True)
+                              except subprocess.SubprocessError:
+                                  print("- Keeta could not be restarted during storefront recovery.", flush=True)
+                          current_storefront = recover_storefront(sizes)
+                          if not storefront_is_visible(current_storefront):
+                              record_issue("storefront-recovery-failed", category)
+                              coverage["categories"][category].update(status="storefront_recovery_failed")
+                              save_progress()
+                              failed_recoveries += 1
+                              if failed_recoveries >= 4:
+                                  print("- Storefront unavailable after four recovery cycles. Remaining categories are listed in coverage.", flush=True)
+                                  break
+                              continue
+                          failed_recoveries = 0
+                          storefront_lost = False
+                          last_grid = None
                       if full_scan and last_grid is not None:
                           # Returning to an earlier missing category should first reverse the usual traversal.
                           entered_from_strip = open_category_from_strip(category, reverse_first=retry)
@@ -1731,12 +1925,15 @@ jobs:
                                   if storefront_is_visible(current_storefront):
                                       break
                               if not storefront_is_visible(current_storefront):
-                                  current_storefront = open_storefront([], sizes)
+                                  current_storefront = recover_storefront(sizes)
                               if not storefront_is_visible(current_storefront):
-                                  print(f"- Could not recover the storefront after searching for {category}.", flush=True)
+                                  print(f"- Deferring {category} after losing the storefront; recovery continues.", flush=True)
+                                  record_issue("storefront-recovery-failed", category)
                                   coverage["categories"][category].update(status="storefront_recovery_failed")
                                   save_progress()
-                                  break
+                                  storefront_lost = True
+                                  failed_recoveries = 1
+                                  continue
                               last_grid = None
                       if category != "Storefront offers" and not entered_from_strip:
                           nodes = keeta_ui(compressed_only=full_scan, dump_timeout=7 if full_scan else 16)
@@ -1769,12 +1966,14 @@ jobs:
                               if choice:
                                   break
                           if not choice:
+                              record_issue("category-not-found", category)
                               print(f"- Benchmark category {category}: no visible category link.", flush=True)
                               if full_scan or flower_check:
                                   coverage["categories"][category].update(status="category_link_not_found", seconds=round(time.monotonic()-category_started, 1))
                                   save_progress()
                               continue
                           if not tap(choice, re.escape(caption(choice[0])), actions, f"benchmark open {category}", pause=2):
+                              record_issue("category-tap-failed", category)
                               print(f"- Benchmark category {category}: could not tap its category link.", flush=True)
                               if full_scan or flower_check:
                                   coverage["categories"][category].update(status="category_input_failed", seconds=round(time.monotonic()-category_started, 1))
@@ -1785,12 +1984,13 @@ jobs:
                           if not entered_from_strip and not category_grid_is_visible(category):
                               time.sleep(2)
                               if not category_grid_is_visible(category):
+                                  record_issue("category-header-unverified", category)
                                   print(f"- Grid {category}: active category could not be verified; skipping its prices.", flush=True)
                                   if full_scan or flower_check:
                                       coverage["categories"][category].update(status="category_header_not_verified", seconds=round(time.monotonic()-category_started, 1))
                                       save_progress()
                                   if full_scan:
-                                      last_grid = category_for_tab(selected_category_tab())
+                                      last_grid = category_for_tab(selected_category_tab(), tolerate_ocr=True)
                                       if last_grid is None:
                                           try_android_input("keyevent", "KEYCODE_BACK")
                                           time.sleep(1.2)
@@ -1827,13 +2027,17 @@ jobs:
                               if time.monotonic() >= deadline:
                                   stop_reason = "job_time_budget"
                                   break
-                              rows, frame, more_buttons, natural_flowers, capture, high_discount_hint = read_category_image(category)
+                              near_flowers = category == "Fruits & Flowers" and page - last_flowers <= 5
+                              rows, frame, more_buttons, natural_flowers, capture, high_discount_hint = read_category_image(
+                                  category, near_flowers=near_flowers
+                              )
                               if frame is None:
                                   stop_reason = "unreadable_screen"
+                                  record_issue("unreadable-grid", category)
                                   print(f"- Grid {category}: scan stopped at an unreadable screen.", flush=True)
                                   break
                               if strict_arabic and page > 0:
-                                  active_category = category_for_tab(selected_category_tab(capture))
+                                  active_category = category_for_tab(selected_category_tab(capture), tolerate_ocr=True)
                                   if active_category and active_category != category:
                                       if active_category == different_category:
                                           stop_reason = "active_category_changed"
@@ -1847,10 +2051,15 @@ jobs:
                                       unreadable_tab_frames += 1
                                       if page % 5 == 0 and not keeta_ui(compressed_only=True, dump_timeout=5):
                                           stop_reason = "keeta_ui_unavailable"
+                                          record_issue("keeta-ui-unavailable", category, capture)
                                           break
                               if full_alerts and high_discount_hint:
                                   high_discount_views += 1
                                   observed, eligible, skipped = verify_cards(keeta_ui(compressed_only=True, dump_timeout=6))
+                                  if not eligible:
+                                      eligible = confirm_visible_ocr_offers(capture)
+                                  if not eligible:
+                                      record_issue("unconfirmed-discount", category, capture)
                                   listing_names.update(observed)
                                   qualifying.update(eligible)
                                   if eligible - verified_alerts:
@@ -1918,15 +2127,20 @@ jobs:
                                   break
                               reading_expansion = rows_before_first_more is not None and more_result_pages < 4
                               swipe_end = 449 if expanded_previous_view or (full_scan and reading_expansion) else (
-                                  407 if page - last_flowers <= 4 else 260
+                                  449 if near_flowers else 407 if page - last_flowers <= 4 else 260
                               )
                               if not try_android_input("swipe", str(width * 155 // 320), str(height * 505 // 640),
                                                        str(width * 155 // 320), str(height * swipe_end // 640), "490"):
                                   stop_reason = "swipe_failed"
+                                  record_issue("grid-swipe-failed", category, capture)
                                   break
                               time.sleep(1.2)
                           else:
+                              if not speed_check:
+                                  record_issue("viewport-limit", category, capture)
                               print(f"- Grid {category}: reached the viewport limit.", flush=True)
+                          if category == "Fruits & Flowers" and last_flowers >= 0 and not expansions and not speed_check:
+                              record_issue("more-not-found", category)
                           print(f"- Grid {category}: {expansions} Show more buttons selected.", flush=True)
                           ocr_card_count += len(category_cards)
                           if full_scan or flower_check:
@@ -1987,15 +2201,16 @@ jobs:
 
                   if full_scan or flower_check:
                       coverage["categories_with_card_reads"] = sum(bool(row.get("cards")) for row in coverage["categories"].values())
-                      coverage["total_reading_seconds_for_opened_categories"] = round(
-                          sum(row.get("reading_seconds", 0) for row in coverage["categories"].values()), 1
-                      )
-                      coverage["total_navigation_seconds_for_opened_categories"] = round(
-                          sum(row.get("navigation_seconds", 0) for row in coverage["categories"].values()), 1
-                      )
                       coverage["categories_without_card_reads"] = [target for target in targets
                                                                   if not coverage["categories"].get(target, {}).get("cards")]
-                      coverage["status"] = "time_budget_reached" if time.monotonic() >= deadline else "targets_attempted"
+                      coverage["issue_images"] = [{"issue": kind, "category": category, "file": filename.removesuffix(".png") + ".encrypted.json"}
+                                                  for (kind, category), filename in issue_paths.items()]
+                      coverage["status"] = (
+                          "time_budget_reached" if time.monotonic() >= deadline
+                          else "partial_coverage" if coverage["categories_without_card_reads"]
+                          else "all_categories_read"
+                      )
+                      print(f"- Coverage: {coverage['categories_with_card_reads']}/{len(targets)} categories with card reads.", flush=True)
                       save_progress()
                   print(f"- Benchmark price pairs verified: {len(listing_names)}", flush=True)
                   print(f"- Benchmark category cards with OCR price text: {ocr_card_count}", flush=True)
@@ -2006,8 +2221,9 @@ jobs:
                   print(f"- Timing: category benchmark took {time.monotonic() - scan_started:.1f}s", flush=True)
                   if mode == "catalog-alerts":
                       publish_verified_alerts()
-                      print(f"- Offers verified on product cards with stock and 70% or more: {len(verified_alerts)}", flush=True)
+                      print(f"- Offers verified on product cards with discounts of 70% or more: {len(verified_alerts)}", flush=True)
               else:
+                  record_issue("storefront-not-reached")
                   summarize("Benchmark blocked before opening the storefront", storefront or link_nodes)
                   if full_scan or flower_check:
                       report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-full-scan.json"
@@ -2104,15 +2320,16 @@ jobs:
           PY
 
           if [[ -n "$KEETA_SCREEN_PUBLIC_KEY" ]]; then
-            if [[ -s "$RUNNER_TEMP/keeta-benchmark-category.png" ]]; then
+            if [[ "$scan_status" == 0 && -s "$RUNNER_TEMP/keeta-benchmark-category.png" ]]; then
               cp -- "$RUNNER_TEMP/keeta-benchmark-category.png" "$transfer/keeta-screen.png"
             else
               adb exec-out screencap -p >"$transfer/keeta-screen.png"
             fi
-            node - "$transfer/keeta-screen.png" "$RUNNER_TEMP/keeta-screen.encrypted.json" <<'JS'
+            node - "$transfer/keeta-screen.png" "$RUNNER_TEMP/keeta-screen.encrypted.json" "$RUNNER_TEMP" <<'JS'
           const fs = require("node:fs");
           const crypto = require("node:crypto");
-          const input = fs.readFileSync(process.argv[2]);
+          function encrypt(inputPath, outputPath) {
+          const input = fs.readFileSync(inputPath);
           if (input.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a") {
             throw new Error("Android did not return a PNG screenshot");
           }
@@ -2130,15 +2347,30 @@ jobs:
             padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
             oaepHash: "sha256",
           }, key);
-          fs.writeFileSync(process.argv[3], JSON.stringify({
+          fs.writeFileSync(outputPath, JSON.stringify({
             key: wrapped.toString("base64"),
             nonce: nonce.toString("base64"),
             tag: cipher.getAuthTag().toString("base64"),
             ciphertext: ciphertext.toString("base64"),
           }));
+          }
+          const path = require("node:path");
+          const temp = process.argv[4];
+          encrypt(process.argv[2], process.argv[3]);
+          const directory = path.join(temp, "keeta-issues");
+          if (fs.existsSync(directory)) {
+            const output = path.join(temp, "keeta-encrypted-issues");
+            fs.mkdirSync(output, { mode: 0o700 });
+            for (const name of fs.readdirSync(directory)) {
+              if (!name.endsWith(".png")) continue;
+              encrypt(path.join(directory, name), path.join(output, name.replace(/\.png$/, ".encrypted.json")));
+              fs.unlinkSync(path.join(directory, name));
+            }
+          }
           JS
             rm -f -- "$transfer/keeta-screen.png"
           fi
+          exit "$scan_status"
 
       - name: Drain and report Telegram alerts
         if: ${{ always() && github.run_attempt == '1' && ((github.event_name == 'push' && (github.event.head_commit.message == 'Run one verified Keemart deal scan' || github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) }}
@@ -2201,6 +2433,8 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: keeta-screen-encrypted
-          path: ${{ runner.temp }}/keeta-screen.encrypted.json
+          path: |
+            ${{ runner.temp }}/keeta-screen.encrypted.json
+            ${{ runner.temp }}/keeta-encrypted-issues/*.encrypted.json
           if-no-files-found: ignore
           retention-days: 1
