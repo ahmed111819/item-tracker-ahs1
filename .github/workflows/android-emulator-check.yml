@@ -7,6 +7,14 @@ on:
     paths:
       - .github/workflows/android-emulator-check.yml
   workflow_dispatch:
+    inputs:
+      check_mode:
+        description: "Choose three repeated reads or the category survey"
+        type: choice
+        default: reuse-smoke
+        options:
+          - reuse-smoke
+          - category-survey
 
 permissions: {}
 
@@ -38,6 +46,7 @@ jobs:
         shell: bash
         env:
           KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
+          KEETA_CHECK_MODE: ${{ inputs.check_mode || 'reuse-smoke' }}
           KEETA_SCREEN_PUBLIC_KEY: MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9WuqhkadqSumbrJHZpxY+0LgrsjsmaZdQjS2eJENkHnZqP5ZOdcOGfJddUkwK075J5b2TvpWdskORoJbyF3gb46F9pSGfUlhL2HIleB4sxFscjbOXOm+J7wYjm4iqKMdV9xbCZe9RKltwfRb/M+M7BKBhKPEJmaaE0dteWNwwskjA52onnxuMZdgKdNrCaTo7iiynJNoIcJwCBMcEo2wcHiwk2jmzbcPgBUs+HgixFMY+/f103kz80GCjoAxlTda0JCROvcFnlgyTlsRQf6RmR2P/Y4zuOq6YpplloAkcq2137iHvjOe/XWN50mQuIwSLg+yL2TVKvrP59qQMwylLOa4n3kpEldW5W6V6jSb11k9aCjdB5XXy38LgifXVJLe+g+tnRdmv5beui2PBTAZbxDMhGfI1A8K68YkBOEQaUBLWKaUShYCIraVADKaupvTknyWAkq6yhi5bKFTv5eLilIsQ/qlKmyFeDtMKUNIPKBY1t/xxHUUE4e42KU0E25XAgMBAAE=
         run: |
           export ANDROID_SERIAL=emulator-5554
@@ -48,6 +57,7 @@ jobs:
             -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect \
             >"$log" 2>&1 &
           emulator_pid=$!
+          export KEETA_EMULATOR_PID="$emulator_pid"
           trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
 
           for attempt in {1..90}; do
@@ -535,73 +545,121 @@ jobs:
               print(f"- {label}: " + (" | ".join(text[:120] for text in labels[:limit]) or "no visible labels"), flush=True)
               return labels
 
-          print("\n### Keemart catalog and delivery area survey", flush=True)
-          display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
-          sizes = re.findall(r"(\d+)x(\d+)", display)
-          if product_is_visible(link_nodes) and sizes:
-              width, height = map(int, sizes[-1])
-              # Close the verified product detail screen to reach the Keemart storefront.
-              subprocess.run(["adb", "shell", "input", "tap", str(width * 24 // 320),
-                              str(height * 48 // 640)], timeout=8, check=True)
-              time.sleep(6)
-              storefront = keeta_ui()
-              for attempt in range(3):
-                  if visible_labels(storefront):
-                      break
-                  time.sleep(4)
-                  storefront = keeta_ui()
-              summarize("Keemart storefront and delivery address", storefront)
-              has_storefront = any(re.search(r"min delivery|discover more|free delivery|keemart|"
-                                             r"توصيل|كيتا مارت", text, re.I)
-                                   for text in visible_labels(storefront))
-              if has_storefront:
-                  category_control = (r"all categories|browse categories|shop by category|categories|"
-                                      r"كل الفئات|جميع الفئات|التصنيفات|تسوق حسب الفئة")
-                  if tap(storefront, category_control, actions, "Keemart categories control", pause=4):
+          if os.environ["KEETA_CHECK_MODE"] == "reuse-smoke":
+              print("\n### Keemart reuse smoke test", flush=True)
+              display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
+              sizes = re.findall(r"(\d+)x(\d+)", display)
+              successful_reads = 0
+              observed_uptimes = []
+              for cycle in range(1, 4):
+                  cycle_started = time.monotonic()
+                  os.kill(int(os.environ["KEETA_EMULATOR_PID"]), 0)
+                  if cycle > 1 or not product_is_visible(link_nodes):
+                      opened = subprocess.run(
+                          ["adb", "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
+                           "-c", "android.intent.category.BROWSABLE", "-d", link],
+                          capture_output=True, text=True, timeout=35,
+                      )
+                      print(f"- Cycle {cycle} URL launch exit code: {opened.returncode}", flush=True)
+                      time.sleep(6)
+                      link_nodes = wait_for_shared_item(snapshot())
+                  summarize(f"Cycle {cycle} product screen", link_nodes, limit=27)
+                  if sizes and product_is_visible(link_nodes):
+                      width, height = map(int, sizes[-1])
+                      # The verified English product screen closes at the top left.
+                      subprocess.run(["adb", "shell", "input", "tap", str(width * 24 // 320),
+                                      str(height * 48 // 640)], timeout=8, check=True)
+                      time.sleep(5)
                       storefront = keeta_ui()
-                  def catalog_labels(current):
-                      labels = visible_labels(current)
-                      for index in range(len(labels) - 1):
-                          if labels[index].isdigit() and labels[index + 1].casefold() in {"min", "min delivery"}:
-                              return labels[:index]
-                      return labels
-
-                  unchanged = 0
-                  for page in range(30):
-                      summarize(f"Keemart catalog viewport {page + 1}", storefront)
-                      subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
-                                      str(height * 489 // 640), str(width * 155 // 320),
-                                      str(height * 230 // 640), "520"], timeout=8, check=True)
-                      time.sleep(2)
-                      next_viewport = keeta_ui()
-                      unchanged = unchanged + 1 if catalog_labels(next_viewport) == catalog_labels(storefront) else 0
-                      storefront = next_viewport
-                      if unchanged == 2:
-                          print("- Keemart catalog reached a stable final viewport.")
+                      for attempt in range(3):
+                          storefront_labels = visible_labels(storefront)
+                          if "GO" in storefront_labels and any(
+                              re.search(r"free delivery|min delivery|discover more", text, re.I)
+                              for text in storefront_labels
+                          ):
+                              successful_reads += 1
+                              break
+                          if attempt < 2:
+                              time.sleep(4)
+                              storefront = keeta_ui()
+                      summarize(f"Cycle {cycle} storefront", storefront, limit=28)
+                  uptime = subprocess.run(["adb", "shell", "cat", "/proc/uptime"],
+                                          capture_output=True, text=True, timeout=8)
+                  observed_uptimes.append(uptime.stdout.split()[0] if uptime.stdout.split() else "unavailable")
+                  print(f"- Cycle {cycle} completed in {time.monotonic() - cycle_started:.1f} seconds.", flush=True)
+                  if cycle < 3:
+                      time.sleep(15)
+              print(f"- Shared emulator process: {os.environ['KEETA_EMULATOR_PID']}", flush=True)
+              print(f"- Android uptime across cycles (seconds): {', '.join(observed_uptimes)}", flush=True)
+              print(f"- Product plus storefront checks passed: {successful_reads}/3", flush=True)
+          else:
+              print("\n### Keemart catalog and delivery area survey", flush=True)
+              display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
+              sizes = re.findall(r"(\d+)x(\d+)", display)
+              if product_is_visible(link_nodes) and sizes:
+                  width, height = map(int, sizes[-1])
+                  # Close the verified product detail screen to reach the Keemart storefront.
+                  subprocess.run(["adb", "shell", "input", "tap", str(width * 24 // 320),
+                                  str(height * 48 // 640)], timeout=8, check=True)
+                  time.sleep(6)
+                  storefront = keeta_ui()
+                  for attempt in range(3):
+                      if visible_labels(storefront):
                           break
-                  else:
-                      print("- Keemart catalog hit the 30-viewport survey limit.")
+                      time.sleep(4)
+                      storefront = keeta_ui()
+                  summarize("Keemart storefront and delivery address", storefront)
+                  has_storefront = any(re.search(r"min delivery|discover more|free delivery|keemart|"
+                                                 r"توصيل|كيتا مارت", text, re.I)
+                                       for text in visible_labels(storefront))
+                  if has_storefront:
+                      category_control = (r"all categories|browse categories|shop by category|categories|"
+                                          r"كل الفئات|جميع الفئات|التصنيفات|تسوق حسب الفئة")
+                      if tap(storefront, category_control, actions, "Keemart categories control", pause=4):
+                          storefront = keeta_ui()
+                      def catalog_labels(current):
+                          labels = visible_labels(current)
+                          for index in range(len(labels) - 1):
+                              if labels[index].isdigit() and labels[index + 1].casefold() in {"min", "min delivery"}:
+                                  return labels[:index]
+                          return labels
 
-                  for attempt in range(12):
+                      unchanged = 0
+                      for page in range(30):
+                          summarize(f"Keemart catalog viewport {page + 1}", storefront)
+                          subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
+                                          str(height * 489 // 640), str(width * 155 // 320),
+                                          str(height * 230 // 640), "520"], timeout=8, check=True)
+                          time.sleep(2)
+                          next_viewport = keeta_ui()
+                          unchanged = unchanged + 1 if catalog_labels(next_viewport) == catalog_labels(storefront) else 0
+                          storefront = next_viewport
+                          if unchanged == 2:
+                              print("- Keemart catalog reached a stable final viewport.")
+                              break
+                      else:
+                          print("- Keemart catalog hit the 30-viewport survey limit.")
+
+                      for attempt in range(12):
+                          if any(re.search(r"al olaya|riyadh|العليا|الرياض", text, re.I)
+                                 for text in visible_labels(storefront)):
+                              break
+                          subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
+                                          str(height * 205 // 640), str(width * 155 // 320),
+                                          str(height * 559 // 640), "115"], timeout=8, check=True)
+                          time.sleep(1)
+                          storefront = keeta_ui()
                       if any(re.search(r"al olaya|riyadh|العليا|الرياض", text, re.I)
                              for text in visible_labels(storefront)):
-                          break
-                      subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
-                                      str(height * 205 // 640), str(width * 155 // 320),
-                                      str(height * 559 // 640), "115"], timeout=8, check=True)
-                      time.sleep(1)
-                      storefront = keeta_ui()
-                  if any(re.search(r"al olaya|riyadh|العليا|الرياض", text, re.I)
-                         for text in visible_labels(storefront)):
-                      # The storefront's delivery address stays in the toolbar above the catalog.
-                      subprocess.run(["adb", "shell", "input", "tap", str(width * 156 // 320),
-                                      str(height * 68 // 640)], timeout=8, check=True)
-                      time.sleep(4)
-                      summarize("Keemart delivery address selector", keeta_ui(), limit=45)
+                          # The storefront's delivery address stays in the toolbar above the catalog.
+                          subprocess.run(["adb", "shell", "input", "tap", str(width * 156 // 320),
+                                          str(height * 68 // 640)], timeout=8, check=True)
+                          time.sleep(4)
+                          summarize("Keemart delivery address selector", keeta_ui(), limit=45)
+                  else:
+                      print("- The storefront was not confirmed after closing the product.")
               else:
-                  print("- The storefront was not confirmed after closing the product.")
-          else:
-              print("- The share link did not reach the verified product screen.")
+                  print("- The share link did not reach the verified product screen.")
           PY
 
           if [[ -n "$KEETA_SCREEN_PUBLIC_KEY" ]]; then
