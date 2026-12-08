@@ -1987,6 +1987,12 @@ jobs:
 
                   if full_scan or flower_check:
                       coverage["categories_with_card_reads"] = sum(bool(row.get("cards")) for row in coverage["categories"].values())
+                      coverage["total_reading_seconds_for_opened_categories"] = round(
+                          sum(row.get("reading_seconds", 0) for row in coverage["categories"].values()), 1
+                      )
+                      coverage["total_navigation_seconds_for_opened_categories"] = round(
+                          sum(row.get("navigation_seconds", 0) for row in coverage["categories"].values()), 1
+                      )
                       coverage["categories_without_card_reads"] = [target for target in targets
                                                                   if not coverage["categories"].get(target, {}).get("cards")]
                       coverage["status"] = "time_budget_reached" if time.monotonic() >= deadline else "targets_attempted"
