@@ -58,7 +58,58 @@ jobs:
             >"$log" 2>&1 &
           emulator_pid=$!
           export KEETA_EMULATOR_PID="$emulator_pid"
-          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          cleanup() {
+            if [[ -n "${download_pid:-}" ]]; then
+              kill "$download_pid" 2>/dev/null || true
+            fi
+            kill "$emulator_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          if [[ -z "$KEETA_ORACLE_DOWNLOAD" ]]; then
+            echo "::error::Set the KEETA_ORACLE_DOWNLOAD repository secret before running the Keeta installation."
+            exit 1
+          fi
+
+          umask 077
+          transfer="$(mktemp -d "$RUNNER_TEMP/keeta-transfer.XXXXXX")"
+          (
+          python3 - "$transfer" <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import sys
+
+          directory = pathlib.Path(sys.argv[1])
+          source = json.loads(os.environ["KEETA_ORACLE_DOWNLOAD"])
+          target = source["target"]
+          if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*", target):
+              raise SystemExit("Invalid Oracle SSH destination.")
+          (directory / "target").write_text(target, encoding="utf-8")
+          (directory / "known_hosts").write_text("\n".join(source["known_hosts"].strip().splitlines()) + "\n", encoding="utf-8")
+          (directory / "key").write_text("\n".join(source["private_key"].strip().splitlines()) + "\n", encoding="utf-8")
+          PY
+          unset KEETA_ORACLE_DOWNLOAD
+          target="$(<"$transfer/target")"
+          if ! timeout 150 ssh -T -o BatchMode=yes -o ConnectTimeout=15 \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$transfer/known_hosts" -i "$transfer/key" \
+            -- "$target" >"$transfer/splits.zip" 2>"$transfer/ssh-error"; then
+            rm -f -- "$transfer/key"
+            echo "::error::The restricted Oracle SSH download failed."
+            exit 1
+          fi
+          rm -f -- "$transfer/key"
+          expected_sha=8cab64bc211a22f21353a6bdc25b76cf42076464d14f6ab99b091582935ab65e
+          if ! printf '%s  %s\n' "$expected_sha" "$transfer/splits.zip" | sha256sum --strict --status -c -; then
+            echo "::error::The downloaded Keeta package did not match its expected SHA-256."
+            exit 1
+          fi
+          echo "- Oracle bundle downloaded and SHA-256 verified" | tee -a "$GITHUB_STEP_SUMMARY"
+          ) &
+          download_pid=$!
+          unset KEETA_ORACLE_DOWNLOAD
 
           for attempt in {1..90}; do
             if ! kill -0 "$emulator_pid" 2>/dev/null; then
@@ -95,11 +146,6 @@ jobs:
             echo "::error::The Android image cannot install the Keeta ARM64 split."
             exit 1
           fi
-          if [[ -z "$KEETA_ORACLE_DOWNLOAD" ]]; then
-            echo "::error::Set the KEETA_ORACLE_DOWNLOAD repository secret before running the Keeta installation."
-            exit 1
-          fi
-
           read_setting() {
             adb shell "$@" | tr -d '\r'
           }
@@ -181,42 +227,7 @@ jobs:
             fi
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
-          umask 077
-          transfer="$(mktemp -d "$RUNNER_TEMP/keeta-transfer.XXXXXX")"
-          python3 - "$transfer" <<'PY'
-          import json
-          import os
-          import pathlib
-          import re
-          import sys
-
-          directory = pathlib.Path(sys.argv[1])
-          source = json.loads(os.environ["KEETA_ORACLE_DOWNLOAD"])
-          target = source["target"]
-          if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*", target):
-              raise SystemExit("Invalid Oracle SSH destination.")
-          (directory / "target").write_text(target, encoding="utf-8")
-          (directory / "known_hosts").write_text("\n".join(source["known_hosts"].strip().splitlines()) + "\n", encoding="utf-8")
-          (directory / "key").write_text("\n".join(source["private_key"].strip().splitlines()) + "\n", encoding="utf-8")
-          PY
-          unset KEETA_ORACLE_DOWNLOAD
-          target="$(<"$transfer/target")"
-          if ! timeout 150 ssh -T -o BatchMode=yes -o ConnectTimeout=15 \
-            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$transfer/known_hosts" -i "$transfer/key" \
-            -- "$target" >"$transfer/splits.zip" 2>"$transfer/ssh-error"; then
-            rm -f -- "$transfer/key"
-            echo "::error::The restricted Oracle SSH download failed."
-            exit 1
-          fi
-          rm -f -- "$transfer/key"
-          expected_sha=8cab64bc211a22f21353a6bdc25b76cf42076464d14f6ab99b091582935ab65e
-          if ! printf '%s  %s\n' "$expected_sha" "$transfer/splits.zip" | sha256sum --strict --status -c -; then
-            echo "::error::The downloaded Keeta package did not match its expected SHA-256."
-            exit 1
-          fi
-          echo "- Oracle bundle downloaded and SHA-256 verified" | tee -a "$GITHUB_STEP_SUMMARY"
-
+          if [[ "$KEETA_CHECK_MODE" == category-survey ]]; then
           cat >"$transfer/KeetaHttpsProbe.java" <<'JAVA'
           import java.net.HttpURLConnection;
           import java.net.URL;
@@ -258,6 +269,10 @@ jobs:
           else
             echo "- Emulator HTTPS diagnostic could not be built" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
+          fi
+
+          wait "$download_pid"
+          download_pid=
 
           splits=(base.apk split_config.ar.apk split_config.arm64_v8a.apk split_config.xxhdpi.apk)
           unzip -q "$transfer/splits.zip" "${splits[@]}" -d "$transfer"
@@ -356,7 +371,11 @@ jobs:
           for page in range(17):
               all_nodes = snapshot()
               if not all_nodes:
-                  print("- Android accessibility snapshot unavailable")
+                  empty_rounds += 1
+                  if empty_rounds <= 4:
+                      time.sleep(3)
+                      continue
+                  print("- Android accessibility remained unavailable after four retries.", flush=True)
                   break
               nodes = [node for node in all_nodes if node.get("package") == app or
                        node.get("package") in permission_packages]
@@ -366,6 +385,8 @@ jobs:
                   empty_rounds += 1
                   time.sleep(5)
                   continue
+              if labels:
+                  empty_rounds = 0
               screen = " ".join(labels)
 
               delivery_country = re.search(r"delivery country/region|دولة/منطقة التوصيل|بلد التوصيل", screen, re.I)
@@ -614,7 +635,7 @@ jobs:
                       observed_uptimes.append(uptime.stdout.split()[0] if uptime.stdout.split() else "unavailable")
                       print(f"- Cycle {cycle} completed in {time.monotonic() - cycle_started:.1f} seconds.", flush=True)
                       if cycle < 3:
-                          time.sleep(15)
+                          time.sleep(8)
               else:
                   summarize("Storefront entry blocked before reuse trial", storefront or link_nodes)
               print(f"- Shared emulator process: {os.environ['KEETA_EMULATOR_PID']}", flush=True)
