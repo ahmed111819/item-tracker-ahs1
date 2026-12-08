@@ -18,6 +18,10 @@ on:
           - category-survey
           - locale-probe
           - full-catalog
+      send_full_alerts:
+        description: "Send verified 70% or higher deals after the full scan"
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -159,8 +163,9 @@ jobs:
         shell: bash
         env:
           KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
-          KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || (github.event_name == 'push' && github.event.head_commit.message == 'Verify the Arabic Keemart flower grid from Account language settings' && 'catalog-alerts') || ((github.event.head_commit.message == 'Start the timed full Keemart category scan' || inputs.check_mode == 'full-catalog') && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
-          KEETA_FULL_SCAN: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Start the timed full Keemart category scan' || inputs.check_mode == 'full-catalog' }}
+          KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || (github.event_name == 'push' && github.event.head_commit.message == 'Verify the Arabic Keemart flower grid from Account language settings' && 'catalog-alerts') || ((github.event.head_commit.message == 'Start the timed full Keemart category scan' || github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || inputs.check_mode == 'full-catalog') && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
+          KEETA_FULL_SCAN: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' }}
+          KEETA_FULL_ALERTS: ${{ github.run_attempt == '1' && ((github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) }}
           KEETA_SCREEN_PUBLIC_KEY: MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9WuqhkadqSumbrJHZpxY+0LgrsjsmaZdQjS2eJENkHnZqP5ZOdcOGfJddUkwK075J5b2TvpWdskORoJbyF3gb46F9pSGfUlhL2HIleB4sxFscjbOXOm+J7wYjm4iqKMdV9xbCZe9RKltwfRb/M+M7BKBhKPEJmaaE0dteWNwwskjA52onnxuMZdgKdNrCaTo7iiynJNoIcJwCBMcEo2wcHiwk2jmzbcPgBUs+HgixFMY+/f103kz80GCjoAxlTda0JCROvcFnlgyTlsRQf6RmR2P/Y4zuOq6YpplloAkcq2137iHvjOe/XWN50mQuIwSLg+yL2TVKvrP59qQMwylLOa4n3kpEldW5W6V6jSb11k9aCjdB5XXy38LgifXVJLe+g+tnRdmv5beui2PBTAZbxDMhGfI1A8K68YkBOEQaUBLWKaUShYCIraVADKaupvTknyWAkq6yhi5bKFTv5eLilIsQ/qlKmyFeDtMKUNIPKBY1t/xxHUUE4e42KU0E25XAgMBAAE=
         run: |
           export ANDROID_SERIAL=emulator-5554
@@ -458,6 +463,7 @@ jobs:
           temp_xml = "/sdcard/keeta-smoke-ui.xml"
           mode = os.environ["KEETA_CHECK_MODE"]
           full_scan = os.environ["KEETA_FULL_SCAN"] == "true"
+          full_alerts = os.environ["KEETA_FULL_ALERTS"] == "true"
           legal = re.compile(r"by continuing|i agree|i accept|بالمتابعة|أوافق|أقرّ", re.I)
           setup = re.compile(r"welcome|language|country|region|english|العربية|اللغة|البلد|الدولة|المنطقة|أهل", re.I)
 
@@ -1141,6 +1147,60 @@ jobs:
                       except (subprocess.SubprocessError, OSError):
                           return False
 
+                  def verify_cards(listing_nodes):
+                    page_candidates = set()
+                    category_seen = set()
+                    skipped_badges = 0
+                    for node in listing_nodes:
+                        badge = discount_badge.fullmatch(caption(node))
+                        if not badge:
+                            continue
+                        percent = int(next(group for group in badge.groups() if group is not None))
+                        ancestor = node
+                        paired = False
+                        for depth in range(6):
+                            ancestor = node_parents.get(ancestor)
+                            if ancestor is None:
+                                break
+                            cluster = visible_labels(list(ancestor.iter("node")))
+                            if len(cluster) > 12:
+                                break
+                            prices = prices_in(cluster)
+                            if len(prices) != 2 or len(set(prices)) != 2:
+                                continue
+                            if sum(bool(discount_badge.fullmatch(label)) for label in cluster) != 1:
+                                continue
+                            names = [label for label in cluster if len(label) >= 8 and len(label.split()) >= 2
+                                     and not discount_badge.fullmatch(label)
+                                     and not re.search(r"out of stock|free delivery|only \d|day low|"
+                                                       r"add to cart|options|select|sold out|per unit",
+                                                       label, re.I)
+                                     and re.search(r"[A-Za-z\u0600-\u06ff]{3}", label)]
+                            if len(names) != 1:
+                                continue
+                            current, original = sorted(prices)
+                            difference = (original - current) * 100 / original
+                            if current <= 0 or abs(difference - percent) > 1 or any(re.search(
+                                  r"first.order|combo deals|buy\s+\d+|voucher|عرض أول طلب|الطلب الأول|قسيمة|اشتر\s+\d+",
+                                  label, re.I) for label in cluster
+                              ):
+                                continue
+                            available = any(re.search(r"^add(?: to cart)?$|^أضف(?: إلى السلة)?$|"
+                                                      r"^only \d+ left$|متبق[يٍ]", caption(child), re.I)
+                                            for child in ancestor.iter("node"))
+                            available = available and not any(re.search(
+                                r"out of stock|sold out|نفد|غير متوفر", text, re.I) for text in cluster
+                            )
+                            item = (names[0], str(current), str(original), percent)
+                            category_seen.add(item)
+                            if percent >= 70 and difference >= 70 and available:
+                                page_candidates.add(item)
+                            paired = True
+                            break
+                        if percent >= 70 and not paired:
+                            skipped_badges += 1
+                    return category_seen, page_candidates, skipped_badges
+
                   def read_category_image(category):
                       from concurrent.futures import ThreadPoolExecutor
                       import csv
@@ -1157,7 +1217,7 @@ jobs:
                                        for column in range(3)]
                       except (subprocess.SubprocessError, OSError):
                           print(f"- Grid {category}: screenshot unavailable.", flush=True)
-                          return set(), None, [], False, None
+                          return set(), None, [], False, None, False
 
                       def read_column(tile):
                           tile = tile.convert("L").resize((tile.width * 3, tile.height * 3), Image.Resampling.LANCZOS)
@@ -1218,7 +1278,7 @@ jobs:
                                   env={**os.environ, "OMP_THREAD_LIMIT": "1"},
                               )
                           except subprocess.SubprocessError:
-                              return thumbnail, [], False
+                              return thumbnail, [], False, False
                           lines = {}
                           for word in csv.DictReader(io.StringIO(result.stdout.decode(errors="replace")), delimiter="\t"):
                               if word["level"] != "5" or not word["text"] or float(word["conf"]) < 60:
@@ -1227,9 +1287,12 @@ jobs:
                               lines.setdefault(line_id, []).append(word)
                           buttons = []
                           natural_flowers = False
+                          possible_high_discount = False
                           for line in lines.values():
                               label = " ".join(word["text"] for word in line)
                               label = re.sub(r"[\u200e\u200f\u2066-\u2069]|[›»<>⌄▼]", "", label).strip()
+                              screen_digits = label.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+                              possible_high_discount |= bool(re.search(r"(?<!\d)[7-9]\d\s*[%٪]|[%٪]\s*[7-9]\d(?!\d)", screen_digits))
                               natural_flowers |= bool(re.search(r"(?:ورد|ورود|زهور)\s+طبيعي(?:ة)?|natural flowers?|fresh flowers?", label, re.I))
                               if not re.fullmatch(r"(?:عرض |إظهار |اظهار )?المزيد|عرض منتجات أكثر|"
                                                   r"(?:show |view |see |load )?more", label, re.I):
@@ -1259,15 +1322,15 @@ jobs:
                                       buttons.append((screen_w // 2, screen_h * 603 // 640))
                               except subprocess.SubprocessError:
                                   pass
-                          return thumbnail, sorted(buttons, key=lambda point: point[1]), natural_flowers
+                          return thumbnail, sorted(buttons, key=lambda point: point[1]), natural_flowers, possible_high_discount
 
                       with ThreadPoolExecutor(max_workers=4) as workers:
                           control_scan = workers.submit(find_more_buttons)
                           rows = set().union(*workers.map(read_column, tiles))
-                          frame, buttons, natural_flowers = control_scan.result()
+                          frame, buttons, natural_flowers, possible_high_discount = control_scan.result()
                       print(f"- Grid {category}: read {len(rows)} named price cards in "
                             f"{time.monotonic() - started:.1f}s.", flush=True)
-                      return rows, frame, buttons, natural_flowers, capture
+                      return rows, frame, buttons, natural_flowers, capture, possible_high_discount
 
                   targets = tuple(arabic_category_aliases) if full_scan else ("Fruits & Flowers",)
                   for category in ("Storefront offers", *targets):
@@ -1341,12 +1404,14 @@ jobs:
                           pre_expansion = set()
                           footer_tapped = False
                           invalid_category_frames = 0
+                          high_discount_views = 0
+                          verified_category_alerts = set()
                           stop_reason = "viewport_limit"
                           for page in range(70 if full_scan else 28):
                               if time.monotonic() >= deadline:
                                   stop_reason = "job_time_budget"
                                   break
-                              rows, frame, more_buttons, natural_flowers, capture = read_category_image(category)
+                              rows, frame, more_buttons, natural_flowers, capture, high_discount_hint = read_category_image(category)
                               if frame is None:
                                   stop_reason = "unreadable_screen"
                                   print(f"- Grid {category}: scan stopped at an unreadable screen.", flush=True)
@@ -1361,6 +1426,15 @@ jobs:
                                   if not same_category:
                                       time.sleep(1)
                                       continue
+                              if full_alerts and high_discount_hint:
+                                  high_discount_views += 1
+                                  observed, eligible, skipped = verify_cards(keeta_ui(compressed_only=True))
+                                  listing_names.update(observed)
+                                  qualifying.update(eligible)
+                                  verified_alerts.update(eligible)
+                                  verified_category_alerts.update(eligible)
+                                  skipped_badges += skipped
+                                  print(f"- Grid {category}: {len(eligible)} offers verified on cards in a high-discount viewport.", flush=True)
                               expanded_previous_view = prior_capture is not None
                               flower_card = any(re.search(r"\brose\b|\bcarnation\b|\bbouquet\b|باقة\s+ورد|ورد\s+(?:طبيعي|أبيض|أحمر)",
                                                           name, re.I) for name, _ in rows)
@@ -1427,6 +1501,8 @@ jobs:
                               coverage["categories"][category] = {
                                   "status": stop_reason, "seconds": round(time.monotonic()-category_started, 1),
                                   "viewports": page + 1, "more_presses": expansions,
+                                  "possible_high_discount_viewports": high_discount_views,
+                                  "verified_alert_count": len(verified_category_alerts),
                                   "cards": [{"name": name, "prices_as_read": list(prices)} for name, prices in sorted(category_cards)],
                               }
                               save_progress()
@@ -1445,54 +1521,11 @@ jobs:
                           if page > 0 and labels == previous:
                               break
                           previous = labels
-                          page_candidates = set()
-                          for node in listing_nodes:
-                              badge = discount_badge.fullmatch(caption(node))
-                              if not badge:
-                                  continue
-                              percent = int(next(group for group in badge.groups() if group is not None))
-                              ancestor = node
-                              paired = False
-                              for depth in range(6):
-                                  ancestor = node_parents.get(ancestor)
-                                  if ancestor is None:
-                                      break
-                                  cluster = visible_labels(list(ancestor.iter("node")))
-                                  if len(cluster) > 12:
-                                      break
-                                  prices = prices_in(cluster)
-                                  if len(prices) != 2 or len(set(prices)) != 2:
-                                      continue
-                                  if sum(bool(discount_badge.fullmatch(label)) for label in cluster) != 1:
-                                      continue
-                                  names = [label for label in cluster if len(label) >= 8 and len(label.split()) >= 2
-                                           and not discount_badge.fullmatch(label)
-                                           and not re.search(r"out of stock|free delivery|only \d|day low|"
-                                                             r"add to cart|options|select|sold out|per unit",
-                                                             label, re.I)
-                                           and re.search(r"[A-Za-z\u0600-\u06ff]{3}", label)]
-                                  if len(names) != 1:
-                                      continue
-                                  current, original = sorted(prices)
-                                  difference = (original - current) * 100 / original
-                                  if current <= 0 or abs(difference - percent) > 1:
-                                      continue
-                                  available = any(re.search(r"^add(?: to cart)?$|^أضف(?: إلى السلة)?$|"
-                                                            r"^only \d+ left$|متبق[يٍ]", caption(child), re.I)
-                                                  for child in ancestor.iter("node"))
-                                  available = available and not any(re.search(
-                                      r"out of stock|sold out|نفد|غير متوفر", text, re.I) for text in cluster
-                                  )
-                                  item = (names[0], str(current), str(original), percent)
-                                  category_seen.add(item)
-                                  listing_names.add(item)
-                                  if percent >= 70 and difference >= 70 and available:
-                                      qualifying.add(item)
-                                      page_candidates.add(item)
-                                  paired = True
-                                  break
-                              if percent >= 70 and not paired:
-                                  skipped_badges += 1
+                          observed, page_candidates, skipped = verify_cards(listing_nodes)
+                          category_seen.update(observed)
+                          listing_names.update(observed)
+                          qualifying.update(page_candidates)
+                          skipped_badges += skipped
                           if mode == "catalog-alerts":
                               verified_alerts.update(page_candidates)
                           if page < 2:
@@ -1521,8 +1554,9 @@ jobs:
                   print(f"- Timing: category benchmark took {time.monotonic() - scan_started:.1f}s", flush=True)
                   if mode == "catalog-alerts":
                       report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-verified-alerts.json"
-                      rows = [{"name": name, "current": current, "original": original, "percent": percent}
-                              for name, current, original, percent in sorted(verified_alerts)]
+                      rows = [{"name": item[0], "current": item[1], "original": item[2],
+                               "percent": item[3]}
+                              for item in sorted(verified_alerts)]
                       report.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
                       print(f"- Offers verified on product cards with stock and 70% or more: {len(rows)}", flush=True)
               else:
@@ -1659,7 +1693,7 @@ jobs:
           fi
 
       - name: Deliver verified Keemart alerts
-        if: ${{ github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' }}
+        if: ${{ github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' || (github.run_attempt == '1' && ((github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts))) }}
         shell: bash
         env:
           KEEMART_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
@@ -1723,7 +1757,7 @@ jobs:
           JS
 
       - name: Save full catalog timing and coverage
-        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || inputs.check_mode == 'full-catalog') }}
+        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: keeta-full-scan
