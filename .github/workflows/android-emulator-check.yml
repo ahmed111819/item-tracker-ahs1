@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Install the Google APIs Android 35 image
+      - name: Install the Google Play Android 35 image
         shell: bash
         run: |
           test -c /dev/kvm
@@ -24,11 +24,11 @@ jobs:
           test -x "$sdk_manager"
           tools_bin="$(dirname "$sdk_manager")"
           "$sdk_manager" --sdk_root="$ANDROID_HOME" --install \
-            "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64"
+            "emulator" "platform-tools" "system-images;android-35;google_apis_playstore;x86_64"
           export ANDROID_AVD_HOME="$RUNNER_TEMP/keeta-avd"
           mkdir -p "$ANDROID_AVD_HOME"
           "$tools_bin/avdmanager" create avd --force --name keeta-check \
-            --package "system-images;android-35;google_apis;x86_64" \
+            --package "system-images;android-35;google_apis_playstore;x86_64" \
             --path "$ANDROID_AVD_HOME/keeta-check.avd" <<<'no'
           "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx keeta-check
           echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >>"$GITHUB_ENV"
