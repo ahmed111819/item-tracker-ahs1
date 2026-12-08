@@ -183,6 +183,20 @@ jobs:
           def caption(node):
               return " ".join((node.get("text") or node.get("content-desc") or "").split())
 
+          def pull_to_refresh(nodes):
+              rectangles = [[int(number) for number in re.findall(r"\d+", node.get("bounds", ""))]
+                            for node in nodes if node.get("package") == app]
+              rectangles = [shape for shape in rectangles if len(shape) == 4 and
+                            shape[0] < shape[2] and shape[1] < shape[3]]
+              if not rectangles:
+                  return False
+              left, top, right, bottom = max(rectangles, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+              center = (left + right) // 2
+              height = bottom - top
+              subprocess.run(["adb", "shell", "input", "swipe", str(center), str(top + height * 28 // 100),
+                              str(center), str(top + height * 78 // 100), "600"], timeout=8, check=True)
+              return True
+
           def tap(nodes, pattern, used, action, *, prefer_last=False, pause=5):
               if action in used:
                   return False
@@ -202,7 +216,8 @@ jobs:
               return False
 
           actions = set()
-          for page in range(13):
+          refresh_rounds = 0
+          for page in range(17):
               all_nodes = snapshot()
               if not all_nodes:
                   print("- Android accessibility snapshot unavailable")
@@ -244,6 +259,26 @@ jobs:
                       print("- Keemart visible prices: " + " | ".join(prices[:10]))
                       break
               if tap(nodes, r"keemart|كيمارت|كي مارت", actions, "Keemart"):
+                  continue
+              home_screen = re.search(r"homepage address bar|homepage header searchbar|search for stores or items", screen, re.I)
+              if home_screen and any(re.fullmatch(r"refresh|تحديث|إعادة المحاولة", caption(node), re.I) for node in nodes):
+                  selected_olaya = bool(re.search(r"العليا|al[ -]?olaya|riyadh|الرياض", screen, re.I))
+                  print(f"- Al Olaya / Riyadh address visible: {selected_olaya}", flush=True)
+                  if refresh_rounds == 3:
+                      print("- Home still offers Refresh after three refresh-and-swipe rounds.", flush=True)
+                      break
+                  refresh_rounds += 1
+                  if not tap(nodes, r"refresh|تحديث|إعادة المحاولة", actions, f"Refresh {refresh_rounds}", pause=6):
+                      break
+                  after_refresh = snapshot()
+                  if not after_refresh:
+                      print("- Screen could not be read after pressing Refresh.", flush=True)
+                      break
+                  home_labels = " ".join(caption(node) for node in after_refresh if node.get("package") == app)
+                  if re.search(r"homepage address bar|homepage header searchbar|search for stores or items", home_labels, re.I):
+                      if pull_to_refresh(after_refresh):
+                          print(f"- Pull-to-refresh gesture {refresh_rounds} completed.", flush=True)
+                          time.sleep(6)
                   continue
               location_permission = [node for node in nodes if node.get("package") in permission_packages]
               if location_permission and re.search(r"send you notifications|إرسال الإشعارات|إرسال إشعارات", screen, re.I):
