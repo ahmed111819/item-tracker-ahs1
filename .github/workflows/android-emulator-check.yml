@@ -1082,7 +1082,7 @@ jobs:
                               label = re.sub(r"[\u200e\u200f\u2066-\u2069]|[›»<>⌄▼]", "", label).strip()
                               natural_flowers |= bool(re.search(r"(?:ورد|ورود|زهور)\s+طبيعي(?:ة)?|natural flowers|fresh flowers", label, re.I))
                               if not re.fullmatch(r"(?:عرض |إظهار |اظهار )?المزيد|عرض منتجات أكثر|"
-                                                  r"show more|view more|see more|load more", label, re.I):
+                                                  r"(?:show |view |see |load )?more", label, re.I):
                                   continue
                               left = min(int(word["left"]) for word in line)
                               right = max(int(word["left"]) + int(word["width"]) for word in line)
@@ -1141,9 +1141,11 @@ jobs:
                               if frame is None:
                                   print(f"- Grid {category}: scan stopped at an unreadable screen.", flush=True)
                                   break
-                              if natural_flowers:
+                              flower_card = any(re.search(r"\brose\b|\bcarnation\b|\bbouquet\b|باقة\s+ورد|ورد\s+(?:طبيعي|أبيض|أحمر)",
+                                                          name, re.I) for name, _ in rows)
+                              if natural_flowers or flower_card:
                                   last_flowers = page
-                                  print(f"- Grid {category}: natural flowers heading visible on page {page + 1}.", flush=True)
+                                  print(f"- Grid {category}: flower section detected on page {page + 1}.", flush=True)
                                   if expansions == 0:
                                       diagnostic.write_bytes(capture)
                               if prior_capture is not None:
@@ -1160,7 +1162,9 @@ jobs:
                                   print(f"- Grid card {category}: {name} | SAR {', '.join(prices)}", flush=True)
                               unchanged = unchanged + 1 if frame == previous_frame else 0
                               previous_frame = frame
-                              if more_buttons and page - last_flowers <= 3 and frame != previous_expansion:
+                              if more_buttons:
+                                  print(f"- Grid {category}: {len(more_buttons)} More controls on page {page + 1}.", flush=True)
+                              if more_buttons and page - last_flowers <= 4 and frame != previous_expansion:
                                   x, y = more_buttons[0]
                                   previous_expansion = frame
                                   if try_android_input("tap", str(x), str(y)):
