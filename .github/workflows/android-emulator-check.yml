@@ -624,6 +624,40 @@ jobs:
                   print("- No supported next control was visible.")
               break
           print(f"- Timing: initial Keeta setup ended after {time.monotonic() - ui_started:.1f}s", flush=True)
+          if mode == "catalog-alerts":
+              print("\n### Keeta in-app language", flush=True)
+              language_actions = set()
+              language_control = r"(?:app |change )?language(?:\s+english)?|اللغة|لغة التطبيق|تغيير اللغة"
+              app_only = [node for node in snapshot() if node.get("package") == app]
+              if tap(app_only, r"account|my account|الحساب|حسابي", language_actions, "Keeta account", pause=4):
+                  app_only = [node for node in snapshot() if node.get("package") == app]
+                  allowed_settings = [
+                      node for node in app_only
+                      if re.fullmatch(r"settings|app settings|الإعدادات|اعدادات", caption(node), re.I)
+                      or re.search(r"(?:^|[:/_])(?:settings|setting)(?:$|_icon$)", node.get("resource-id", ""), re.I)
+                  ]
+                  if not any(re.fullmatch(language_control, caption(node), re.I) for node in app_only):
+                      if allowed_settings and tap(
+                          allowed_settings[:1], re.escape(caption(allowed_settings[0])),
+                          language_actions, "Keeta app settings", pause=4
+                      ):
+                          app_only = [node for node in snapshot() if node.get("package") == app]
+                  if tap(app_only, language_control, language_actions, "Keeta language menu", pause=3):
+                      language_nodes = [node for node in snapshot() if node.get("package") == app]
+                      if tap(language_nodes, r"arabic|العربية|العربيّة|arabic\s*العربية|العربية\s*arabic",
+                             language_actions, "Keeta Arabic language", pause=5):
+                          language_nodes = [node for node in snapshot() if node.get("package") == app]
+                          if any(re.fullmatch(r"english|arabic|العربية|language|اللغة", caption(node), re.I)
+                                 for node in language_nodes):
+                              tap(language_nodes, r"done|apply|save|confirm|تم|تطبيق|حفظ|تأكيد",
+                                  language_actions, "apply Keeta language", pause=4)
+                  else:
+                      found = list(dict.fromkeys(caption(node) for node in app_only if caption(node)))
+                      print("- The app language control was not visible: " + " | ".join(found[:16]), flush=True)
+              else:
+                  print("- The Keeta Account control was not visible.", flush=True)
+              print(f"- In-app Arabic option selected: {'Keeta Arabic language' in language_actions}", flush=True)
+
           shared_started = time.monotonic()
           print("\n### Keeta share link", flush=True)
           print(f"- Riyadh address confirmed before opening: {'confirm test location' in actions}")
@@ -834,6 +868,7 @@ jobs:
                   import io
 
                   ocr_priced_columns = 0
+                  arabic_catalog = any(re.search(r"توصيل|تسوق|العروض", label) for label in visible_labels(storefront))
 
                   def read_category_image(category):
                       ocr_started = time.monotonic()
@@ -851,7 +886,7 @@ jobs:
                               tile.save(buffer, format="PNG")
                               try:
                                   result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "6", "-l",
-                                                           "ara+eng" if mode == "catalog-alerts" else "eng"],
+                                                           "ara+eng" if arabic_catalog else "eng"],
                                                           input=buffer.getvalue(), capture_output=True, timeout=9, check=True)
                               except subprocess.SubprocessError:
                                   continue
