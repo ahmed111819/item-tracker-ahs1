@@ -559,19 +559,38 @@ jobs:
                                       r"كل الفئات|جميع الفئات|التصنيفات|تسوق حسب الفئة")
                   if tap(storefront, category_control, actions, "Keemart categories control", pause=4):
                       storefront = keeta_ui()
-                  for page in range(9):
+                  def catalog_labels(current):
+                      labels = visible_labels(current)
+                      for index in range(len(labels) - 1):
+                          if labels[index].isdigit() and labels[index + 1].casefold() in {"min", "min delivery"}:
+                              return labels[:index]
+                      return labels
+
+                  unchanged = 0
+                  for page in range(30):
                       summarize(f"Keemart catalog viewport {page + 1}", storefront)
-                      if page == 8:
-                          break
                       subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
                                       str(height * 489 // 640), str(width * 155 // 320),
-                                      str(height * 230 // 640), "550"], timeout=8, check=True)
+                                      str(height * 230 // 640), "520"], timeout=8, check=True)
                       time.sleep(2)
                       next_viewport = keeta_ui()
-                      if page > 0 and visible_labels(next_viewport) == visible_labels(storefront):
-                          print("- Keemart vertical viewport stopped changing.")
-                          break
+                      unchanged = unchanged + 1 if catalog_labels(next_viewport) == catalog_labels(storefront) else 0
                       storefront = next_viewport
+                      if unchanged == 2:
+                          print("- Keemart catalog reached a stable final viewport.")
+                          break
+                  else:
+                      print("- Keemart catalog hit the 30-viewport survey limit.")
+
+                  for attempt in range(12):
+                      if any(re.search(r"al olaya|riyadh|العليا|الرياض", text, re.I)
+                             for text in visible_labels(storefront)):
+                          break
+                      subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
+                                      str(height * 205 // 640), str(width * 155 // 320),
+                                      str(height * 559 // 640), "115"], timeout=8, check=True)
+                      time.sleep(1)
+                      storefront = keeta_ui()
                   if any(re.search(r"al olaya|riyadh|العليا|الرياض", text, re.I)
                          for text in visible_labels(storefront)):
                       # The storefront's delivery address stays in the toolbar above the catalog.
