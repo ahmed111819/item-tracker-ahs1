@@ -475,16 +475,30 @@ jobs:
                          for node in current)
 
           def wait_for_shared_item(current):
-              for attempt in range(6):
+              for attempt in range(9):
                   if product_is_visible(current):
                       return current
+                  app_nodes = [node for node in current if node.get("package") == app]
+                  app_text = " ".join(map(caption, app_nodes))
                   permission_nodes = [node for node in current if node.get("package") in permission_packages]
                   if any(re.search(r"send you notifications|إرسال الإشعارات", caption(node), re.I)
                          for node in permission_nodes):
                       tap(permission_nodes, r"allow|سماح|السماح", actions,
                           "share link notification prompt", pause=3)
-                  if attempt < 5:
-                      time.sleep(6)
+                  elif re.search(r"delivery country/region|دولة/منطقة التوصيل|بلد التوصيل", app_text, re.I):
+                      if legal.search(app_text) or re.search(r"you will be redirected|ستتم إعادة توجيهك", app_text, re.I):
+                          tap(app_nodes, r"confirm|تأكيد", actions,
+                              "share link approved Saudi Arabia confirmation", prefer_last=True, pause=4)
+                      else:
+                          if not tap(app_nodes, r"(?:kingdom of )?saudi arabia|المملكة العربية السعودية|السعودية",
+                                     actions, "share link Saudi Arabia region", pause=4):
+                              tap(app_nodes, r"confirm|تأكيد", actions,
+                                  "share link region continue", prefer_last=True, pause=4)
+                  elif tap(app_nodes, r"confirm location|confirm delivery location|تأكيد الموقع",
+                           actions, "share link test address confirmation", pause=4):
+                      print("- Confirmed the public Riyadh test address from the shared item flow.")
+                  if attempt < 8:
+                      time.sleep(5)
                       current = snapshot()
               return current
 
