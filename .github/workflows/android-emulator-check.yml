@@ -510,57 +510,62 @@ jobs:
           def keeta_ui():
               return [node for node in snapshot() if node.get("package") == app]
 
-          def summarize(label, current):
-              labels = list(dict.fromkeys(text for node in current if (text := caption(node))))
-              print(f"- {label}: " + (" | ".join(text[:120] for text in labels[:45]) or "no visible labels"), flush=True)
+          def visible_labels(current):
+              return list(dict.fromkeys(label for node in current if (label := caption(node))))
 
-          print("\n### Keemart catalog navigation", flush=True)
+          def summarize(label, current, limit=70):
+              labels = visible_labels(current)
+              print(f"- {label}: " + (" | ".join(text[:120] for text in labels[:limit]) or "no visible labels"), flush=True)
+              return labels
+
+          print("\n### Keemart catalog and delivery area survey", flush=True)
           display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
           sizes = re.findall(r"(\d+)x(\d+)", display)
           if product_is_visible(link_nodes) and sizes:
               width, height = map(int, sizes[-1])
-              # Positions of the search and close icons on the verified English product screen.
-              subprocess.run(["adb", "shell", "input", "tap", str(width * 247 // 320),
+              # Close the verified product detail screen to reach the Keemart storefront.
+              subprocess.run(["adb", "shell", "input", "tap", str(width * 24 // 320),
                               str(height * 48 // 640)], timeout=8, check=True)
-              time.sleep(5)
-              search_nodes = keeta_ui()
-              summarize("Keemart search page", search_nodes)
-              search_fields = [node for node in search_nodes if node.get("class") == "android.widget.EditText"]
-              if search_fields and not any(node.get("focused") == "true" for node in search_fields):
-                  if tap(search_fields[:1], re.escape(caption(search_fields[0])), actions,
-                         "focus Keemart search box", pause=2):
-                      search_nodes = keeta_ui()
-              if any(node.get("class") == "android.widget.EditText" and node.get("focused") == "true"
-                     for node in search_nodes):
-                  subprocess.run(["adb", "shell", "input", "text", "milk"], timeout=8, check=True)
+              time.sleep(6)
+              storefront = keeta_ui()
+              for attempt in range(3):
+                  if visible_labels(storefront):
+                      break
                   time.sleep(4)
-                  search_nodes = keeta_ui()
-                  if not tap(search_nodes, r"search|بحث", actions, "submit Keemart milk search", pause=5):
-                      subprocess.run(["adb", "shell", "input", "keyevent", "KEYCODE_ENTER"],
-                                     timeout=8, check=True)
-                      time.sleep(6)
-                  summarize("Keemart results for milk", keeta_ui())
+                  storefront = keeta_ui()
+              summarize("Keemart storefront and delivery address", storefront)
+              has_storefront = any(re.search(r"min delivery|discover more|free delivery|keemart|"
+                                             r"توصيل|كيتا مارت", text, re.I)
+                                   for text in visible_labels(storefront))
+              if has_storefront:
+                  category_control = (r"all categories|browse categories|shop by category|categories|"
+                                      r"كل الفئات|جميع الفئات|التصنيفات|تسوق حسب الفئة")
+                  if tap(storefront, category_control, actions, "Keemart categories control", pause=4):
+                      storefront = keeta_ui()
+                  for page in range(9):
+                      summarize(f"Keemart catalog viewport {page + 1}", storefront)
+                      if page == 8:
+                          break
+                      subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
+                                      str(height * 489 // 640), str(width * 155 // 320),
+                                      str(height * 230 // 640), "550"], timeout=8, check=True)
+                      time.sleep(2)
+                      next_viewport = keeta_ui()
+                      if page > 0 and visible_labels(next_viewport) == visible_labels(storefront):
+                          print("- Keemart vertical viewport stopped changing.")
+                          break
+                      storefront = next_viewport
+                  if any(re.search(r"al olaya|riyadh|العليا|الرياض", text, re.I)
+                         for text in visible_labels(storefront)):
+                      # The storefront's delivery address stays in the toolbar above the catalog.
+                      subprocess.run(["adb", "shell", "input", "tap", str(width * 156 // 320),
+                                      str(height * 68 // 640)], timeout=8, check=True)
+                      time.sleep(4)
+                      summarize("Keemart delivery address selector", keeta_ui(), limit=45)
               else:
-                  print("- No focused Keemart search field was visible.")
-              subprocess.run(["adb", "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
-                              "-c", "android.intent.category.BROWSABLE", "-d", link],
-                             capture_output=True, text=True, timeout=35)
-              time.sleep(8)
-              product_nodes = wait_for_shared_item(keeta_ui())
-              if product_is_visible(product_nodes):
-                  subprocess.run(["adb", "shell", "input", "tap", str(width * 24 // 320),
-                                  str(height * 48 // 640)], timeout=8, check=True)
-                  time.sleep(7)
-                  after_close = keeta_ui()
-                  summarize("Screen after closing the item", after_close)
-                  if tap(after_close, r"keemart|keeta mart|كيتا مارت|كيتامارت|all categories|"
-                         r"browse categories|categories|كل الفئات|جميع الفئات|التصنيفات",
-                         actions, "open Keemart catalog or categories", pause=8):
-                      summarize("Keemart catalog or category screen", keeta_ui())
-              else:
-                  summarize("Screen after reopening the item", product_nodes)
+                  print("- The storefront was not confirmed after closing the product.")
           else:
-              print("- The shared item was unavailable, so catalog navigation could not start.")
+              print("- The share link did not reach the verified product screen.")
           PY
 
           if [[ -n "$KEETA_SCREEN_PUBLIC_KEY" ]]; then
