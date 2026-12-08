@@ -957,38 +957,73 @@ jobs:
                   from PIL import Image
                   import io
 
-                  ocr_priced_columns = 0
+                  ocr_card_count = 0
                   arabic_catalog = any(re.search(r"توصيل|تسوق|العروض", label) for label in visible_labels(storefront))
 
                   def read_category_image(category):
-                      ocr_started = time.monotonic()
-                      capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
-                      if not diagnostic.exists():
-                          diagnostic.write_bytes(capture)
-                      with Image.open(io.BytesIO(capture)) as full:
-                          screen_w, screen_h = full.size
-                          seen_prices = 0
-                          for column in range(3):
-                              tile = full.crop((column * screen_w // 3, screen_h * 376 // 640,
-                                                (column + 1) * screen_w // 3, screen_h * 487 // 640))
-                              tile = tile.convert("L").resize((tile.width * 3, tile.height * 3), Image.Resampling.LANCZOS)
-                              buffer = io.BytesIO()
-                              tile.save(buffer, format="PNG")
-                              try:
-                                  result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "6", "-l",
-                                                           "ara+eng" if arabic_catalog else "eng"],
-                                                          input=buffer.getvalue(), capture_output=True, timeout=9, check=True)
-                              except subprocess.SubprocessError:
+                      from concurrent.futures import ThreadPoolExecutor
+                      import csv
+
+                      started = time.monotonic()
+                      try:
+                          capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
+                          if not diagnostic.exists():
+                              diagnostic.write_bytes(capture)
+                          with Image.open(io.BytesIO(capture)) as full:
+                              screen_w, screen_h = full.size
+                              tiles = [full.crop((column * screen_w // 3, screen_h * 230 // 640,
+                                                  (column + 1) * screen_w // 3, screen_h * 560 // 640))
+                                       for column in range(3)]
+                      except (subprocess.SubprocessError, OSError):
+                          print(f"- Grid {category}: screenshot unavailable.", flush=True)
+                          return set()
+
+                      def read_column(tile):
+                          tile = tile.convert("L").resize((tile.width * 3, tile.height * 3), Image.Resampling.LANCZOS)
+                          buffer = io.BytesIO()
+                          tile.save(buffer, format="PNG")
+                          try:
+                              result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "-l",
+                                                       "ara+eng" if arabic_catalog else "eng", "tsv"],
+                                                      input=buffer.getvalue(), capture_output=True, timeout=9, check=True,
+                                                      env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+                          except subprocess.SubprocessError:
+                              return set()
+                          lines = {}
+                          for word in csv.DictReader(io.StringIO(result.stdout.decode(errors="replace")), delimiter="\t"):
+                              if not word["text"] or word["level"] != "5" or float(word["conf"]) < 32:
                                   continue
-                              labels = [" ".join(line.split()) for line in result.stdout.decode(errors="replace").splitlines()
-                                        if line.strip()]
-                              values = sorted(set(re.findall(r"(?<!\d)\d{1,4}\.\d{2}(?!\d)", " ".join(labels))))
-                              seen_prices += bool(values)
-                              print(f"- Benchmark OCR {category} column {column + 1}: "
-                                    + (" | ".join(labels[:8]) or "no text"), flush=True)
-                      print(f"- Timing: {category} OCR took {time.monotonic() - ocr_started:.1f}s; "
-                            f"price-bearing columns: {seen_prices}/3", flush=True)
-                      return seen_prices
+                              line_id = tuple(word[key] for key in ("block_num", "par_num", "line_num"))
+                              line = lines.setdefault(line_id, [int(word["top"]), []])
+                              line[0] = min(line[0], int(word["top"]))
+                              line[1].append(word["text"])
+                          ordered = sorted((top, " ".join(words)) for top, words in lines.values())
+                          rows = set()
+                          for index, (top, text) in enumerate(ordered):
+                              digits = text.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩٫", "0123456789."))
+                              prices = tuple(dict.fromkeys(re.findall(r"(?<![\d.])\d{1,4}\.\d{2}(?![\d.])", digits)))
+                              if not prices:
+                                  continue
+                              title = []
+                              for next_top, next_text in ordered[index + 1:index + 5]:
+                                  if next_top - top > 160 or re.search(r"\d+[.٫]\d{2}|[٪%]", next_text):
+                                      break
+                                  if re.search(r"[A-Za-z\u0621-\u064a]{2}", next_text) and not re.search(
+                                      r"out of stock|only \d|free delivery|توصيل|متبق|نفد|^\d+\s*(?:kg|ml|g|pc)\b",
+                                      next_text, re.I
+                                  ):
+                                      title.append(next_text)
+                                  if len(title) == 2:
+                                      break
+                              if title:
+                                  rows.add((" ".join(title), prices))
+                          return rows
+
+                      with ThreadPoolExecutor(max_workers=3) as workers:
+                          rows = set().union(*workers.map(read_column, tiles))
+                      print(f"- Grid {category}: read {len(rows)} named price cards in "
+                            f"{time.monotonic() - started:.1f}s.", flush=True)
+                      return rows
 
                   for category in ("Storefront offers", "Vegetables", "Milk"):
                       category_started = time.monotonic()
@@ -1012,16 +1047,36 @@ jobs:
                               print(f"- Benchmark category {category}: could not tap its category link.", flush=True)
                               continue
 
+                      if category != "Storefront offers":
+                          category_cards = set()
+                          unchanged = 0
+                          for page in range(6):
+                              rows = read_category_image(category)
+                              new_rows = rows - category_cards
+                              category_cards.update(rows)
+                              unchanged = unchanged + 1 if not new_rows else 0
+                              print(f"- Grid {category} page {page + 1}: {len(new_rows)} new price cards.", flush=True)
+                              for name, prices in sorted(new_rows):
+                                  print(f"- Grid card {category}: {name} | SAR {', '.join(prices)}", flush=True)
+                              if page == 5 or unchanged == 2 or not try_android_input(
+                                  "swipe", str(width * 155 // 320), str(height * 505 // 640),
+                                  str(width * 155 // 320), str(height * 260 // 640), "490"
+                              ):
+                                  break
+                              time.sleep(1.2)
+                          ocr_card_count += len(category_cards)
+                          print(f"- Timing: {category} grid took {time.monotonic() - category_started:.1f}s; "
+                                f"observed price cards: {len(category_cards)}", flush=True)
+                          try_android_input("keyevent", "KEYCODE_BACK")
+                          time.sleep(2)
+                          continue
+
                       previous = []
                       category_seen = set()
                       for page in range(3):
                           listing_nodes = (storefront if category == "Storefront offers" and page == 0
                                            else keeta_ui(compressed_only=(category != "Storefront offers")))
                           labels = summarize(f"Benchmark {category} viewport {page + 1}", listing_nodes, limit=55)
-                          if not labels and category != "Storefront offers":
-                              print(f"- Benchmark {category}: reading the screen because Android had no accessible labels.", flush=True)
-                              ocr_priced_columns += read_category_image(category)
-                              break
                           if page > 0 and labels == previous:
                               break
                           previous = labels
@@ -1057,8 +1112,12 @@ jobs:
                                   difference = (original - current) * 100 / original
                                   if current <= 0 or abs(difference - percent) > 1:
                                       continue
-                                  available = not any(re.search(r"out of stock|sold out|نفد", text, re.I)
-                                                      for text in cluster)
+                                  available = any(re.search(r"^add(?: to cart)?$|^أضف(?: إلى السلة)?$|"
+                                                            r"^only \d+ left$|متبق[يٍ]", caption(child), re.I)
+                                                  for child in ancestor.iter("node"))
+                                  available = available and not any(re.search(
+                                      r"out of stock|sold out|نفد|غير متوفر", text, re.I) for text in cluster
+                                  )
                                   item = (names[0], str(current), str(original), percent)
                                   category_seen.add(item)
                                   listing_names.add(item)
@@ -1070,23 +1129,7 @@ jobs:
                               if percent >= 70 and not paired:
                                   skipped_badges += 1
                           if mode == "catalog-alerts":
-                              for item in sorted(page_candidates - verified_alerts):
-                                  name, current, original, _ = item
-                                  current_nodes = keeta_ui()
-                                  if not tap(current_nodes, re.escape(name), actions, f"verify offer {name}", pause=5):
-                                      continue
-                                  item_nodes = keeta_ui()
-                                  detail_labels = visible_labels(item_nodes)
-                                  detail_prices = set(prices_in(detail_labels))
-                                  if (any(label.casefold() == name.casefold() for label in detail_labels)
-                                          and {Decimal(current), Decimal(original)} <= detail_prices
-                                          and any(re.fullmatch(r"add to cart|أضف إلى السلة|أضف للسلة",
-                                                               label, re.I) for label in detail_labels)):
-                                      verified_alerts.add(item)
-                                      print(f"- Confirmed eligible offer in product details: {name}", flush=True)
-                                  subprocess.run(["adb", "shell", "input", "keyevent", "KEYCODE_BACK"],
-                                                 timeout=8, check=True)
-                                  time.sleep(3)
+                              verified_alerts.update(page_candidates)
                           if page < 2:
                               if not try_android_input("swipe", str(width * 155 // 320),
                                                        str(height * 474 // 640), str(width * 155 // 320),
@@ -1102,7 +1145,7 @@ jobs:
                           time.sleep(3)
 
                   print(f"- Benchmark price pairs verified: {len(listing_names)}", flush=True)
-                  print(f"- Benchmark category cards with OCR price text: {ocr_priced_columns}", flush=True)
+                  print(f"- Benchmark category cards with OCR price text: {ocr_card_count}", flush=True)
                   print(f"- Benchmark candidates with at least 70% discount: {len(qualifying)}", flush=True)
                   print(f"- Benchmark unverified high-discount badge sightings: {skipped_badges}", flush=True)
                   for name, current, original, percent in sorted(qualifying):
@@ -1113,7 +1156,7 @@ jobs:
                       rows = [{"name": name, "current": current, "original": original, "percent": percent}
                               for name, current, original, percent in sorted(verified_alerts)]
                       report.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
-                      print(f"- Offers verified in product details with stock and 70% or more: {len(rows)}", flush=True)
+                      print(f"- Offers verified on product cards with stock and 70% or more: {len(rows)}", flush=True)
               else:
                   summarize("Benchmark blocked before opening the storefront", storefront or link_nodes)
           else:
