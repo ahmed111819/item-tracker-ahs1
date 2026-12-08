@@ -503,6 +503,23 @@ jobs:
               return current
 
           link_nodes = wait_for_shared_item(link_nodes)
+          if not product_is_visible(link_nodes):
+              print("- Reopening the share link on the same emulator.", flush=True)
+              reopen = subprocess.run(
+                  ["adb", "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
+                   "-c", "android.intent.category.BROWSABLE", "-d", link],
+                  capture_output=True, text=True, timeout=35,
+              )
+              print(f"- Second Android URL launch exit code: {reopen.returncode}", flush=True)
+              time.sleep(7)
+              link_nodes = snapshot()
+              web_controls = [node for node in link_nodes if node.get("package") in
+                              {"com.android.chrome", "com.android.browser", "com.android.intentresolver"}]
+              if tap(web_controls, r"open (?:the )?(?:keeta )?app|app installed|already installed|"
+                     r"open in keeta|open keeta|افتح التطبيق|التطبيق مثبت|فتح في كيتا",
+                     actions, "reopened share page open-app button", pause=6):
+                  link_nodes = snapshot()
+              link_nodes = wait_for_shared_item(link_nodes)
           packages = sorted({node.get("package") for node in link_nodes if node.get("package")})
           link_labels = list(dict.fromkeys(text for node in link_nodes if (text := caption(node))))
           print("- Visible Android packages: " + (", ".join(packages) or "unavailable"))
