@@ -436,6 +436,33 @@ jobs:
               else:
                   print("- No supported next control was visible.")
               break
+          print("\n### Keeta share link", flush=True)
+          if "confirm test location" not in actions:
+              print("- Share link skipped because the Riyadh test address was not confirmed.")
+          else:
+              link = "https://url.mykeeta.com/M9M8Gs0z"
+              opened = subprocess.run(
+                  ["adb", "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
+                   "-c", "android.intent.category.BROWSABLE", "-d", link],
+                  capture_output=True, text=True, timeout=35,
+              )
+              print(f"- Android URL launch exit code: {opened.returncode}", flush=True)
+              for line in opened.stdout.splitlines():
+                  if line.startswith(("Status:", "Activity:")):
+                      print(f"- {line}")
+              time.sleep(10)
+              link_nodes = snapshot()
+              web_controls = [node for node in link_nodes if node.get("package") in
+                              {"com.android.chrome", "com.android.browser", "com.android.intentresolver"}]
+              if web_controls:
+                  tap(web_controls, r"open (?:the )?(?:keeta )?app|app installed|already installed|"
+                      r"open in keeta|open keeta|افتح التطبيق|التطبيق مثبت|فتح في كيتا",
+                      actions, "share page open-app button", pause=12)
+                  link_nodes = snapshot()
+              packages = sorted({node.get("package") for node in link_nodes if node.get("package")})
+              link_labels = list(dict.fromkeys(text for node in link_nodes if (text := caption(node))))
+              print("- Visible Android packages: " + (", ".join(packages) or "unavailable"))
+              print("- Share-link screen: " + " | ".join(text[:160] for text in link_labels[:24]), flush=True)
           PY
 
           if [[ -n "$KEETA_SCREEN_PUBLIC_KEY" ]]; then
