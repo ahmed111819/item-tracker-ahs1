@@ -42,9 +42,47 @@ jobs:
           echo "The shared group secret is configured. Keemart topic: $KEEMART_TELEGRAM_TOPIC_ID."
           if [[ -z "$KEEMART_TELEGRAM_BOT_TOKEN" ]]; then
             echo "::notice::Set the separate KEEMART_TELEGRAM_BOT_TOKEN secret before enabling delivery."
-          else
-            echo "The separate Keemart bot token is configured."
+            exit 0
           fi
+          node --input-type=module <<'JS'
+          const token = process.env.KEEMART_TELEGRAM_BOT_TOKEN;
+          const chatId = process.env.KEEMART_TELEGRAM_CHAT_ID;
+
+          async function telegram(method, parameters = {}) {
+            const response = await fetch("https://api.telegram.org/bot" + token + "/" + method, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(parameters),
+              signal: AbortSignal.timeout(10_000),
+            }).catch(() => { throw new Error("Telegram request failed for " + method + "."); });
+            const body = await response.json().catch(() => ({}));
+            if (!response.ok || body.ok !== true) {
+              throw new Error("Telegram rejected " + method + " (HTTP " + response.status + ").");
+            }
+            return body.result;
+          }
+
+          try {
+            const bot = await telegram("getMe");
+            console.log("Telegram accepted the Keemart bot token.");
+            const chat = await telegram("getChat", { chat_id: chatId });
+            if (chat.type !== "supergroup" || chat.is_forum !== true) {
+              throw new Error("The shared destination is not a Telegram group with topics enabled.");
+            }
+            console.log("The bot can access the Telegram group and its topics are enabled.");
+            const member = await telegram("getChatMember", { chat_id: chatId, user_id: bot.id });
+            const canSend = ["creator", "administrator"].includes(member.status) ||
+              (member.status === "member" && chat.permissions?.can_send_messages === true) ||
+              (member.status === "restricted" && member.is_member === true && member.can_send_messages === true);
+            if (!canSend) {
+              throw new Error("The Keemart bot is missing from the group or its permission to send text could not be confirmed.");
+            }
+            console.log("The Keemart bot has group-level permission to send text.");
+          } catch (error) {
+            console.error("::error::" + error.message);
+            process.exitCode = 1;
+          }
+          JS
 
   boot-android:
     runs-on: ubuntu-24.04
