@@ -16,12 +16,14 @@ on:
           - catalog-benchmark
           - reuse-smoke
           - category-survey
+          - locale-probe
 
 permissions: {}
 
 jobs:
   check-telegram-destination:
     name: Check Keemart Telegram destination
+    if: ${{ !(github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu') && inputs.check_mode != 'locale-probe' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -156,7 +158,7 @@ jobs:
         shell: bash
         env:
           KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
-          KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
+          KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || inputs.check_mode || 'catalog-benchmark' }}
           KEETA_SCREEN_PUBLIC_KEY: MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9WuqhkadqSumbrJHZpxY+0LgrsjsmaZdQjS2eJENkHnZqP5ZOdcOGfJddUkwK075J5b2TvpWdskORoJbyF3gb46F9pSGfUlhL2HIleB4sxFscjbOXOm+J7wYjm4iqKMdV9xbCZe9RKltwfRb/M+M7BKBhKPEJmaaE0dteWNwwskjA52onnxuMZdgKdNrCaTo7iiynJNoIcJwCBMcEo2wcHiwk2jmzbcPgBUs+HgixFMY+/f103kz80GCjoAxlTda0JCROvcFnlgyTlsRQf6RmR2P/Y4zuOq6YpplloAkcq2137iHvjOe/XWN50mQuIwSLg+yL2TVKvrP59qQMwylLOa4n3kpEldW5W6V6jSb11k9aCjdB5XXy38LgifXVJLe+g+tnRdmv5beui2PBTAZbxDMhGfI1A8K68YkBOEQaUBLWKaUShYCIraVADKaupvTknyWAkq6yhi5bKFTv5eLilIsQ/qlKmyFeDtMKUNIPKBY1t/xxHUUE4e42KU0E25XAgMBAAE=
         run: |
           export ANDROID_SERIAL=emulator-5554
@@ -510,14 +512,81 @@ jobs:
                       return True
               return False
 
+          def set_keeta_arabic(initial_nodes=None):
+              print("\n### Keeta in-app language", flush=True)
+              language_actions = set()
+              language_control = r"(?:app |change )?language(?:\s*[:(]?\s*english[)]?)?|اللغة|لغة التطبيق|تغيير اللغة"
+              ui_arabic = r"الرئيسية|الطلبات|الحساب|حسابي|مركز المساعدة|الإعدادات|لغة التطبيق"
+              app_only = ([node for node in initial_nodes if node.get("package") == app] if initial_nodes is not None
+                          else [node for node in snapshot() if node.get("package") == app])
+              labels = [caption(node) for node in app_only]
+              if sum(bool(re.fullmatch(ui_arabic, label)) for label in dict.fromkeys(labels)) >= 2:
+                  print("- Confirmed Arabic Keeta interface: " + " | ".join(label for label in labels if label)[:500], flush=True)
+                  return True
+
+              opened = tap(app_only, r"account|my account|الحساب|حسابي",
+                           language_actions, "Keeta account tab", pause=4)
+              if not opened and re.search(r"homepage address bar|homepage header searchbar|search for stores or items",
+                                          " ".join(labels), re.I):
+                  display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
+                  sizes = re.findall(r"(\d+)x(\d+)", display)
+                  if sizes:
+                      width, height = map(int, sizes[-1])
+                      # Account is bottom-right in the verified English home layout.
+                      subprocess.run(["adb", "shell", "input", "tap", str(width * 265 // 320),
+                                      str(height * 566 // 640)], timeout=8, check=True)
+                      time.sleep(4)
+                      opened = True
+                      print("- Opened Account using the English home navigation position.", flush=True)
+              if not opened:
+                  print("- Keeta Account was not available on this screen: "
+                        + " | ".join(label for label in labels if label)[:600], flush=True)
+                  return False
+
+              app_only = [node for node in snapshot() if node.get("package") == app]
+              account_text = " | ".join(dict.fromkeys(caption(node) for node in app_only if caption(node)))
+              print("- Keeta Account screen: " + account_text[:600], flush=True)
+              if not any(re.fullmatch(language_control, caption(node), re.I) for node in app_only):
+                  settings = [node for node in app_only
+                              if re.fullmatch(r"settings|app settings|الإعدادات|اعدادات", caption(node), re.I)
+                              or re.search(r"(?:^|[:/_])(?:settings?|preferences)(?:$|_icon$)",
+                                           node.get("resource-id", ""), re.I)]
+                  if settings and tap(settings[:1], re.escape(caption(settings[0])),
+                                      language_actions, "Keeta settings", pause=3):
+                      app_only = [node for node in snapshot() if node.get("package") == app]
+              if not tap(app_only, language_control, language_actions, "Keeta Language", pause=3):
+                  print("- Keeta Language control was not visible.", flush=True)
+                  return False
+              language_nodes = [node for node in snapshot() if node.get("package") == app]
+              languages = " | ".join(dict.fromkeys(caption(node) for node in language_nodes if caption(node)))
+              print("- Keeta Language screen: " + languages[:450], flush=True)
+              if not tap(language_nodes, r"arabic|العربية|العربيّة|arabic\s*العربية|العربية\s*arabic",
+                         language_actions, "Keeta Arabic", pause=3):
+                  return False
+
+              for attempt in range(4):
+                  current = [node for node in snapshot() if node.get("package") == app]
+                  visible = list(dict.fromkeys(caption(node) for node in current if caption(node)))
+                  if tap(current, r"yes|نعم", language_actions, "Yes to changing Keeta language", pause=4):
+                      continue
+                  if sum(bool(re.fullmatch(ui_arabic, label)) for label in visible) >= 2:
+                      print("- Confirmed Arabic Keeta interface: " + " | ".join(visible)[:600], flush=True)
+                      return True
+                  time.sleep(3)
+              print("- Keeta language selected, but the Arabic interface was not confirmed: "
+                    + " | ".join(visible)[:600], flush=True)
+              return False
+
           actions = set()
+          probe_arabic = False
+          nodes = []
           refresh_rounds = 0
           empty_rounds = 0
-          for page in range(17):
+          for page in range(24 if mode == "locale-probe" else 17):
               all_nodes = snapshot()
               if not all_nodes:
                   empty_rounds += 1
-                  if empty_rounds <= 4:
+                  if empty_rounds <= (7 if mode == "locale-probe" else 4):
                       time.sleep(3)
                       continue
                   print("- Android accessibility remained unavailable after four retries.", flush=True)
@@ -528,7 +597,7 @@ jobs:
               print(f"- Screen {page + 1}: " + " | ".join(label[:200] for label in labels[:22]), flush=True)
               if not labels and mode in {"catalog-benchmark", "catalog-alerts"} and "confirm test location" in actions:
                   break
-              if not labels and empty_rounds < 3:
+              if not labels and empty_rounds < (7 if mode == "locale-probe" else 3):
                   empty_rounds += 1
                   time.sleep(5)
                   continue
@@ -566,6 +635,12 @@ jobs:
                       (pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-prices-shown").touch()
                       print("- Keemart visible prices: " + " | ".join(prices[:10]))
                       break
+              if mode == "locale-probe" and (
+                  any(re.fullmatch(r"account|my account|الحساب|حسابي", label, re.I) for label in labels)
+                  or re.search(r"homepage address bar|homepage header searchbar|search for stores or items", screen, re.I)
+              ):
+                  probe_arabic = set_keeta_arabic(nodes)
+                  break
               if tap(nodes, r"keemart|كيمارت|كي مارت", actions, "Keemart"):
                   continue
               home_screen = re.search(r"homepage address bar|homepage header searchbar|search for stores or items", screen, re.I)
@@ -633,40 +708,18 @@ jobs:
                   print("- Android UI input stalled: " + args[0], flush=True)
                   return False
 
-          def set_keeta_arabic():
-              print("\n### Keeta in-app language", flush=True)
-              language_actions = set()
-              language_control = r"(?:app |change )?language(?:\s+english)?|اللغة|لغة التطبيق|تغيير اللغة"
-              app_only = [node for node in snapshot() if node.get("package") == app]
-              if tap(app_only, r"account|my account|الحساب|حسابي", language_actions, "Keeta account", pause=4):
-                  app_only = [node for node in snapshot() if node.get("package") == app]
-                  allowed_settings = [
-                      node for node in app_only
-                      if re.fullmatch(r"settings|app settings|الإعدادات|اعدادات", caption(node), re.I)
-                      or re.search(r"(?:^|[:/_])(?:settings?|preferences)(?:$|_(?:icon|button|btn)$)", node.get("resource-id", ""), re.I)
-                  ]
-                  if not any(re.fullmatch(language_control, caption(node), re.I) for node in app_only):
-                      if allowed_settings and tap(
-                          allowed_settings[:1], re.escape(caption(allowed_settings[0])),
-                          language_actions, "Keeta app settings", pause=4
-                      ):
-                          app_only = [node for node in snapshot() if node.get("package") == app]
-                  if tap(app_only, language_control, language_actions, "Keeta language menu", pause=3):
-                      language_nodes = [node for node in snapshot() if node.get("package") == app]
-                      if tap(language_nodes, r"arabic|العربية|العربيّة|arabic\s*العربية|العربية\s*arabic",
-                             language_actions, "Keeta Arabic language", pause=5):
-                          language_nodes = [node for node in snapshot() if node.get("package") == app]
-                          if any(re.fullmatch(r"english|arabic|العربية|language|اللغة", caption(node), re.I)
-                                 for node in language_nodes):
-                              tap(language_nodes, r"done|apply|save|confirm|تم|تطبيق|حفظ|تأكيد",
-                                  language_actions, "apply Keeta language", pause=4)
-                  else:
-                      found = list(dict.fromkeys(caption(node) for node in app_only if caption(node)))
-                      print("- The app language control was not visible: " + " | ".join(found[:16]), flush=True)
-              else:
-                  print("- The Keeta Account control was not visible.", flush=True)
-              print(f"- In-app Arabic option selected: {'Keeta Arabic language' in language_actions}", flush=True)
-              return "Keeta Arabic language" in language_actions
+          if mode == "locale-probe":
+              if not probe_arabic and not any(re.fullmatch(r"account|my account|الحساب|حسابي", caption(node), re.I)
+                                              for node in nodes):
+                  for attempt in range(3):
+                      time.sleep(4)
+                      current = [node for node in snapshot() if node.get("package") == app]
+                      if any(re.fullmatch(r"account|my account|الحساب|حسابي", caption(node), re.I)
+                             for node in current):
+                          probe_arabic = set_keeta_arabic(current)
+                          break
+              print(f"- Verified Arabic interface in dedicated Keeta language probe: {probe_arabic}", flush=True)
+              raise SystemExit(0)
 
           arabic_selected = set_keeta_arabic() if mode == "catalog-alerts" else False
 
