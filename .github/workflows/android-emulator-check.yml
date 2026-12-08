@@ -624,7 +624,7 @@ jobs:
                   print("- No supported next control was visible.")
               break
           print(f"- Timing: initial Keeta setup ended after {time.monotonic() - ui_started:.1f}s", flush=True)
-          if mode == "catalog-alerts":
+          def set_keeta_arabic():
               print("\n### Keeta in-app language", flush=True)
               language_actions = set()
               language_control = r"(?:app |change )?language(?:\s+english)?|اللغة|لغة التطبيق|تغيير اللغة"
@@ -634,7 +634,7 @@ jobs:
                   allowed_settings = [
                       node for node in app_only
                       if re.fullmatch(r"settings|app settings|الإعدادات|اعدادات", caption(node), re.I)
-                      or re.search(r"(?:^|[:/_])(?:settings|setting)(?:$|_icon$)", node.get("resource-id", ""), re.I)
+                      or re.search(r"(?:^|[:/_])(?:settings?|preferences)(?:$|_(?:icon|button|btn)$)", node.get("resource-id", ""), re.I)
                   ]
                   if not any(re.fullmatch(language_control, caption(node), re.I) for node in app_only):
                       if allowed_settings and tap(
@@ -657,6 +657,9 @@ jobs:
               else:
                   print("- The Keeta Account control was not visible.", flush=True)
               print(f"- In-app Arabic option selected: {'Keeta Arabic language' in language_actions}", flush=True)
+              return "Keeta Arabic language" in language_actions
+
+          arabic_selected = set_keeta_arabic() if mode == "catalog-alerts" else False
 
           shared_started = time.monotonic()
           print("\n### Keeta share link", flush=True)
@@ -1091,6 +1094,21 @@ jobs:
                       print("- The storefront was not confirmed after closing the product.")
               else:
                   print("- The share link did not reach the verified product screen.")
+          if mode == "catalog-alerts" and not arabic_selected:
+              print("- Reopening Keeta home to reach its language preference after the completed scan.", flush=True)
+              subprocess.run(["adb", "shell", "am", "force-stop", app], timeout=8, check=True)
+              subprocess.run(["adb", "shell", "monkey", "-p", app, "-c", "android.intent.category.LAUNCHER", "1"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=18, check=False)
+              for locale_retry in range(3):
+                  time.sleep(5)
+                  if set_keeta_arabic():
+                      arabic_nodes = [node for node in snapshot() if node.get("package") == app]
+                      arabic_text = " | ".join(visible_labels(arabic_nodes)[:24])
+                      print("- Keeta screen after changing language: " + arabic_text, flush=True)
+                      if re.search(r"الحساب|الرئيسية|الطلبات|كيتا|اللغة|بحث|مطاعم", arabic_text):
+                          arabic_capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
+                          (pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-benchmark-category.png").write_bytes(arabic_capture)
+                      break
           PY
 
           if [[ -n "$KEETA_SCREEN_PUBLIC_KEY" ]]; then
