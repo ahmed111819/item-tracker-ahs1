@@ -960,6 +960,36 @@ jobs:
                   ocr_card_count = 0
                   arabic_catalog = any(re.search(r"توصيل|تسوق|العروض", label) for label in visible_labels(storefront))
 
+                  def category_grid_is_visible(category):
+                      try:
+                          capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
+                          with Image.open(io.BytesIO(capture)) as full:
+                              w, h = full.size
+                              header = full.crop((0, h * 81 // 640, w, h * 134 // 640)).convert("RGB")
+                              # The selected category has a green underline below its label.
+                              underline = []
+                              for y in range(header.height * 2 // 3, header.height):
+                                  xs = [x for x in range(header.width)
+                                        if (color := header.getpixel((x, y)))[1] > 140
+                                        and color[1] > color[0] + 70 and color[1] > color[2] + 55]
+                                  if len(xs) > len(underline):
+                                      underline = xs
+                              if len(underline) < w * 4 // 100:
+                                  return False
+                              tile = header.crop((max(0, min(underline) - 12), 0,
+                                                  min(w, max(underline) + 13), header.height * 2 // 3))
+                              tile = tile.convert("L").resize((tile.width * 4, tile.height * 4), Image.Resampling.LANCZOS)
+                              buffer = io.BytesIO()
+                              tile.save(buffer, format="PNG")
+                          result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7", "-l", "ara+eng"],
+                                                  input=buffer.getvalue(), capture_output=True, timeout=8, check=True)
+                          label = result.stdout.decode(errors="replace").strip()
+                          print(f"- Active grid tab for {category}: {label}", flush=True)
+                          expected = {"Vegetables": r"vegetab|خض[ارور]", "Milk": r"\bmilk\b|حليب"}[category]
+                          return bool(re.search(expected, label, re.I))
+                      except (subprocess.SubprocessError, OSError):
+                          return False
+
                   def read_category_image(category):
                       from concurrent.futures import ThreadPoolExecutor
                       import csv
@@ -996,7 +1026,10 @@ jobs:
                               line_id = tuple(word[key] for key in ("block_num", "par_num", "line_num"))
                               line = lines.setdefault(line_id, [int(word["top"]), []])
                               line[0] = min(line[0], int(word["top"]))
-                              line[1].append(word["text"])
+                              value = word["text"].strip("\u200e\u200f\u2066\u2067\u2068\u2069")
+                              if re.search(r"\d[.٫]\d{2}", value) and float(word["conf"]) < 78:
+                                  continue
+                              line[1].append(value)
                           ordered = sorted((top, " ".join(words)) for top, words in lines.values())
                           rows = set()
                           for index, (top, text) in enumerate(ordered):
@@ -1048,6 +1081,13 @@ jobs:
                               continue
 
                       if category != "Storefront offers":
+                          if not category_grid_is_visible(category):
+                              time.sleep(2)
+                              if not category_grid_is_visible(category):
+                                  print(f"- Grid {category}: active category could not be verified; skipping its prices.", flush=True)
+                                  try_android_input("keyevent", "KEYCODE_BACK")
+                                  time.sleep(2)
+                                  continue
                           category_cards = set()
                           unchanged = 0
                           for page in range(6):
