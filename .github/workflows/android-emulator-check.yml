@@ -136,6 +136,7 @@ jobs:
             echo "::error::Keeta was installed, but its launcher could not be resolved."
             exit 1
           fi
+          adb emu geo fix 46.6753758 24.7118668
           adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$launcher"
           sleep 12
           if [[ -z "$(adb shell pidof "$app" | tr -d '\r')" ]]; then
@@ -149,55 +150,88 @@ jobs:
             echo "- An Android system activity or another screen was in the foreground" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
-          capture_ui() {
-            timeout 18 adb shell uiautomator dump /sdcard/keeta-smoke-ui.xml >/dev/null 2>&1 &&
-              adb exec-out cat /sdcard/keeta-smoke-ui.xml >"$1"
-          }
-          inspect_ui() {
-            python3 - "$1" "$2" <<'PY'
-          import pathlib
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import re
-          import sys
+          import subprocess
+          import time
           import xml.etree.ElementTree as ET
 
-          ui = ET.parse(sys.argv[1])
-          scope = {"com.sankuai.sailor.afooddelivery", "com.android.permissioncontroller",
-                   "com.google.android.permissioncontroller"}
-          category = re.compile(r"^(keemart|كيمارت|كي مارت)$", re.I)
-          cue = re.compile(
-              r"keemart|grocer|location|address|log.?in|sign.?in|country|region|continue|"
-              r"permission|allow|كيمارت|كي مارت|البقالة|العنوان|الموقع|التوصيل|تسجيل|المنطقة|الدولة|استمرار|السماح",
-              re.I,
-          )
-          seen = set()
-          for node in ui.iter("node"):
-              if node.get("package") not in scope:
-                  continue
-              label = (node.get("text") or node.get("content-desc") or "").strip()
-              if label and len(label) < 95 and cue.search(label) and label not in seen and len(seen) < 16:
-                  print("UI:", label)
-                  seen.add(label)
-              if category.fullmatch(label) and not pathlib.Path(sys.argv[2]).exists():
+          app = "com.sankuai.sailor.afooddelivery"
+          permission_packages = {"com.android.permissioncontroller", "com.google.android.permissioncontroller"}
+          temp_xml = "/sdcard/keeta-smoke-ui.xml"
+          legal = re.compile(r"terms (?:of|and)|terms &|privacy policy|i agree|i accept|الشروط|سياسة الخصوصية|أوافق", re.I)
+          setup = re.compile(r"welcome|language|country|region|english|العربية|اللغة|البلد|الدولة|المنطقة|أهل", re.I)
+
+          def snapshot():
+              for extra in [[], ["--compressed"]]:
+                  try:
+                      result = subprocess.run(
+                          ["adb", "shell", "uiautomator", "dump", *extra, temp_xml],
+                          capture_output=True, timeout=16, check=True,
+                      )
+                      if b"dumped to" not in result.stdout:
+                          continue
+                      xml = subprocess.check_output(["adb", "exec-out", "cat", temp_xml], timeout=8)
+                      return list(ET.fromstring(xml).iter("node"))
+                  except (ET.ParseError, subprocess.SubprocessError):
+                      time.sleep(1)
+              return []
+
+          def caption(node):
+              return " ".join((node.get("text") or node.get("content-desc") or "").split())
+
+          def tap(nodes, pattern, used, action):
+              if action in used:
+                  return False
+              for node in nodes:
+                  if not re.fullmatch(pattern, caption(node), re.I):
+                      continue
                   bounds = [int(number) for number in re.findall(r"\d+", node.get("bounds", ""))]
                   if len(bounds) == 4 and bounds[0] < bounds[2] and bounds[1] < bounds[3]:
                       x1, y1, x2, y2 = bounds
-                      pathlib.Path(sys.argv[2]).write_text(f"{(x1 + x2) // 2} {(y1 + y2) // 2}\n")
-          PY
-          }
+                      subprocess.run(["adb", "shell", "input", "tap", str((x1 + x2) // 2),
+                                      str((y1 + y2) // 2)], timeout=8, check=True)
+                      used.add(action)
+                      print(f"- Selected {action}")
+                      time.sleep(5)
+                      return True
+              return False
 
-          if capture_ui "$transfer/startup.xml"; then
-            inspect_ui "$transfer/startup.xml" "$transfer/keemart-button"
-            if [[ -s "$transfer/keemart-button" ]]; then
-              read -r x y <"$transfer/keemart-button"
-              adb shell input tap "$x" "$y"
-              sleep 7
-              if capture_ui "$transfer/catalog.xml"; then
-                inspect_ui "$transfer/catalog.xml" "$transfer/after-button"
-                echo "- Keemart entry was visible and tapped; see UI cues in the job log" | tee -a "$GITHUB_STEP_SUMMARY"
-              fi
-            else
-              echo "- Keemart entry was not visible in the startup screen" | tee -a "$GITHUB_STEP_SUMMARY"
-            fi
-          else
-            echo "- Android did not return a stable accessibility snapshot" | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
+          actions = set()
+          for page in range(7):
+              all_nodes = snapshot()
+              if not all_nodes:
+                  print("- Android accessibility snapshot unavailable")
+                  break
+              nodes = [node for node in all_nodes if node.get("package") == app or
+                       node.get("package") in permission_packages]
+              labels = list(dict.fromkeys(label for node in nodes if (label := caption(node))))
+              print(f"- Screen {page + 1}: " + " | ".join(label[:130] for label in labels[:22]))
+              screen = " ".join(labels)
+
+              if legal.search(screen):
+                  print("- Stopped at a screen showing legal terms or privacy consent.")
+                  break
+              if "Keemart" in actions and re.search(r"vegetables|fresh|products|add to cart|الخضار|طازج|المنتجات|أضف إلى السلة", screen, re.I):
+                  print("- Keemart product or category controls are visible.")
+                  break
+              if tap(nodes, r"keemart|كيمارت|كي مارت", actions, "Keemart"):
+                  continue
+              location_permission = [node for node in nodes if node.get("package") in permission_packages]
+              if location_permission and re.search(r"location|الموقع", screen, re.I):
+                  if tap(location_permission, r"while using the app|أثناء استخدام التطبيق", actions, "virtual location permission"):
+                      continue
+              if tap(nodes, r"use (?:my |current )?location|locate me|استخدم موقعي|استخدم الموقع الحالي", actions, "test landmark location"):
+                  continue
+              if tap(nodes, r"confirm location|use this location|تأكيد الموقع|استخدم هذا الموقع", actions, "confirm test location"):
+                  continue
+              if setup.search(screen) and tap(nodes, r"(?:kingdom of )?saudi arabia|المملكة العربية السعودية|السعودية", actions, "Saudi Arabia"):
+                  continue
+              if setup.search(screen) and tap(nodes, r"continue|استمرار|متابعة", actions, "Continue"):
+                  continue
+              if re.search(r"log.?in|sign.?in|phone number|verify|تسجيل الدخول|رقم الجوال|رمز التحقق", screen, re.I):
+                  print("- Stopped at the sign-in or verification screen.")
+              else:
+                  print("- No supported next control was visible.")
+              break
+          PY
