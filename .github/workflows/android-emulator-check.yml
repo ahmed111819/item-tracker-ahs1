@@ -473,6 +473,59 @@ jobs:
           link_labels = list(dict.fromkeys(text for node in link_nodes if (text := caption(node))))
           print("- Visible Android packages: " + (", ".join(packages) or "unavailable"))
           print("- Share-link screen: " + " | ".join(text[:160] for text in link_labels[:24]), flush=True)
+          def keeta_ui():
+              return [node for node in snapshot() if node.get("package") == app]
+
+          def summarize(label, current):
+              labels = list(dict.fromkeys(text for node in current if (text := caption(node))))
+              print(f"- {label}: " + (" | ".join(text[:120] for text in labels[:45]) or "no visible labels"), flush=True)
+
+          def product_is_visible(current):
+              return any(re.search(r"candy plum cherry tomato|طماطم الكرز", caption(node), re.I)
+                         for node in current)
+
+          print("\n### Keemart catalog navigation", flush=True)
+          display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
+          sizes = re.findall(r"(\d+)x(\d+)", display)
+          if product_is_visible(link_nodes) and sizes:
+              width, height = map(int, sizes[-1])
+              # Positions of the search and close icons on the verified English product screen.
+              subprocess.run(["adb", "shell", "input", "tap", str(width * 247 // 320),
+                              str(height * 48 // 640)], timeout=8, check=True)
+              time.sleep(5)
+              search_nodes = keeta_ui()
+              summarize("Keemart search page", search_nodes)
+              if any(node.get("class") == "android.widget.EditText" and node.get("focused") == "true"
+                     for node in search_nodes):
+                  subprocess.run(["adb", "shell", "input", "text", "milk"], timeout=8, check=True)
+                  time.sleep(4)
+                  search_nodes = keeta_ui()
+                  if not tap(search_nodes, r"search|بحث", actions, "submit Keemart milk search", pause=5):
+                      subprocess.run(["adb", "shell", "input", "keyevent", "KEYCODE_ENTER"],
+                                     timeout=8, check=True)
+                      time.sleep(6)
+                  summarize("Keemart results for milk", keeta_ui())
+              else:
+                  print("- No focused Keemart search field was visible.")
+              subprocess.run(["adb", "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
+                              "-c", "android.intent.category.BROWSABLE", "-d", link],
+                             capture_output=True, text=True, timeout=35)
+              time.sleep(8)
+              product_nodes = keeta_ui()
+              if product_is_visible(product_nodes):
+                  subprocess.run(["adb", "shell", "input", "tap", str(width * 24 // 320),
+                                  str(height * 48 // 640)], timeout=8, check=True)
+                  time.sleep(7)
+                  after_close = keeta_ui()
+                  summarize("Screen after closing the item", after_close)
+                  if tap(after_close, r"keemart|keeta mart|كيتا مارت|كيتامارت|all categories|"
+                         r"browse categories|categories|كل الفئات|جميع الفئات|التصنيفات",
+                         actions, "open Keemart catalog or categories", pause=8):
+                      summarize("Keemart catalog or category screen", keeta_ui())
+              else:
+                  summarize("Screen after reopening the item", product_nodes)
+          else:
+              print("- The shared item was unavailable, so catalog navigation could not start.")
           PY
 
           if [[ -n "$KEETA_SCREEN_PUBLIC_KEY" ]]; then
