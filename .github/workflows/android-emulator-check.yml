@@ -272,6 +272,7 @@ jobs:
         env:
           KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
           KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || (github.event_name == 'push' && github.event.head_commit.message == 'Verify the Arabic Keemart flower grid from Account language settings' && 'catalog-alerts') || ((github.event.head_commit.message == 'Start the timed full Keemart category scan' || github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || inputs.check_mode == 'full-catalog') && 'catalog-alerts') || (inputs.check_mode == 'arabic-flower-check' && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
+          KEETA_SWIPE_PROBE: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify the Keemart top category strip' }}
           KEETA_FLOWER_CHECK: ${{ (github.event_name == 'push' && github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader') || inputs.check_mode == 'arabic-flower-check' }}
           KEETA_FULL_SCAN: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' }}
           KEETA_FULL_ALERTS: ${{ github.run_attempt == '1' && ((github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) }}
@@ -570,7 +571,8 @@ jobs:
           app = "com.sankuai.sailor.afooddelivery"
           permission_packages = {"com.android.permissioncontroller", "com.google.android.permissioncontroller"}
           temp_xml = "/sdcard/keeta-smoke-ui.xml"
-          flower_check = os.environ['KEETA_FLOWER_CHECK'] == 'true'
+          category_swipe_probe = os.environ["KEETA_SWIPE_PROBE"] == "true"
+          flower_check = category_swipe_probe or os.environ['KEETA_FLOWER_CHECK'] == 'true'
           mode = 'catalog-alerts' if flower_check else os.environ["KEETA_CHECK_MODE"]
           full_scan = os.environ["KEETA_FULL_SCAN"] == "true"
           full_alerts = os.environ["KEETA_FULL_ALERTS"] == "true"
@@ -1352,6 +1354,92 @@ jobs:
                       print(f"- Active grid tab for {category}: {label or 'unreadable'}", flush=True)
                       return category_for_tab(label) == category
 
+                  def probe_category_strip(current_category):
+                      import csv
+
+                      def strip_image():
+                          capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
+                          with Image.open(io.BytesIO(capture)) as screen:
+                              x, y = screen.size
+                              return screen.crop((0, y * 83 // 640, x, y * 126 // 640)).convert("RGB"), y
+
+                      def visible_tabs(strip, screen_height):
+                          recognized = {}
+                          for node in keeta_ui(compressed_only=True):
+                              category = category_for_tab(caption(node))
+                              bounds = [int(part) for part in re.findall(r"\d+", node.get("bounds", ""))]
+                              if category and len(bounds) == 4 and bounds[0] < bounds[2]:
+                                  x = (bounds[0] + bounds[2]) // 2
+                                  y = (bounds[1] + bounds[3]) // 2
+                                  if screen_height * 85 // 640 < y < screen_height * 121 // 640:
+                                      recognized[category] = (x, y)
+                          scaled = strip.convert("L").resize((strip.width * 4, strip.height * 4), Image.Resampling.LANCZOS)
+                          buffer = io.BytesIO()
+                          scaled.save(buffer, format="PNG")
+                          output = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "-l", "ara+eng", "tsv"],
+                                                  input=buffer.getvalue(), capture_output=True, timeout=10, check=True)
+                          words = [word for word in csv.DictReader(io.StringIO(output.stdout.decode(errors="replace")),
+                                                                   delimiter="\t")
+                                   if word["level"] == "5" and word["text"] and float(word["conf"]) >= 30]
+                          words.sort(key=lambda word: int(word["left"]))
+                          best = {}
+                          for index, word in enumerate(words):
+                              left = int(word["left"])
+                              right = left + int(word["width"])
+                              labels = []
+                              for item in words[index:index + 6]:
+                                  x = int(item["left"])
+                                  if x - right > strip.width * 4 * 0.04:
+                                      break
+                                  right = x + int(item["width"])
+                                  labels.append(re.sub(r"[\u200e\u200f\u2066-\u2069]", "", item["text"]))
+                                  for raw in (" ".join(labels), " ".join(reversed(labels))):
+                                      name = category_for_tab(raw.strip(" |"))
+                                      if name and len(labels) >= best.get(name, 0):
+                                          best[name] = len(labels)
+                                          recognized.setdefault(name, ((left + right) // 8, screen_height * 104 // 640))
+                          return recognized
+
+                      probe_file = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-category-strip.json"
+                      before, screen_height = strip_image()
+                      baseline = visible_tabs(before, screen_height)
+                      result = {"starting_category": current_category, "before": list(baseline), "gestures": [], "opened": None}
+                      print(f"- Category strip before swiping: {list(baseline)}", flush=True)
+                      if not baseline:
+                          probe_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+                          raise SystemExit("Visible category tabs could not be read before swiping.")
+                      recent = before
+                      for moving_right in (True, True, False, False, False):
+                          from_x, to_x = (18, 82) if moving_right else (82, 18)
+                          y = screen_height * 104 // 640
+                          if not try_android_input("swipe", str(before.width * from_x // 100), str(y),
+                                                   str(before.width * to_x // 100), str(y), "500"):
+                              continue
+                          time.sleep(1.5)
+                          recent, screen_height = strip_image()
+                          tabs = visible_tabs(recent, screen_height)
+                          revealed = [name for name in tabs if name != current_category and name not in baseline]
+                          direction = "right" if moving_right else "left"
+                          result["gestures"].append({"direction": direction, "visible": list(tabs), "new": revealed})
+                          print(f"- Category strip after moving {direction}: {list(tabs)}; newly visible: {revealed}", flush=True)
+                          if not revealed:
+                              continue
+                          target = revealed[0]
+                          x, y = tabs[target]
+                          if try_android_input("tap", str(x), str(y)):
+                              time.sleep(3)
+                              if category_grid_is_visible(target):
+                                  result["opened"] = target
+                                  break
+                              break
+                      proof = Image.new("RGB", (before.width, before.height * 2), "white")
+                      proof.paste(before, (0, 0))
+                      proof.paste(recent, (0, before.height))
+                      proof.save(probe_file.with_suffix(".png"))
+                      probe_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+                      print(f"- Category opened from the newly revealed tabs: {result['opened']}", flush=True)
+                      raise SystemExit(0 if result["opened"] else 1)
+
                   def verify_cards(listing_nodes):
                     page_candidates = set()
                     category_seen = set()
@@ -1609,6 +1697,8 @@ jobs:
                                   try_android_input("keyevent", "KEYCODE_BACK")
                                   time.sleep(2)
                                   continue
+                          if category_swipe_probe:
+                              probe_category_strip(category)
                           category_cards = set()
                           previous_frame = None
                           previous_expansion = None
@@ -1946,6 +2036,15 @@ jobs:
             console.log("Verified Telegram alerts delivered:", status.sent);
             if (status.failed) process.exitCode = 1;
           ' "$RUNNER_TEMP/keeta-alert-status.json"
+
+      - name: Save horizontal category strip proof
+        if: ${{ always() && github.event.head_commit.message == 'Verify the Keemart top category strip' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: keeta-category-strip
+          path: ${{ runner.temp }}/keeta-category-strip.*
+          if-no-files-found: error
+          retention-days: 2
 
       - name: Save full catalog timing and coverage
         if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader') }}
