@@ -1051,7 +1051,7 @@ jobs:
                                       break
                               if title:
                                   rows.add((" ".join(title), prices))
-                          return rows, frame, buttons
+                          return rows
 
                       def find_more_buttons():
                           top = screen_h * 190 // 640
@@ -1095,7 +1095,7 @@ jobs:
                           frame, buttons = control_scan.result()
                       print(f"- Grid {category}: read {len(rows)} named price cards in "
                             f"{time.monotonic() - started:.1f}s.", flush=True)
-                      return rows
+                      return rows, frame, buttons
 
                   for category in ("Storefront offers", "Vegetables", "Milk"):
                       category_started = time.monotonic()
