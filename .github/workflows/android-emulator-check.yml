@@ -165,6 +165,108 @@ jobs:
             fi
           fi
 
+      - name: Start Telegram alert worker
+        if: ${{ github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' || (github.run_attempt == '1' && ((github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts))) }}
+        shell: bash
+        env:
+          KEEMART_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
+          KEEMART_TELEGRAM_BOT_TOKEN: ${{ secrets.KEEMART_TELEGRAM_BOT_TOKEN }}
+          KEEMART_TELEGRAM_TOPIC_ID: "45295"
+        run: |
+          umask 077
+          cat >"$RUNNER_TEMP/keeta-alert-worker.cjs" <<'JS'
+          const { createHash } = require("node:crypto");
+          const { readFile, writeFile, rename, access } = require("node:fs/promises");
+          const { setTimeout: sleep } = require("node:timers/promises");
+          const { join } = require("node:path");
+
+          const file = (name) => join(process.env.RUNNER_TEMP, name);
+          const report = file("keeta-verified-alerts.json");
+          const done = file("keeta-alerts-done");
+          const status = file("keeta-alert-status.json");
+          const chatId = process.env.KEEMART_TELEGRAM_CHAT_ID;
+          const token = process.env.KEEMART_TELEGRAM_BOT_TOKEN;
+          const topic = Number(process.env.KEEMART_TELEGRAM_TOPIC_ID);
+          const delivered = new Set();
+          const attempted = new Set();
+          let failed = 0;
+
+          async function send(text) {
+            for (let attempt = 0; attempt < 2; attempt++) {
+              const response = await fetch("https://api.telegram.org/bot" + token + "/sendMessage", {
+                method: "POST",
+                headers: { "content-type": "application/json", connection: "close" },
+                body: JSON.stringify({ chat_id: chatId, message_thread_id: topic, text }),
+                signal: AbortSignal.timeout(12_000),
+              });
+              const result = await response.json();
+              const retry = result.parameters?.retry_after;
+              if (response.status === 429 && attempt === 0 && Number.isInteger(retry) && retry > 0 && retry <= 20) {
+                await sleep(retry * 1000);
+                continue;
+              }
+              if (!response.ok || result.ok !== true || result.result?.message_thread_id !== topic ||
+                  String(result.result?.chat?.id) !== chatId) throw new Error("Delivery not confirmed");
+              return result.result.message_id;
+            }
+          }
+
+          async function poll() {
+            if (!chatId || !token || topic !== 45295 ||
+                createHash("sha256").update(chatId).digest("hex") !== "181e3cc98acb0b4f900409db6ff065a29d192d4b34fd787689bcfc64ef36377c") {
+              throw new Error("Telegram destination or token is missing or mismatched.");
+            }
+            console.log("Keemart Telegram worker ready.");
+            while (true) {
+              const scanFinished = await access(done).then(() => true, () => false);
+              const data = await readFile(report, "utf8").catch(error => {
+                if (error.code !== "ENOENT") throw error;
+                return "[]";
+              });
+              for (const row of JSON.parse(data)) {
+                const current = Math.round(Number(row.current) * 100);
+                const original = Math.round(Number(row.original) * 100);
+                if (typeof row.name !== "string" || !row.name.trim() || !Number.isSafeInteger(current) ||
+                    !Number.isSafeInteger(original) || current <= 0 || original <= current ||
+                    !Number.isInteger(row.percent) || row.percent < 70 || (original - current) * 100 < original * 70) continue;
+                const key = [row.name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase(), current, original].join("|");
+                if (attempted.has(key)) continue;
+                attempted.add(key);
+                const discount = Math.floor((original - current) * 100 / original);
+                const text = [
+                  "🔥 عرض كيتا مارت | خصم " + discount + "٪",
+                  row.name,
+                  "السعر الحالي: " + row.current + " ريال",
+                  "السعر السابق: " + row.original + " ريال",
+                  "الموقع: الرياض، حسب عنوان التوصيل في المحاكي",
+                ].join("\n");
+                try {
+                  const messageId = await send(text);
+                  delivered.add(key);
+                  console.log("Keemart alert delivered. Topic: " + topic + ". Message: " + messageId + ".");
+                } catch {
+                  failed++;
+                  console.error("Keemart alert delivery could not be confirmed.");
+                }
+              }
+              if (scanFinished) return;
+              await sleep(750);
+            }
+          }
+          (async () => {
+            try {
+              await poll();
+            } catch {
+              failed++;
+              console.error("Keemart alert worker stopped before delivery could be confirmed.");
+            } finally {
+              await writeFile(status + ".tmp", JSON.stringify({sent: delivered.size, failed}));
+              await rename(status + ".tmp", status);
+            }
+          })();
+          JS
+          nohup node "$RUNNER_TEMP/keeta-alert-worker.cjs" >"$RUNNER_TEMP/keeta-alert-worker.log" 2>&1 </dev/null &
+
       - name: Boot Android and launch Keeta
         shell: bash
         env:
@@ -1096,6 +1198,15 @@ jobs:
                   listing_names = set()
                   qualifying = set()
                   verified_alerts = set()
+                  alert_report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-verified-alerts.json"
+
+                  def publish_verified_alerts():
+                      pending = alert_report.with_suffix(".tmp")
+                      rows = [{"name": item[0], "current": item[1], "original": item[2], "percent": item[3]}
+                              for item in sorted(verified_alerts)]
+                      pending.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+                      pending.replace(alert_report)
+
                   skipped_badges = 0
 
                   diagnostic = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-benchmark-category.png"
@@ -1267,7 +1378,7 @@ jobs:
                             names = [label for label in cluster if len(label) >= 8 and len(label.split()) >= 2
                                      and not discount_badge.fullmatch(label)
                                      and not re.search(r"out of stock|free delivery|only \d|day low|"
-                                                       r"add to cart|options|select|sold out|per unit",
+                                                       r"add to cart|options|select|sold out|per unit|متبق|نفد|غير متوفر|خيارات|أضف إلى السلة|توصيل مجاني",
                                                        label, re.I)
                                      and re.search(r"[A-Za-z\u0600-\u06ff]{3}", label)]
                             if len(names) != 1:
@@ -1428,22 +1539,31 @@ jobs:
 
                   targets = tuple(arabic_category_aliases) if full_scan else ("Fruits & Flowers",)
                   coverage["planned_categories"] = list(targets)
-                  for category in ("Storefront offers", *targets):
+                  retryable_categories = {"category_link_not_found", "category_input_failed", "category_header_not_verified"}
+                  scan_order = ("Storefront offers", *targets, *(targets if full_scan else ()))
+                  for index, category in enumerate(scan_order):
+                      retry = index > len(targets)
+                      if retry:
+                          prior = coverage["categories"].get(category, {})
+                          if prior.get("status") not in retryable_categories:
+                              continue
+                          actions.discard(f"benchmark open {category}")
+                          print(f"- Retrying {category} after {prior['status']}.", flush=True)
                       if time.monotonic() >= deadline:
                           break
                       category_started = time.monotonic()
                       category_pattern = category_patterns.get(category)
                       if (full_scan or flower_check) and category_pattern:
-                          coverage["categories"][category] = {"status": "seeking"}
+                          coverage["categories"][category] = {"status": "seeking", "attempt": 2 if retry else 1}
                           save_progress()
                       if category != "Storefront offers":
                           nodes = keeta_ui()
                           choice = []
                           duplicate_views = 0
-                          previous_view = []
                           directions = (False, True) if full_scan else (False,)
                           for searching_up in directions:
                               duplicate_views = 0
+                              previous_view = []
                               for seek in range(32 if full_scan else 7):
                                   if time.monotonic() >= deadline:
                                       break
@@ -1536,7 +1656,9 @@ jobs:
                                   observed, eligible, skipped = verify_cards(keeta_ui(compressed_only=True))
                                   listing_names.update(observed)
                                   qualifying.update(eligible)
-                                  verified_alerts.update(eligible)
+                                  if eligible - verified_alerts:
+                                      verified_alerts.update(eligible)
+                                      publish_verified_alerts()
                                   verified_category_alerts.update(eligible)
                                   skipped_badges += skipped
                                   print(f"- Grid {category}: {len(eligible)} offers verified on cards in a high-discount viewport.", flush=True)
@@ -1610,6 +1732,7 @@ jobs:
                           if full_scan or flower_check:
                               coverage["categories"][category] = {
                                   "status": stop_reason, "seconds": round(time.monotonic()-category_started, 1),
+                                  "attempt": 2 if retry else 1,
                                   "viewports": page + 1, "more_presses": expansions,
                                   "new_card_reads_after_more": more_result_rows,
                                   "unreadable_tab_frames": unreadable_tab_frames,
@@ -1638,8 +1761,10 @@ jobs:
                           listing_names.update(observed)
                           qualifying.update(page_candidates)
                           skipped_badges += skipped
-                          if mode == "catalog-alerts":
+                          if mode == "catalog-alerts" and page_candidates - verified_alerts:
                               verified_alerts.update(page_candidates)
+                              if full_alerts:
+                                  publish_verified_alerts()
                           if page < 2:
                               if not try_android_input("swipe", str(width * 155 // 320),
                                                        str(height * 474 // 640), str(width * 155 // 320),
@@ -1655,6 +1780,9 @@ jobs:
                           time.sleep(3)
 
                   if full_scan or flower_check:
+                      coverage["categories_with_card_reads"] = sum(bool(row.get("cards")) for row in coverage["categories"].values())
+                      coverage["categories_without_card_reads"] = [target for target in targets
+                                                                  if not coverage["categories"].get(target, {}).get("cards")]
                       coverage["status"] = "time_budget_reached" if time.monotonic() >= deadline else "targets_attempted"
                       save_progress()
                   print(f"- Benchmark price pairs verified: {len(listing_names)}", flush=True)
@@ -1665,12 +1793,8 @@ jobs:
                       print(f"- Dry run alert: {name} | SAR {current} / SAR {original} | {percent}% | topic 45295", flush=True)
                   print(f"- Timing: category benchmark took {time.monotonic() - scan_started:.1f}s", flush=True)
                   if mode == "catalog-alerts":
-                      report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-verified-alerts.json"
-                      rows = [{"name": item[0], "current": item[1], "original": item[2],
-                               "percent": item[3]}
-                              for item in sorted(verified_alerts)]
-                      report.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
-                      print(f"- Offers verified on product cards with stock and 70% or more: {len(rows)}", flush=True)
+                      publish_verified_alerts()
+                      print(f"- Offers verified on product cards with stock and 70% or more: {len(verified_alerts)}", flush=True)
               else:
                   summarize("Benchmark blocked before opening the storefront", storefront or link_nodes)
                   if full_scan or flower_check:
@@ -1804,69 +1928,24 @@ jobs:
             rm -f -- "$transfer/keeta-screen.png"
           fi
 
-      - name: Deliver verified Keemart alerts
-        if: ${{ github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' || (github.run_attempt == '1' && ((github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts))) }}
+      - name: Drain and report Telegram alerts
+        if: ${{ always() && github.run_attempt == '1' && ((github.event_name == 'push' && (github.event.head_commit.message == 'Run one verified Keemart deal scan' || github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) }}
         shell: bash
-        env:
-          KEEMART_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
-          KEEMART_TELEGRAM_BOT_TOKEN: ${{ secrets.KEEMART_TELEGRAM_BOT_TOKEN }}
-          KEEMART_TELEGRAM_TOPIC_ID: "45295"
         run: |
-          node --input-type=module <<'JS'
-          import { createHash } from "node:crypto";
-          import { existsSync, readFileSync } from "node:fs";
-          import { join } from "node:path";
-          const report = join(process.env.RUNNER_TEMP, "keeta-verified-alerts.json");
-          if (!existsSync(report)) {
-            console.log("No alert sent: the catalog scan did not reach the point of verifying products.");
-            process.exit(0);
-          }
-          const rows = JSON.parse(readFileSync(report, "utf8"));
-          if (rows.length === 0) {
-            console.log("No alert sent: no in-stock product qualified with a verified discount of 70% or greater.");
-            process.exit(0);
-          }
-          const chatId = process.env.KEEMART_TELEGRAM_CHAT_ID;
-          const token = process.env.KEEMART_TELEGRAM_BOT_TOKEN;
-          const topic = Number(process.env.KEEMART_TELEGRAM_TOPIC_ID);
-          if (!chatId || !token || createHash("sha256").update(chatId).digest("hex") !== "181e3cc98acb0b4f900409db6ff065a29d192d4b34fd787689bcfc64ef36377c") {
-            console.error("Telegram destination or token is missing or mismatched.");
-            process.exit(1);
-          }
-          const sent = new Set();
-          for (const row of rows) {
-            const current = Math.round(Number(row.current) * 100);
-            const original = Math.round(Number(row.original) * 100);
-            const key = row.name.normalize("NFKC").trim().toLowerCase() + "|" + current + "|" + original;
-            if (sent.has(key) || !Number.isSafeInteger(current) || !Number.isSafeInteger(original) ||
-                current <= 0 || (original - current) * 100 < original * 70) continue;
-            const discount = Math.floor((original - current) * 100 / original);
-            const text = [
-              "🔥 عرض كيتا مارت | خصم " + discount + "٪",
-              row.name,
-              "السعر الحالي: " + row.current + " ريال",
-              "السعر السابق: " + row.original + " ريال",
-              "الموقع: الرياض، حسب عنوان التوصيل في المحاكي",
-            ].join("\n");
-            try {
-              const response = await fetch("https://api.telegram.org/bot" + token + "/sendMessage", {
-                method: "POST",
-                headers: { "content-type": "application/json", connection: "close" },
-                body: JSON.stringify({ chat_id: chatId, message_thread_id: topic, text }),
-                signal: AbortSignal.timeout(12_000),
-              });
-              const result = await response.json();
-              if (!response.ok || result.ok !== true || result.result?.message_thread_id !== topic ||
-                  String(result.result?.chat?.id) !== chatId) throw new Error("Delivery not confirmed");
-              sent.add(key);
-              console.log("Keemart alert delivered. Topic: " + topic + ". Message: " + result.result.message_id + ".");
-            } catch {
-              console.error("Keemart alert delivery could not be confirmed.");
-              process.exitCode = 1;
-            }
-          }
-          console.log("Verified alerts delivered: " + sent.size + ".");
-          JS
+          touch "$RUNNER_TEMP/keeta-alerts-done"
+          for ((checks=0; checks<120; checks++)); do
+            if [[ -s "$RUNNER_TEMP/keeta-alert-status.json" ]]; then break; fi
+            sleep 1
+          done
+          if [[ -f "$RUNNER_TEMP/keeta-alert-worker.log" ]]; then
+            cat "$RUNNER_TEMP/keeta-alert-worker.log"
+          fi
+          node -e '
+            const fs = require("node:fs");
+            const status = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            console.log("Verified Telegram alerts delivered:", status.sent);
+            if (status.failed) process.exitCode = 1;
+          ' "$RUNNER_TEMP/keeta-alert-status.json"
 
       - name: Save full catalog timing and coverage
         if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader') }}
