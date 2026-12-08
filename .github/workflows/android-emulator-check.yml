@@ -159,7 +159,7 @@ jobs:
           app = "com.sankuai.sailor.afooddelivery"
           permission_packages = {"com.android.permissioncontroller", "com.google.android.permissioncontroller"}
           temp_xml = "/sdcard/keeta-smoke-ui.xml"
-          legal = re.compile(r"terms (?:of|and)|terms &|privacy policy|i agree|i accept|الشروط|سياسة الخصوصية|أوافق", re.I)
+          legal = re.compile(r"by continuing|i agree|i accept|بالمتابعة|أوافق|أقرّ", re.I)
           setup = re.compile(r"welcome|language|country|region|english|العربية|اللغة|البلد|الدولة|المنطقة|أهل", re.I)
 
           def snapshot():
@@ -198,7 +198,7 @@ jobs:
               return False
 
           actions = set()
-          for page in range(7):
+          for page in range(11):
               all_nodes = snapshot()
               if not all_nodes:
                   print("- Android accessibility snapshot unavailable")
@@ -210,21 +210,34 @@ jobs:
               screen = " ".join(labels)
 
               if legal.search(screen):
-                  print("- Stopped at a screen showing legal terms or privacy consent.")
+                  known_privacy_screen = re.search(r"welcome to keeta|مرحبًا بك في كيتا", screen, re.I)
+                  if known_privacy_screen and re.search(r"privacy policy|سياسة الخصوصية", screen, re.I):
+                      if tap(nodes, r"continue|استمرار|متابعة", actions, "approved Keeta privacy acknowledgement"):
+                          continue
+                  print("- Stopped at a different legal or consent prompt.")
                   break
-              if "Keemart" in actions and re.search(r"vegetables|fresh|products|add to cart|الخضار|طازج|المنتجات|أضف إلى السلة", screen, re.I):
-                  print("- Keemart product or category controls are visible.")
-                  break
+              if "Keemart" in actions:
+                  if tap(nodes, r"vegetables|الخضار", actions, "vegetables category"):
+                      continue
+                  prices = [label for label in labels if re.search(r"(?:SAR|ر\.?س\.?|ريال|⃁)\s*\d|\d\s*(?:SAR|ر\.?س\.?|ريال|⃁)", label, re.I)]
+                  if prices and ("vegetables category" in actions or re.search(r"fresh|products|add to cart|طازج|المنتجات|أضف إلى السلة", screen, re.I)):
+                      print("- Keemart visible prices: " + " | ".join(prices[:10]))
+                      break
               if tap(nodes, r"keemart|كيمارت|كي مارت", actions, "Keemart"):
                   continue
               location_permission = [node for node in nodes if node.get("package") in permission_packages]
               if location_permission and re.search(r"location|الموقع", screen, re.I):
                   if tap(location_permission, r"while using the app|أثناء استخدام التطبيق", actions, "virtual location permission"):
+                      subprocess.run(["adb", "emu", "geo", "fix", "46.6753758", "24.7118668"], timeout=8, check=True)
+                      time.sleep(2)
                       continue
-              if tap(nodes, r"use (?:my |current )?location|locate me|استخدم موقعي|استخدم الموقع الحالي", actions, "test landmark location"):
+              if tap(nodes, r"use (?:my |current )?location|use my current location|current location|locate me|استخدم موقعي|استخدم الموقع الحالي", actions, "test landmark location"):
                   continue
-              if tap(nodes, r"confirm location|use this location|تأكيد الموقع|استخدم هذا الموقع", actions, "confirm test location"):
+              if tap(nodes, r"confirm(?: delivery)? location|use this location|deliver here|تأكيد الموقع|استخدم هذا الموقع|التوصيل هنا", actions, "confirm test location"):
                   continue
+              if re.search(r"deliver|location|address|التوصيل|العنوان|الموقع", screen, re.I):
+                  if tap(nodes, r"enable location|turn on location|set delivery location|set your location|تمكين الموقع|فعّل الموقع|حدد موقعك", actions, "delivery location controls"):
+                      continue
               if setup.search(screen) and tap(nodes, r"(?:kingdom of )?saudi arabia|المملكة العربية السعودية|السعودية", actions, "Saudi Arabia"):
                   continue
               if setup.search(screen) and tap(nodes, r"continue|استمرار|متابعة", actions, "Continue"):
