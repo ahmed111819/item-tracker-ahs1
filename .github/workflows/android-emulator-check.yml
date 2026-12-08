@@ -512,6 +512,30 @@ jobs:
                       return True
               return False
 
+          def recover_keeta_dialog(current, used, stage, url=None):
+              dialog = [node for node in current if node.get("package") in {"android", app}]
+              labels = " ".join(map(caption, dialog))
+              action = f"recover Keeta during {stage}"
+              if action in used or not re.search(r"keeta.{0,20}(?:isn.t responding|is not responding|لا يستجيب)|"
+                                                 r"كيتا.{0,20}لا يستجيب", labels, re.I):
+                  return False
+              used.add(action)
+              try:
+                  subprocess.run(["adb", "shell", "am", "force-stop", app], timeout=12, check=True)
+                  if url:
+                      command = ["adb", "shell", "am", "start", "-a", "android.intent.action.VIEW",
+                                 "-c", "android.intent.category.BROWSABLE", "-d", url]
+                  else:
+                      command = ["adb", "shell", "monkey", "-p", app, "-c",
+                                 "android.intent.category.LAUNCHER", "1"]
+                  subprocess.run(command, capture_output=True, timeout=20, check=True)
+                  time.sleep(6)
+                  print(f"- Reopened Keeta after Android reported it was not responding during {stage}.", flush=True)
+                  return True
+              except subprocess.SubprocessError:
+                  print(f"- Android could not reopen Keeta during {stage}.", flush=True)
+                  return False
+
           def set_keeta_arabic(initial_nodes=None):
               print("\n### Keeta in-app language", flush=True)
               language_actions = set()
@@ -595,6 +619,8 @@ jobs:
           empty_rounds = 0
           for page in range(24 if mode == "locale-probe" else 17):
               all_nodes = snapshot()
+              if recover_keeta_dialog(all_nodes, actions, "setup"):
+                  continue
               if not all_nodes:
                   empty_rounds += 1
                   if empty_rounds <= (7 if mode == "locale-probe" else 4):
@@ -735,7 +761,10 @@ jobs:
           arabic_selected = False
           if mode == "catalog-alerts":
               for attempt in range(4):
-                  current = [node for node in snapshot() if node.get("package") == app]
+                  language_snapshot = snapshot()
+                  if recover_keeta_dialog(language_snapshot, actions, "language settings"):
+                      language_snapshot = snapshot()
+                  current = [node for node in language_snapshot if node.get("package") == app]
                   if any(re.fullmatch(r"account|my account|الحساب|حسابي", caption(node), re.I)
                          for node in current):
                       arabic_selected = set_keeta_arabic(current)
@@ -778,6 +807,8 @@ jobs:
 
           def wait_for_shared_item(current):
               for attempt in range(9):
+                  if recover_keeta_dialog(current, actions, "share link", link):
+                      current = snapshot()
                   if product_is_visible(current):
                       return current
                   app_nodes = [node for node in current if node.get("package") == app]
