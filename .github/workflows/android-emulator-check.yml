@@ -398,11 +398,13 @@ jobs:
           app = "com.sankuai.sailor.afooddelivery"
           permission_packages = {"com.android.permissioncontroller", "com.google.android.permissioncontroller"}
           temp_xml = "/sdcard/keeta-smoke-ui.xml"
+          mode = os.environ["KEETA_CHECK_MODE"]
           legal = re.compile(r"by continuing|i agree|i accept|بالمتابعة|أوافق|أقرّ", re.I)
           setup = re.compile(r"welcome|language|country|region|english|العربية|اللغة|البلد|الدولة|المنطقة|أهل", re.I)
 
-          def snapshot():
-              for extra in [[], ["--compressed"]]:
+          def snapshot(compressed_only=False):
+              modes = [["--compressed"]] if compressed_only else [[], ["--compressed"]]
+              for extra in modes:
                   try:
                       result = subprocess.run(
                           ["adb", "shell", "uiautomator", "dump", *extra, temp_xml],
@@ -470,6 +472,8 @@ jobs:
                        node.get("package") in permission_packages]
               labels = list(dict.fromkeys(label for node in nodes if (label := caption(node))))
               print(f"- Screen {page + 1}: " + " | ".join(label[:200] for label in labels[:22]), flush=True)
+              if not labels and mode == "catalog-benchmark" and "confirm test location" in actions:
+                  break
               if not labels and empty_rounds < 3:
                   empty_rounds += 1
                   time.sleep(5)
@@ -511,6 +515,8 @@ jobs:
               if tap(nodes, r"keemart|كيمارت|كي مارت", actions, "Keemart"):
                   continue
               home_screen = re.search(r"homepage address bar|homepage header searchbar|search for stores or items", screen, re.I)
+              if home_screen and mode == "catalog-benchmark" and "confirm test location" in actions:
+                  break
               if home_screen and any(re.fullmatch(r"refresh|تحديث|إعادة المحاولة", caption(node), re.I) for node in nodes):
                   selected_olaya = bool(re.search(r"العليا|al[ -]?olaya|riyadh|الرياض", screen, re.I))
                   print(f"- Al Olaya / Riyadh address visible: {selected_olaya}", flush=True)
@@ -669,8 +675,8 @@ jobs:
           link_labels = list(dict.fromkeys(text for node in link_nodes if (text := caption(node))))
           print("- Visible Android packages: " + (", ".join(packages) or "unavailable"))
           print("- Share-link screen: " + " | ".join(text[:160] for text in link_labels[:24]), flush=True)
-          def keeta_ui():
-              return [node for node in snapshot() if node.get("package") == app]
+          def keeta_ui(compressed_only=False):
+              return [node for node in snapshot(compressed_only) if node.get("package") == app]
 
           def visible_labels(current):
               return list(dict.fromkeys(label for node in current if (label := caption(node))))
@@ -702,7 +708,6 @@ jobs:
                       current = wait_for_shared_item(snapshot())
               return storefront
 
-          mode = os.environ["KEETA_CHECK_MODE"]
           display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
           sizes = re.findall(r"(\d+)x(\d+)", display)
           if mode == "reuse-smoke":
@@ -750,30 +755,37 @@ jobs:
                   qualifying = set()
                   skipped_badges = 0
 
-                  for category in ("Vegetables", "Milk"):
+                  diagnostic = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-benchmark-category.png"
+                  for category in ("Storefront offers", "Vegetables", "Milk"):
                       category_started = time.monotonic()
-                      nodes = keeta_ui()
-                      for seek in range(7):
-                          choice = [node for node in nodes if re.fullmatch(re.escape(category), caption(node), re.I)]
-                          if choice:
-                              break
-                          subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
-                                          str(height * 474 // 640), str(width * 155 // 320),
-                                          str(height * 235 // 640), "430"], timeout=8, check=True)
-                          time.sleep(1.5)
+                      if category != "Storefront offers":
                           nodes = keeta_ui()
-                      else:
-                          print(f"- Benchmark category {category}: no visible category link.", flush=True)
-                          continue
-                      if not tap(choice, re.escape(category), actions, f"benchmark open {category}", pause=5):
-                          print(f"- Benchmark category {category}: could not tap its category link.", flush=True)
-                          continue
+                          for seek in range(7):
+                              choice = [node for node in nodes if re.fullmatch(re.escape(category), caption(node), re.I)]
+                              if choice:
+                                  break
+                              subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
+                                              str(height * 474 // 640), str(width * 155 // 320),
+                                              str(height * 235 // 640), "430"], timeout=8, check=True)
+                              time.sleep(1.5)
+                              nodes = keeta_ui()
+                          else:
+                              print(f"- Benchmark category {category}: no visible category link.", flush=True)
+                              continue
+                          if not tap(choice, re.escape(category), actions, f"benchmark open {category}", pause=4):
+                              print(f"- Benchmark category {category}: could not tap its category link.", flush=True)
+                              continue
 
                       previous = []
                       category_seen = set()
                       for page in range(3):
-                          listing_nodes = keeta_ui()
+                          listing_nodes = keeta_ui(compressed_only=(category != "Storefront offers"))
                           labels = summarize(f"Benchmark {category} viewport {page + 1}", listing_nodes, limit=55)
+                          if not labels and category != "Storefront offers":
+                              if not diagnostic.exists():
+                                  diagnostic.write_bytes(subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8))
+                              print(f"- Benchmark {category}: Android did not expose readable category controls.", flush=True)
+                              break
                           if page > 0 and labels == previous:
                               break
                           previous = labels
@@ -830,8 +842,9 @@ jobs:
                           print(f"- Verified {category} listing: {name} | SAR {current} / SAR {original} | {percent}%", flush=True)
                       print(f"- Timing: {category} took {time.monotonic() - category_started:.1f}s; "
                             f"verified price pairs: {len(category_seen)}", flush=True)
-                      subprocess.run(["adb", "shell", "input", "keyevent", "KEYCODE_BACK"], timeout=8, check=True)
-                      time.sleep(3)
+                      if category != "Storefront offers":
+                          subprocess.run(["adb", "shell", "input", "keyevent", "KEYCODE_BACK"], timeout=8, check=True)
+                          time.sleep(3)
 
                   print(f"- Benchmark price pairs verified: {len(listing_names)}", flush=True)
                   print(f"- Benchmark candidates with at least 70% discount: {len(qualifying)}", flush=True)
@@ -912,7 +925,11 @@ jobs:
           PY
 
           if [[ -n "$KEETA_SCREEN_PUBLIC_KEY" ]]; then
-            adb exec-out screencap -p >"$transfer/keeta-screen.png"
+            if [[ -s "$RUNNER_TEMP/keeta-benchmark-category.png" ]]; then
+              cp -- "$RUNNER_TEMP/keeta-benchmark-category.png" "$transfer/keeta-screen.png"
+            else
+              adb exec-out screencap -p >"$transfer/keeta-screen.png"
+            fi
             node - "$transfer/keeta-screen.png" "$RUNNER_TEMP/keeta-screen.encrypted.json" <<'JS'
           const fs = require("node:fs");
           const crypto = require("node:crypto");
