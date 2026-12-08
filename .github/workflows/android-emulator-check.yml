@@ -564,14 +564,25 @@ jobs:
                          language_actions, "Keeta Arabic", pause=3):
                   return False
 
-              for attempt in range(4):
+              relaunched = False
+              for attempt in range(7):
                   current = [node for node in snapshot() if node.get("package") == app]
                   visible = list(dict.fromkeys(caption(node) for node in current if caption(node)))
-                  if tap(current, r"yes|نعم", language_actions, "Yes to changing Keeta language", pause=4):
+                  if tap(current, r"yes|نعم", language_actions, "Yes to changing Keeta language", pause=5):
                       continue
                   if sum(bool(re.fullmatch(ui_arabic, label)) for label in visible) >= 2:
                       print("- Confirmed Arabic Keeta interface: " + " | ".join(visible)[:600], flush=True)
                       return True
+                  if attempt >= 2 and not visible and not relaunched and "Yes to changing Keeta language" in language_actions:
+                      relaunched = True
+                      # The language confirmation can close Keeta before Android restarts it.
+                      try:
+                          subprocess.run(["adb", "shell", "monkey", "-p", app, "-c",
+                                          "android.intent.category.LAUNCHER", "1"], capture_output=True,
+                                         timeout=15, check=True)
+                          print("- Reopened Keeta after confirming the language.", flush=True)
+                      except subprocess.SubprocessError:
+                          print("- Android could not reopen Keeta after the language change.", flush=True)
                   time.sleep(3)
               print("- Keeta language selected, but the Arabic interface was not confirmed: "
                     + " | ".join(visible)[:600], flush=True)
