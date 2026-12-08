@@ -9,10 +9,11 @@ on:
   workflow_dispatch:
     inputs:
       check_mode:
-        description: "Choose three repeated reads or the category survey"
+        description: "Choose a timed product scan, three repeated reads, or the category survey"
         type: choice
-        default: reuse-smoke
+        default: catalog-benchmark
         options:
+          - catalog-benchmark
           - reuse-smoke
           - category-survey
 
@@ -124,10 +125,11 @@ jobs:
         shell: bash
         env:
           KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
-          KEETA_CHECK_MODE: ${{ inputs.check_mode || 'reuse-smoke' }}
+          KEETA_CHECK_MODE: ${{ inputs.check_mode || 'catalog-benchmark' }}
           KEETA_SCREEN_PUBLIC_KEY: MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9WuqhkadqSumbrJHZpxY+0LgrsjsmaZdQjS2eJENkHnZqP5ZOdcOGfJddUkwK075J5b2TvpWdskORoJbyF3gb46F9pSGfUlhL2HIleB4sxFscjbOXOm+J7wYjm4iqKMdV9xbCZe9RKltwfRb/M+M7BKBhKPEJmaaE0dteWNwwskjA52onnxuMZdgKdNrCaTo7iiynJNoIcJwCBMcEo2wcHiwk2jmzbcPgBUs+HgixFMY+/f103kz80GCjoAxlTda0JCROvcFnlgyTlsRQf6RmR2P/Y4zuOq6YpplloAkcq2137iHvjOe/XWN50mQuIwSLg+yL2TVKvrP59qQMwylLOa4n3kpEldW5W6V6jSb11k9aCjdB5XXy38LgifXVJLe+g+tnRdmv5beui2PBTAZbxDMhGfI1A8K68YkBOEQaUBLWKaUShYCIraVADKaupvTknyWAkq6yhi5bKFTv5eLilIsQ/qlKmyFeDtMKUNIPKBY1t/xxHUUE4e42KU0E25XAgMBAAE=
         run: |
           export ANDROID_SERIAL=emulator-5554
+          SECONDS=0
           # Initialize the runner's ADB key before the emulator starts.
           adb start-server
           log="${RUNNER_TEMP}/keeta-emulator.log"
@@ -184,7 +186,7 @@ jobs:
             echo "::error::The downloaded Keeta package did not match its expected SHA-256."
             exit 1
           fi
-          echo "- Oracle bundle downloaded and SHA-256 verified" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "- Timing: Oracle bundle verified at ${SECONDS}s since launch step start" | tee -a "$GITHUB_STEP_SUMMARY"
           ) &
           download_pid=$!
           unset KEETA_ORACLE_DOWNLOAD
@@ -211,6 +213,7 @@ jobs:
           {
             echo "### Android emulator"
             echo "- Android booted and responded to ADB"
+            echo "- Timing: Android ready at ${SECONDS}s since launch step start"
             echo "- API level: $sdk"
             echo "- Supported app ABIs: $abis"
             if [[ ",$abis," == *,arm64-v8a,* ]]; then
@@ -357,7 +360,9 @@ jobs:
           for index in "${!splits[@]}"; do
             splits[index]="$transfer/${splits[index]}"
           done
+          install_start=$SECONDS
           adb install-multiple "${splits[@]}"
+          echo "- Timing: installed Keeta splits in $((SECONDS - install_start))s" | tee -a "$GITHUB_STEP_SUMMARY"
           app=com.sankuai.sailor.afooddelivery
           launcher="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN \
             -c android.intent.category.LAUNCHER "$app" | tr -d '\r' | tail -n 1)"
@@ -386,7 +391,10 @@ jobs:
           import subprocess
           import time
           import xml.etree.ElementTree as ET
+          from decimal import Decimal
 
+          ui_started = time.monotonic()
+          node_parents = {}
           app = "com.sankuai.sailor.afooddelivery"
           permission_packages = {"com.android.permissioncontroller", "com.google.android.permissioncontroller"}
           temp_xml = "/sdcard/keeta-smoke-ui.xml"
@@ -403,7 +411,10 @@ jobs:
                       if b"dumped to" not in result.stdout:
                           continue
                       xml = subprocess.check_output(["adb", "exec-out", "cat", temp_xml], timeout=8)
-                      return list(ET.fromstring(xml).iter("node"))
+                      root = ET.fromstring(xml)
+                      node_parents.clear()
+                      node_parents.update({child: parent for parent in root.iter() for child in parent})
+                      return list(root.iter("node"))
                   except (ET.ParseError, subprocess.SubprocessError):
                       time.sleep(1)
               return []
@@ -552,6 +563,8 @@ jobs:
               else:
                   print("- No supported next control was visible.")
               break
+          print(f"- Timing: initial Keeta setup ended after {time.monotonic() - ui_started:.1f}s", flush=True)
+          shared_started = time.monotonic()
           print("\n### Keeta share link", flush=True)
           print(f"- Riyadh address confirmed before opening: {'confirm test location' in actions}")
           link = "https://url.mykeeta.com/M9M8Gs0z"
@@ -667,13 +680,10 @@ jobs:
               print(f"- {label}: " + (" | ".join(text[:120] for text in labels[:limit]) or "no visible labels"), flush=True)
               return labels
 
-          if os.environ["KEETA_CHECK_MODE"] == "reuse-smoke":
-              print("\n### Keemart storefront reuse trial", flush=True)
-              display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
-              sizes = re.findall(r"(\d+)x(\d+)", display)
+          def open_storefront(current, sizes):
               storefront = []
               for entry_attempt in range(1, 4):
-                  if product_is_visible(link_nodes) and sizes:
+                  if product_is_visible(current) and sizes:
                       width, height = map(int, sizes[-1])
                       subprocess.run(["adb", "shell", "input", "tap", str(width * 24 // 320),
                                       str(height * 48 // 640)], timeout=8, check=True)
@@ -689,7 +699,15 @@ jobs:
                       )
                       print(f"- Storefront entry retry {entry_attempt}: URL exit code {opened.returncode}", flush=True)
                       time.sleep(4)
-                      link_nodes = wait_for_shared_item(snapshot())
+                      current = wait_for_shared_item(snapshot())
+              return storefront
+
+          mode = os.environ["KEETA_CHECK_MODE"]
+          display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
+          sizes = re.findall(r"(\d+)x(\d+)", display)
+          if mode == "reuse-smoke":
+              print("\n### Keemart storefront reuse trial", flush=True)
+              storefront = open_storefront(link_nodes, sizes)
 
               successful_reads = 0
               observed_uptimes = []
@@ -719,6 +737,110 @@ jobs:
               print(f"- Shared emulator process: {os.environ['KEETA_EMULATOR_PID']}", flush=True)
               print(f"- Android uptime across cycles (seconds): {', '.join(observed_uptimes)}", flush=True)
               print(f"- Storefront checks passed: {successful_reads}/3", flush=True)
+          elif mode == "catalog-benchmark":
+              print("\n### Keemart product scan benchmark", flush=True)
+              storefront = open_storefront(link_nodes, sizes)
+              print(f"- Timing: share link to storefront took {time.monotonic() - shared_started:.1f}s", flush=True)
+              if sizes and "GO" in visible_labels(storefront):
+                  scan_started = time.monotonic()
+                  width, height = map(int, sizes[-1])
+                  discount_badge = re.compile(r"(?:(\d{1,2})%\s*off|خصم\s*(\d{1,2})\s*[%٪])", re.I)
+                  currency_price = re.compile(r"(?:SAR|﷼|⃁)?\s*(\d+\.\d{2})\s*(?:SAR|﷼|⃁)?", re.I)
+                  listing_names = set()
+                  qualifying = set()
+                  skipped_badges = 0
+
+                  for category in ("Vegetables", "Milk"):
+                      category_started = time.monotonic()
+                      nodes = keeta_ui()
+                      for seek in range(7):
+                          choice = [node for node in nodes if re.fullmatch(re.escape(category), caption(node), re.I)]
+                          if choice:
+                              break
+                          subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
+                                          str(height * 474 // 640), str(width * 155 // 320),
+                                          str(height * 235 // 640), "430"], timeout=8, check=True)
+                          time.sleep(1.5)
+                          nodes = keeta_ui()
+                      else:
+                          print(f"- Benchmark category {category}: no visible category link.", flush=True)
+                          continue
+                      if not tap(choice, re.escape(category), actions, f"benchmark open {category}", pause=5):
+                          print(f"- Benchmark category {category}: could not tap its category link.", flush=True)
+                          continue
+
+                      previous = []
+                      category_seen = set()
+                      for page in range(3):
+                          listing_nodes = keeta_ui()
+                          labels = summarize(f"Benchmark {category} viewport {page + 1}", listing_nodes, limit=55)
+                          if page > 0 and labels == previous:
+                              break
+                          previous = labels
+                          for node in listing_nodes:
+                              badge = discount_badge.fullmatch(caption(node))
+                              if not badge:
+                                  continue
+                              percent = int(badge.group(1) or badge.group(2))
+                              ancestor = node
+                              paired = False
+                              for depth in range(6):
+                                  ancestor = node_parents.get(ancestor)
+                                  if ancestor is None:
+                                      break
+                                  cluster = visible_labels(list(ancestor.iter("node")))
+                                  if len(cluster) > 12:
+                                      break
+                                  prices = [Decimal(match.group(1)) for label in cluster
+                                            if (match := currency_price.fullmatch(
+                                                re.sub(r"[\u200e\u200f\u2066-\u2069]", "", label)))]
+                                  if len(prices) != 2 or len(set(prices)) != 2:
+                                      continue
+                                  if sum(bool(discount_badge.fullmatch(label)) for label in cluster) != 1:
+                                      continue
+                                  names = [label for label in cluster if len(label) >= 8 and len(label.split()) >= 2
+                                           and not discount_badge.fullmatch(label)
+                                           and not re.search(r"out of stock|free delivery|only \d|day low|"
+                                                             r"add to cart|options|select|sold out|per unit",
+                                                             label, re.I)
+                                           and re.search(r"[A-Za-z\u0600-\u06ff]{3}", label)]
+                                  if len(names) != 1:
+                                      continue
+                                  current, original = sorted(prices)
+                                  difference = (original - current) * 100 / original
+                                  if current <= 0 or abs(difference - percent) > 1:
+                                      continue
+                                  available = not any(re.search(r"out of stock|sold out|نفد", text, re.I)
+                                                      for text in cluster)
+                                  item = (names[0], str(current), str(original), percent)
+                                  category_seen.add(item)
+                                  listing_names.add(item)
+                                  if percent >= 70 and difference >= 70 and available:
+                                      qualifying.add(item)
+                                  paired = True
+                                  break
+                              if percent >= 70 and not paired:
+                                  skipped_badges += 1
+                          if page < 2:
+                              subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
+                                              str(height * 474 // 640), str(width * 155 // 320),
+                                              str(height * 235 // 640), "430"], timeout=8, check=True)
+                              time.sleep(2)
+                      for name, current, original, percent in sorted(category_seen)[:8]:
+                          print(f"- Verified {category} listing: {name} | SAR {current} / SAR {original} | {percent}%", flush=True)
+                      print(f"- Timing: {category} took {time.monotonic() - category_started:.1f}s; "
+                            f"verified price pairs: {len(category_seen)}", flush=True)
+                      subprocess.run(["adb", "shell", "input", "keyevent", "KEYCODE_BACK"], timeout=8, check=True)
+                      time.sleep(3)
+
+                  print(f"- Benchmark price pairs verified: {len(listing_names)}", flush=True)
+                  print(f"- Benchmark candidates with at least 70% discount: {len(qualifying)}", flush=True)
+                  print(f"- Benchmark unverified high-discount badge sightings: {skipped_badges}", flush=True)
+                  for name, current, original, percent in sorted(qualifying):
+                      print(f"- Dry run alert: {name} | SAR {current} / SAR {original} | {percent}% | topic 45295", flush=True)
+                  print(f"- Timing: category benchmark took {time.monotonic() - scan_started:.1f}s", flush=True)
+              else:
+                  summarize("Benchmark blocked before opening the storefront", storefront or link_nodes)
           else:
               print("\n### Keemart catalog and delivery area survey", flush=True)
               display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
