@@ -1062,7 +1062,7 @@ jobs:
                   link_nodes = snapshot()
               link_nodes = wait_for_shared_item(link_nodes)
           strict_arabic = full_scan or flower_check
-          if strict_arabic and not arabic_selected and not category_swipe_probe:
+          if strict_arabic and not arabic_selected and not category_swipe_probe and not speed_check:
               # The first shared view can load while the home screen is still finishing address setup.
               print("- Returning to Keeta home to finish the delivery address and select Arabic before scanning.", flush=True)
               language_recovery = set()
@@ -1087,12 +1087,12 @@ jobs:
                       arabic_selected = set_keeta_arabic(current)
                       if arabic_selected:
                           break
-              if arabic_selected:
-                  subprocess.run(["adb", "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
-                                  "-c", "android.intent.category.BROWSABLE", "-d", link],
-                                 capture_output=True, text=True, timeout=35)
-                  time.sleep(4)
-                  link_nodes = wait_for_shared_item(snapshot())
+              # Relaunching home invalidated the old shared-product screen even if switching language failed.
+              subprocess.run(["adb", "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
+                              "-c", "android.intent.category.BROWSABLE", "-d", link],
+                             capture_output=True, text=True, timeout=35)
+              time.sleep(4)
+              link_nodes = wait_for_shared_item(snapshot())
           packages = sorted({node.get("package") for node in link_nodes if node.get("package")})
           link_labels = list(dict.fromkeys(text for node in link_nodes if (text := caption(node))))
           print("- Visible Android packages: " + (", ".join(packages) or "unavailable"))
@@ -1126,12 +1126,23 @@ jobs:
                       arabic_product = any("طماطم الكرز" in caption(node) for node in current)
                       close_x = 296 if arabic_product else 24
                       print(f"- Keeta product text in Arabic: {arabic_product}", flush=True)
-                      subprocess.run(["adb", "shell", "input", "tap", str(width * close_x // 320),
-                                      str(height * 48 // 640)], timeout=8, check=True)
-                      time.sleep(6)
+                      if not tap(current, r"close|إغلاق", set(), "shared product close", pause=3):
+                          try_android_input("tap", str(width * close_x // 320), str(height * 48 // 640))
+                          time.sleep(3)
                       storefront = keeta_ui()
                       if storefront_is_visible(storefront):
                           break
+                      if product_is_visible(storefront):
+                          try_android_input("keyevent", "KEYCODE_BACK")
+                          time.sleep(3)
+                          storefront = keeta_ui()
+                          if storefront_is_visible(storefront):
+                              break
+                      if tap(storefront, r"keemart|كيمارت|كي مارت|كيتا مارت", set(), "Keemart storefront entry", pause=4):
+                          storefront = keeta_ui()
+                          if storefront_is_visible(storefront):
+                              break
+                      summarize(f"Storefront recovery screen {entry_attempt}", storefront, limit=15)
                   if entry_attempt < 3:
                       opened = subprocess.run(
                           ["adb", "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
