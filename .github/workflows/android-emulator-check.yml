@@ -1058,7 +1058,7 @@ jobs:
                   link_nodes = snapshot()
               link_nodes = wait_for_shared_item(link_nodes)
           strict_arabic = full_scan or flower_check
-          if strict_arabic and not arabic_selected:
+          if strict_arabic and not arabic_selected and not category_swipe_probe:
               # The first shared view can load while the home screen is still finishing address setup.
               print("- Returning to Keeta home to finish the delivery address and select Arabic before scanning.", flush=True)
               language_recovery = set()
@@ -1179,9 +1179,9 @@ jobs:
               print(f"- Timing: share link to storefront took {time.monotonic() - shared_started:.1f}s", flush=True)
               arabic_catalog = any(re.search(r"توصيل|تسوق|العروض", label) for label in visible_labels(storefront))
               print(f"- Keemart storefront Arabic verified before reading categories: {arabic_catalog}", flush=True)
-              if strict_arabic and not arabic_catalog:
+              if strict_arabic and not arabic_catalog and not category_swipe_probe:
                   print("- Stopped category reading because the Keemart storefront was not verified in Arabic.", flush=True)
-              if sizes and storefront_is_visible(storefront) and (arabic_catalog or not strict_arabic):
+              if sizes and storefront_is_visible(storefront) and (arabic_catalog or not strict_arabic or category_swipe_probe):
                   storefront_labels = visible_labels(storefront)
                   print("- Confirmed Keemart storefront: " + " | ".join(storefront_labels[:18]), flush=True)
                   scan_started = time.monotonic()
