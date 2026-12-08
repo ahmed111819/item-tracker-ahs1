@@ -106,6 +106,53 @@ jobs:
             adb shell svc data enable
           fi
           sleep 4
+          vpn_active() {
+            adb shell dumpsys connectivity | awk '
+              /NetworkAgentInfo/ && /Transports:/ {
+                split($0, fields, "Transports:")
+                split(fields[2], transport, "Capabilities:")
+                if (transport[1] ~ /(^|[[:space:]|&])VPN([[:space:]|&]|$)/) found = 1
+              }
+              END { exit !found }'
+          }
+          if vpn_active; then
+            adb shell am start -a android.settings.VPN_SETTINGS >/dev/null
+            python3 - <<'PY'
+          import re
+          import subprocess
+          import time
+          import xml.etree.ElementTree as ET
+
+          temp = "/sdcard/keeta-vpn-settings.xml"
+          for labels in (r"disconnect|قطع الاتصال", r"connected|متصل", r"disconnect|قطع الاتصال"):
+              time.sleep(1)
+              try:
+                  subprocess.run(["adb", "shell", "uiautomator", "dump", temp],
+                                 capture_output=True, timeout=12, check=True)
+                  markup = subprocess.check_output(["adb", "exec-out", "cat", temp], timeout=8)
+                  nodes = list(ET.fromstring(markup).iter("node"))
+              except (ET.ParseError, subprocess.SubprocessError):
+                  continue
+              for node in nodes:
+                  title = (node.get("text") or node.get("content-desc") or "").strip()
+                  if node.get("package") != "com.android.settings" or not re.fullmatch(labels, title, re.I):
+                      continue
+                  rect = [int(value) for value in re.findall(r"\d+", node.get("bounds", ""))]
+                  if len(rect) == 4 and rect[0] < rect[2] and rect[1] < rect[3]:
+                      x1, y1, x2, y2 = rect
+                      subprocess.run(["adb", "shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2)],
+                                     timeout=8, check=True)
+                      break
+          PY
+            sleep 3
+            if vpn_active; then
+              echo "- A VPN was still active after checking the Android disconnect control" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- Active emulator VPN disconnected" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "- No active Android VPN detected" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
           location="$(read_setting cmd location is-location-enabled --user 0)"
           airplane="$(read_setting settings get global airplane_mode_on)"
           wifi="$(read_setting cmd wifi status | sed -n '1p')"
