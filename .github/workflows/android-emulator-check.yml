@@ -19,6 +19,33 @@ on:
 permissions: {}
 
 jobs:
+  check-telegram-destination:
+    name: Check Keemart Telegram destination
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Validate the group and topic settings without sending
+        shell: bash
+        env:
+          KEEMART_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
+          KEEMART_TELEGRAM_BOT_TOKEN: ${{ secrets.KEEMART_TELEGRAM_BOT_TOKEN }}
+          KEEMART_TELEGRAM_TOPIC_ID: "45295"
+        run: |
+          if [[ ! "$KEEMART_TELEGRAM_CHAT_ID" =~ ^-100[0-9]+$ ]]; then
+            echo "::error::The HungerStation Telegram group secret is missing or invalid."
+            exit 1
+          fi
+          if [[ ! "$KEEMART_TELEGRAM_TOPIC_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Keemart Telegram topic ID is invalid."
+            exit 1
+          fi
+          echo "The shared group secret is configured. Keemart topic: $KEEMART_TELEGRAM_TOPIC_ID."
+          if [[ -z "$KEEMART_TELEGRAM_BOT_TOKEN" ]]; then
+            echo "::notice::Set the separate KEEMART_TELEGRAM_BOT_TOKEN secret before enabling delivery."
+          else
+            echo "The separate Keemart bot token is configured."
+          fi
+
   boot-android:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
