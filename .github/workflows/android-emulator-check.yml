@@ -986,7 +986,7 @@ jobs:
                                                   input=buffer.getvalue(), capture_output=True, timeout=8, check=True)
                           label = result.stdout.decode(errors="replace").strip()
                           print(f"- Active grid tab for {category}: {label}", flush=True)
-                          expected = {"Vegetables": r"vegetab|خض[ارور]", "Milk": r"\bmilk\b|حليب"}[category]
+                          expected = {"Fruits & Flowers": r"fruits|flowers|الفواكه|الورود|الفاكهة"}[category]
                           return bool(re.search(expected, label, re.I))
                       except (subprocess.SubprocessError, OSError):
                           return False
@@ -1007,7 +1007,7 @@ jobs:
                                        for column in range(3)]
                       except (subprocess.SubprocessError, OSError):
                           print(f"- Grid {category}: screenshot unavailable.", flush=True)
-                          return set(), None, []
+                          return set(), None, [], False, None
 
                       def read_column(tile):
                           tile = tile.convert("L").resize((tile.width * 3, tile.height * 3), Image.Resampling.LANCZOS)
@@ -1068,7 +1068,7 @@ jobs:
                                   env={**os.environ, "OMP_THREAD_LIMIT": "1"},
                               )
                           except subprocess.SubprocessError:
-                              return thumbnail, []
+                              return thumbnail, [], False
                           lines = {}
                           for word in csv.DictReader(io.StringIO(result.stdout.decode(errors="replace")), delimiter="\t"):
                               if word["level"] != "5" or not word["text"] or float(word["conf"]) < 60:
@@ -1076,10 +1076,12 @@ jobs:
                               line_id = tuple(word[key] for key in ("block_num", "par_num", "line_num"))
                               lines.setdefault(line_id, []).append(word)
                           buttons = []
+                          natural_flowers = False
                           for line in lines.values():
                               label = " ".join(word["text"] for word in line)
                               label = re.sub(r"[\u200e\u200f\u2066-\u2069]|[›»<>⌄▼]", "", label).strip()
-                              if not re.fullmatch(r"عرض المزيد|إظهار المزيد|اظهار المزيد|عرض منتجات أكثر|"
+                              natural_flowers |= bool(re.search(r"(?:ورد|ورود|زهور)\s+طبيعي(?:ة)?|natural flowers|fresh flowers", label, re.I))
+                              if not re.fullmatch(r"(?:عرض |إظهار |اظهار )?المزيد|عرض منتجات أكثر|"
                                                   r"show more|view more|see more|load more", label, re.I):
                                   continue
                               left = min(int(word["left"]) for word in line)
@@ -1087,19 +1089,19 @@ jobs:
                               upper = min(int(word["top"]) for word in line)
                               lower = max(int(word["top"]) + int(word["height"]) for word in line)
                               buttons.append(((left + right) // 6, top + (upper + lower) // 6))
-                          return thumbnail, sorted(buttons, key=lambda point: point[1])
+                          return thumbnail, sorted(buttons, key=lambda point: point[1]), natural_flowers
 
                       with ThreadPoolExecutor(max_workers=4) as workers:
                           control_scan = workers.submit(find_more_buttons)
                           rows = set().union(*workers.map(read_column, tiles))
-                          frame, buttons = control_scan.result()
+                          frame, buttons, natural_flowers = control_scan.result()
                       print(f"- Grid {category}: read {len(rows)} named price cards in "
                             f"{time.monotonic() - started:.1f}s.", flush=True)
-                      return rows, frame, buttons
+                      return rows, frame, buttons, natural_flowers, capture
 
-                  for category in ("Storefront offers", "Vegetables", "Milk"):
+                  for category in ("Storefront offers", "Fruits & Flowers"):
                       category_started = time.monotonic()
-                      category_pattern = {"Vegetables": r"vegetables|الخضار|الخضروات", "Milk": r"milk|الحليب|حليب"}.get(category)
+                      category_pattern = r"fruits\s*(?:&|and)\s*flowers|الفواكه\s*و\s*(?:الورود|الزهور)|فواكه\s*و\s*(?:ورود|زهور)"
                       if category != "Storefront offers":
                           nodes = keeta_ui()
                           for seek in range(7):
@@ -1132,11 +1134,25 @@ jobs:
                           previous_expansion = None
                           unchanged = 0
                           expansions = 0
+                          last_flowers = -10
+                          prior_capture = None
                           for page in range(28):
-                              rows, frame, more_buttons = read_category_image(category)
+                              rows, frame, more_buttons, natural_flowers, capture = read_category_image(category)
                               if frame is None:
                                   print(f"- Grid {category}: scan stopped at an unreadable screen.", flush=True)
                                   break
+                              if natural_flowers:
+                                  last_flowers = page
+                                  print(f"- Grid {category}: natural flowers heading visible on page {page + 1}.", flush=True)
+                                  if expansions == 0:
+                                      diagnostic.write_bytes(capture)
+                              if prior_capture is not None:
+                                  with Image.open(io.BytesIO(prior_capture)) as before, Image.open(io.BytesIO(capture)) as after:
+                                      proof = Image.new("RGB", (before.width + after.width, max(before.height, after.height)), "white")
+                                      proof.paste(before, (0, 0))
+                                      proof.paste(after, (before.width, 0))
+                                      proof.save(diagnostic)
+                                  prior_capture = None
                               new_rows = rows - category_cards
                               category_cards.update(rows)
                               print(f"- Grid {category} page {page + 1}: {len(new_rows)} new price cards.", flush=True)
@@ -1144,11 +1160,12 @@ jobs:
                                   print(f"- Grid card {category}: {name} | SAR {', '.join(prices)}", flush=True)
                               unchanged = unchanged + 1 if frame == previous_frame else 0
                               previous_frame = frame
-                              if more_buttons and frame != previous_expansion:
+                              if more_buttons and page - last_flowers <= 3 and frame != previous_expansion:
                                   x, y = more_buttons[0]
                                   previous_expansion = frame
                                   if try_android_input("tap", str(x), str(y)):
                                       expansions += 1
+                                      prior_capture = capture
                                       print(f"- Grid {category}: selected Show more ({expansions}).", flush=True)
                                       time.sleep(2)
                                       continue
