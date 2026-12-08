@@ -1179,9 +1179,9 @@ jobs:
               print(f"- Timing: share link to storefront took {time.monotonic() - shared_started:.1f}s", flush=True)
               arabic_catalog = any(re.search(r"توصيل|تسوق|العروض", label) for label in visible_labels(storefront))
               print(f"- Keemart storefront Arabic verified before reading categories: {arabic_catalog}", flush=True)
-              if strict_arabic and not arabic_catalog and not category_swipe_probe:
-                  print("- Stopped category reading because the Keemart storefront was not verified in Arabic.", flush=True)
-              if sizes and storefront_is_visible(storefront) and (arabic_catalog or not strict_arabic or category_swipe_probe):
+              if full_scan and not arabic_catalog:
+                  print("- Arabic was unavailable. Continuing the full catalog scan in English.", flush=True)
+              if sizes and storefront_is_visible(storefront) and (arabic_catalog or not strict_arabic or category_swipe_probe or full_scan):
                   storefront_labels = visible_labels(storefront)
                   print("- Confirmed Keemart storefront: " + " | ".join(storefront_labels[:18]), flush=True)
                   scan_started = time.monotonic()
@@ -1304,7 +1304,8 @@ jobs:
                   progress = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-full-scan.json"
                   deadline = time.monotonic() + 5 * 60 * 60
                   coverage = {"planned_categories": list(arabic_category_aliases), "categories": {},
-                              "arabic_verified": arabic_catalog, "status": "running"}
+                              "arabic_verified": arabic_catalog,
+                              "storefront_language": "ar" if arabic_catalog else "en", "status": "running"}
 
                   def save_progress():
                       coverage["elapsed_seconds"] = round(time.monotonic() - scan_started, 1)
@@ -1354,52 +1355,88 @@ jobs:
                       print(f"- Active grid tab for {category}: {label or 'unreadable'}", flush=True)
                       return category_for_tab(label) == category
 
-                  def probe_category_strip(current_category):
+                  def strip_image():
+                      capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
+                      with Image.open(io.BytesIO(capture)) as screen:
+                          x, y = screen.size
+                          return screen.crop((0, y * 83 // 640, x, y * 126 // 640)).convert("RGB"), y
+
+                  def visible_tabs(strip, screen_height):
                       import csv
 
-                      def strip_image():
-                          capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
-                          with Image.open(io.BytesIO(capture)) as screen:
-                              x, y = screen.size
-                              return screen.crop((0, y * 83 // 640, x, y * 126 // 640)).convert("RGB"), y
+                      recognized = {}
+                      for node in keeta_ui(compressed_only=True):
+                          category = category_for_tab(caption(node))
+                          bounds = [int(part) for part in re.findall(r"\d+", node.get("bounds", ""))]
+                          if category and len(bounds) == 4 and bounds[0] < bounds[2]:
+                              x = (bounds[0] + bounds[2]) // 2
+                              y = (bounds[1] + bounds[3]) // 2
+                              if screen_height * 85 // 640 < y < screen_height * 121 // 640:
+                                  recognized[category] = (x, y)
+                      scaled = strip.convert("L").resize((strip.width * 4, strip.height * 4), Image.Resampling.LANCZOS)
+                      buffer = io.BytesIO()
+                      scaled.save(buffer, format="PNG")
+                      output = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "-l", "ara+eng", "tsv"],
+                                              input=buffer.getvalue(), capture_output=True, timeout=10, check=True)
+                      words = [word for word in csv.DictReader(io.StringIO(output.stdout.decode(errors="replace")),
+                                                               delimiter="\t")
+                               if word["level"] == "5" and word["text"] and float(word["conf"]) >= 30]
+                      words.sort(key=lambda word: int(word["left"]))
+                      best = {}
+                      for index, word in enumerate(words):
+                          left = int(word["left"])
+                          right = left + int(word["width"])
+                          labels = []
+                          for item in words[index:index + 6]:
+                              x = int(item["left"])
+                              if x - right > strip.width * 4 * 0.04:
+                                  break
+                              right = x + int(item["width"])
+                              labels.append(re.sub(r"[\u200e\u200f\u2066-\u2069]", "", item["text"]))
+                              for raw in (" ".join(labels), " ".join(reversed(labels))):
+                                  name = category_for_tab(raw.strip(" |"))
+                                  if name and len(labels) >= best.get(name, 0):
+                                      best[name] = len(labels)
+                                      recognized.setdefault(name, ((left + right) // 8, screen_height * 104 // 640))
+                      return recognized
 
-                      def visible_tabs(strip, screen_height):
-                          recognized = {}
-                          for node in keeta_ui(compressed_only=True):
-                              category = category_for_tab(caption(node))
-                              bounds = [int(part) for part in re.findall(r"\d+", node.get("bounds", ""))]
-                              if category and len(bounds) == 4 and bounds[0] < bounds[2]:
-                                  x = (bounds[0] + bounds[2]) // 2
-                                  y = (bounds[1] + bounds[3]) // 2
-                                  if screen_height * 85 // 640 < y < screen_height * 121 // 640:
-                                      recognized[category] = (x, y)
-                          scaled = strip.convert("L").resize((strip.width * 4, strip.height * 4), Image.Resampling.LANCZOS)
-                          buffer = io.BytesIO()
-                          scaled.save(buffer, format="PNG")
-                          output = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "-l", "ara+eng", "tsv"],
-                                                  input=buffer.getvalue(), capture_output=True, timeout=10, check=True)
-                          words = [word for word in csv.DictReader(io.StringIO(output.stdout.decode(errors="replace")),
-                                                                   delimiter="\t")
-                                   if word["level"] == "5" and word["text"] and float(word["conf"]) >= 30]
-                          words.sort(key=lambda word: int(word["left"]))
-                          best = {}
-                          for index, word in enumerate(words):
-                              left = int(word["left"])
-                              right = left + int(word["width"])
-                              labels = []
-                              for item in words[index:index + 6]:
-                                  x = int(item["left"])
-                                  if x - right > strip.width * 4 * 0.04:
-                                      break
-                                  right = x + int(item["width"])
-                                  labels.append(re.sub(r"[\u200e\u200f\u2066-\u2069]", "", item["text"]))
-                                  for raw in (" ".join(labels), " ".join(reversed(labels))):
-                                      name = category_for_tab(raw.strip(" |"))
-                                      if name and len(labels) >= best.get(name, 0):
-                                          best[name] = len(labels)
-                                          recognized.setdefault(name, ((left + right) // 8, screen_height * 104 // 640))
-                          return recognized
+                  def open_category_from_strip(category, *, reverse_first=False):
+                      tried = set()
+                      prefer_right = arabic_catalog != reverse_first
+                      for moving_right in (prefer_right, not prefer_right):
+                          repeat = 0
+                          last_strip = None
+                          for _ in range(24):
+                              if time.monotonic() >= deadline:
+                                  return False
+                              try:
+                                  strip, screen_height = strip_image()
+                                  tabs = visible_tabs(strip, screen_height)
+                                  fingerprint = strip.convert("L").resize((80, 12)).tobytes()
+                              except (OSError, subprocess.SubprocessError, ValueError):
+                                  return False
+                              if category in tabs:
+                                  x, y = tabs[category]
+                                  if fingerprint not in tried:
+                                      tried.add(fingerprint)
+                                      if try_android_input("tap", str(x), str(y)):
+                                          time.sleep(2.5)
+                                          if category_grid_is_visible(category):
+                                              print(f"- Opened {category} directly from the top category strip.", flush=True)
+                                              return True
+                              repeat = repeat + 1 if fingerprint == last_strip else 0
+                              if repeat >= 2:
+                                  break
+                              last_strip = fingerprint
+                              from_x, to_x = (18, 82) if moving_right else (82, 18)
+                              y = screen_height * 104 // 640
+                              if not try_android_input("swipe", str(strip.width * from_x // 100), str(y),
+                                                       str(strip.width * to_x // 100), str(y), "450"):
+                                  break
+                              time.sleep(1.2)
+                      return False
 
+                  def probe_category_strip(current_category):
                       probe_file = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-category-strip.json"
                       before, screen_height = strip_image()
                       baseline = visible_tabs(before, screen_height)
@@ -1629,6 +1666,7 @@ jobs:
                   coverage["planned_categories"] = list(targets)
                   retryable_categories = {"category_link_not_found", "category_input_failed", "category_header_not_verified"}
                   scan_order = ("Storefront offers", *targets, *(targets if full_scan else ()))
+                  last_grid = None
                   for index, category in enumerate(scan_order):
                       retry = index > len(targets)
                       if retry:
@@ -1644,7 +1682,23 @@ jobs:
                       if (full_scan or flower_check) and category_pattern:
                           coverage["categories"][category] = {"status": "seeking", "attempt": 2 if retry else 1}
                           save_progress()
-                      if category != "Storefront offers":
+                      entered_from_strip = False
+                      if full_scan and last_grid is not None:
+                          # Returning to an earlier missing category should first reverse the usual traversal.
+                          entered_from_strip = open_category_from_strip(category, reverse_first=retry)
+                          if not entered_from_strip:
+                              try_android_input("keyevent", "KEYCODE_BACK")
+                              time.sleep(2)
+                              current_storefront = keeta_ui()
+                              if not storefront_is_visible(current_storefront):
+                                  current_storefront = open_storefront([], sizes)
+                              if not storefront_is_visible(current_storefront):
+                                  print(f"- Could not recover the storefront after searching for {category}.", flush=True)
+                                  coverage["categories"][category].update(status="storefront_recovery_failed")
+                                  save_progress()
+                                  break
+                              last_grid = None
+                      if category != "Storefront offers" and not entered_from_strip:
                           nodes = keeta_ui()
                           choice = []
                           duplicate_views = 0
@@ -1687,7 +1741,7 @@ jobs:
                               continue
 
                       if category != "Storefront offers":
-                          if not category_grid_is_visible(category):
+                          if not entered_from_strip and not category_grid_is_visible(category):
                               time.sleep(2)
                               if not category_grid_is_visible(category):
                                   print(f"- Grid {category}: active category could not be verified; skipping its prices.", flush=True)
@@ -1699,6 +1753,8 @@ jobs:
                                   continue
                           if category_swipe_probe:
                               probe_category_strip(category)
+                          if full_scan:
+                              last_grid = category
                           category_cards = set()
                           previous_frame = None
                           previous_expansion = None
@@ -1809,7 +1865,10 @@ jobs:
                                   stop_reason = "no_screen_movement"
                                   print(f"- Grid {category}: no screen movement after two scrolls.", flush=True)
                                   break
-                              swipe_end = 407 if expanded_previous_view or page - last_flowers <= 4 else 260
+                              reading_expansion = rows_before_first_more is not None and more_result_pages < 4
+                              swipe_end = 449 if expanded_previous_view or (full_scan and reading_expansion) else (
+                                  407 if page - last_flowers <= 4 else 260
+                              )
                               if not try_android_input("swipe", str(width * 155 // 320), str(height * 505 // 640),
                                                        str(width * 155 // 320), str(height * swipe_end // 640), "490"):
                                   stop_reason = "swipe_failed"
@@ -1823,6 +1882,7 @@ jobs:
                               coverage["categories"][category] = {
                                   "status": stop_reason, "seconds": round(time.monotonic()-category_started, 1),
                                   "attempt": 2 if retry else 1,
+                                  "entered_via": "category_strip" if entered_from_strip else "storefront",
                                   "viewports": page + 1, "more_presses": expansions,
                                   "new_card_reads_after_more": more_result_rows,
                                   "unreadable_tab_frames": unreadable_tab_frames,
@@ -1833,8 +1893,9 @@ jobs:
                               save_progress()
                           print(f"- Timing: {category} grid took {time.monotonic() - category_started:.1f}s; "
                                 f"observed price cards: {len(category_cards)}", flush=True)
-                          try_android_input("keyevent", "KEYCODE_BACK")
-                          time.sleep(2)
+                          if not full_scan:
+                              try_android_input("keyevent", "KEYCODE_BACK")
+                              time.sleep(2)
                           continue
 
                       previous = []
