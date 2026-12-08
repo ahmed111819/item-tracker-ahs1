@@ -634,6 +634,21 @@ jobs:
               print(f"- Screen {page + 1}: " + " | ".join(label[:200] for label in labels[:22]), flush=True)
               if not labels and mode in {"catalog-benchmark", "catalog-alerts"} and "confirm test location" in actions:
                   break
+              if (not labels and empty_rounds == 2 and mode == "catalog-alerts"
+                      and "approved Saudi Arabia delivery region" in actions
+                      and "reopened Keeta after country setup" not in actions):
+                  actions.add("reopened Keeta after country setup")
+                  try:
+                      subprocess.run(["adb", "shell", "am", "force-stop", app], timeout=10, check=True)
+                      subprocess.run(["adb", "shell", "monkey", "-p", app, "-c",
+                                      "android.intent.category.LAUNCHER", "1"],
+                                     capture_output=True, timeout=20, check=True)
+                      print("- Reopened Keeta after the country setup screen became blank.", flush=True)
+                      empty_rounds = 0
+                      time.sleep(5)
+                      continue
+                  except subprocess.SubprocessError:
+                      print("- Android could not reopen Keeta after the country setup.", flush=True)
               if not labels and empty_rounds < (7 if mode == "locale-probe" else 3):
                   empty_rounds += 1
                   time.sleep(5)
@@ -1227,8 +1242,9 @@ jobs:
                               if unchanged >= 2:
                                   print(f"- Grid {category}: no screen movement after two scrolls.", flush=True)
                                   break
+                              swipe_end = 407 if page - last_flowers <= 4 else 260
                               if not try_android_input("swipe", str(width * 155 // 320), str(height * 505 // 640),
-                                                       str(width * 155 // 320), str(height * 260 // 640), "490"):
+                                                       str(width * 155 // 320), str(height * swipe_end // 640), "490"):
                                   break
                               time.sleep(1.2)
                           else:
