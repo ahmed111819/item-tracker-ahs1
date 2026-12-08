@@ -180,10 +180,11 @@ jobs:
           def caption(node):
               return " ".join((node.get("text") or node.get("content-desc") or "").split())
 
-          def tap(nodes, pattern, used, action):
+          def tap(nodes, pattern, used, action, *, prefer_last=False, pause=5):
               if action in used:
                   return False
-              for node in nodes:
+              candidates = reversed(nodes) if prefer_last else iter(nodes)
+              for node in candidates:
                   if not re.fullmatch(pattern, caption(node), re.I):
                       continue
                   bounds = [int(number) for number in re.findall(r"\d+", node.get("bounds", ""))]
@@ -193,12 +194,12 @@ jobs:
                                       str((y1 + y2) // 2)], timeout=8, check=True)
                       used.add(action)
                       print(f"- Selected {action}")
-                      time.sleep(5)
+                      time.sleep(pause)
                       return True
               return False
 
           actions = set()
-          for page in range(11):
+          for page in range(13):
               all_nodes = snapshot()
               if not all_nodes:
                   print("- Android accessibility snapshot unavailable")
@@ -210,9 +211,20 @@ jobs:
               screen = " ".join(labels)
 
               delivery_country = re.search(r"delivery country/region|دولة/منطقة التوصيل|بلد التوصيل", screen, re.I)
-              if delivery_country and "Saudi Arabia" in actions:
-                  if tap(nodes, r"confirm|تأكيد", actions, "approved Saudi Arabia delivery region"):
-                      continue
+              if delivery_country:
+                  if re.search(r"you will be redirected|by proceeding|ستتم إعادة توجيهك", screen, re.I):
+                      confirm_nodes = [node for node in nodes if re.fullmatch(r"confirm|تأكيد", caption(node), re.I)]
+                      print(f"- Region confirmation controls: {len(confirm_nodes)}", flush=True)
+                      if tap(nodes, r"confirm|تأكيد", actions, "approved Saudi Arabia delivery region",
+                             prefer_last=True, pause=15):
+                          continue
+                  if "approved Saudi Arabia delivery region" in actions:
+                      if tap(nodes, r"(?:kingdom of )?saudi arabia|المملكة العربية السعودية|السعودية",
+                             actions, "Saudi Arabia after first confirmation"):
+                          continue
+                      if tap(nodes, r"confirm|تأكيد", actions, "Saudi Arabia confirmation retry",
+                             prefer_last=True, pause=15):
+                          continue
               if legal.search(screen):
                   known_privacy_screen = re.search(r"welcome to keeta|مرحبًا بك في كيتا", screen, re.I)
                   if known_privacy_screen and re.search(r"privacy policy|سياسة الخصوصية", screen, re.I):
