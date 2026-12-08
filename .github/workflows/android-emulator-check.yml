@@ -121,6 +121,15 @@ jobs:
           echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >>"$GITHUB_ENV"
           echo "$ANDROID_HOME/platform-tools" >>"$GITHUB_PATH"
 
+      - name: Prepare category screen reader
+        if: ${{ (inputs.check_mode || 'catalog-benchmark') == 'catalog-benchmark' }}
+        shell: bash
+        run: |
+          if ! command -v tesseract >/dev/null || ! /usr/bin/python3 -c 'import PIL' 2>/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends tesseract-ocr python3-pil
+          fi
+
       - name: Boot Android and launch Keeta
         shell: bash
         env:
@@ -384,7 +393,7 @@ jobs:
             echo "- An Android system activity or another screen was in the foreground" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
-          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          /usr/bin/python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import os
           import pathlib
           import re
@@ -583,7 +592,7 @@ jobs:
           for line in opened.stdout.splitlines():
               if line.startswith(("Status:", "Activity:")):
                   print(f"- {line}")
-          time.sleep(10)
+          time.sleep(4 if mode == "catalog-benchmark" else 10)
           link_nodes = snapshot()
           web_controls = [node for node in link_nodes if node.get("package") in
                           {"com.android.chrome", "com.android.browser", "com.android.intentresolver"}]
@@ -756,6 +765,40 @@ jobs:
                   skipped_badges = 0
 
                   diagnostic = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-benchmark-category.png"
+                  from PIL import Image
+                  import io
+
+                  ocr_priced_columns = 0
+
+                  def read_category_image(category):
+                      ocr_started = time.monotonic()
+                      capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
+                      if not diagnostic.exists():
+                          diagnostic.write_bytes(capture)
+                      with Image.open(io.BytesIO(capture)) as full:
+                          screen_w, screen_h = full.size
+                          seen_prices = 0
+                          for column in range(3):
+                              tile = full.crop((column * screen_w // 3, screen_h * 376 // 640,
+                                                (column + 1) * screen_w // 3, screen_h * 487 // 640))
+                              tile = tile.convert("L").resize((tile.width * 3, tile.height * 3), Image.Resampling.LANCZOS)
+                              buffer = io.BytesIO()
+                              tile.save(buffer, format="PNG")
+                              try:
+                                  result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "6", "-l", "eng"],
+                                                          input=buffer.getvalue(), capture_output=True, timeout=9, check=True)
+                              except subprocess.SubprocessError:
+                                  continue
+                              labels = [" ".join(line.split()) for line in result.stdout.decode(errors="replace").splitlines()
+                                        if line.strip()]
+                              values = sorted(set(re.findall(r"(?<!\d)\d{1,4}\.\d{2}(?!\d)", " ".join(labels))))
+                              seen_prices += bool(values)
+                              print(f"- Benchmark OCR {category} column {column + 1}: "
+                                    + (" | ".join(labels[:8]) or "no text"), flush=True)
+                      print(f"- Timing: {category} OCR took {time.monotonic() - ocr_started:.1f}s; "
+                            f"price-bearing columns: {seen_prices}/3", flush=True)
+                      return seen_prices
+
                   for category in ("Storefront offers", "Vegetables", "Milk"):
                       category_started = time.monotonic()
                       if category != "Storefront offers":
@@ -782,9 +825,8 @@ jobs:
                           listing_nodes = keeta_ui(compressed_only=(category != "Storefront offers"))
                           labels = summarize(f"Benchmark {category} viewport {page + 1}", listing_nodes, limit=55)
                           if not labels and category != "Storefront offers":
-                              if not diagnostic.exists():
-                                  diagnostic.write_bytes(subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8))
-                              print(f"- Benchmark {category}: Android did not expose readable category controls.", flush=True)
+                              print(f"- Benchmark {category}: reading the screen because Android had no accessible labels.", flush=True)
+                              ocr_priced_columns += read_category_image(category)
                               break
                           if page > 0 and labels == previous:
                               break
@@ -847,6 +889,7 @@ jobs:
                           time.sleep(3)
 
                   print(f"- Benchmark price pairs verified: {len(listing_names)}", flush=True)
+                  print(f"- Benchmark category cards with OCR price text: {ocr_priced_columns}", flush=True)
                   print(f"- Benchmark candidates with at least 70% discount: {len(qualifying)}", flush=True)
                   print(f"- Benchmark unverified high-discount badge sightings: {skipped_badges}", flush=True)
                   for name, current, original, percent in sorted(qualifying):
