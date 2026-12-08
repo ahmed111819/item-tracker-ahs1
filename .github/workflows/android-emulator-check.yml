@@ -34,8 +34,10 @@ jobs:
           echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >>"$GITHUB_ENV"
           echo "$ANDROID_HOME/platform-tools" >>"$GITHUB_PATH"
 
-      - name: Boot Android and check ARM64 app support
+      - name: Boot Android and launch Keeta
         shell: bash
+        env:
+          KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
         run: |
           export ANDROID_SERIAL=emulator-5554
           log="${RUNNER_TEMP}/keeta-emulator.log"
@@ -75,3 +77,74 @@ jobs:
               echo "- Image does not advertise ARM64 support for the Keeta APK split"
             fi
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          if [[ ",$abis," != *,arm64-v8a,* ]]; then
+            echo "::error::The Android image cannot install the Keeta ARM64 split."
+            exit 1
+          fi
+          if [[ -z "$KEETA_ORACLE_DOWNLOAD" ]]; then
+            echo "::error::Set the KEETA_ORACLE_DOWNLOAD repository secret before running the Keeta installation."
+            exit 1
+          fi
+
+          umask 077
+          transfer="$(mktemp -d "$RUNNER_TEMP/keeta-transfer.XXXXXX")"
+          python3 - "$transfer" <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import sys
+
+          directory = pathlib.Path(sys.argv[1])
+          source = json.loads(os.environ["KEETA_ORACLE_DOWNLOAD"])
+          target = source["target"]
+          if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*", target):
+              raise SystemExit("Invalid Oracle SSH destination.")
+          (directory / "target").write_text(target, encoding="utf-8")
+          (directory / "known_hosts").write_text("\n".join(source["known_hosts"].strip().splitlines()) + "\n", encoding="utf-8")
+          (directory / "key").write_text("\n".join(source["private_key"].strip().splitlines()) + "\n", encoding="utf-8")
+          PY
+          unset KEETA_ORACLE_DOWNLOAD
+          target="$(<"$transfer/target")"
+          if ! timeout 150 ssh -T -o BatchMode=yes -o ConnectTimeout=15 \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$transfer/known_hosts" -i "$transfer/key" \
+            -- "$target" >"$transfer/splits.zip" 2>"$transfer/ssh-error"; then
+            rm -f -- "$transfer/key"
+            echo "::error::The restricted Oracle SSH download failed."
+            exit 1
+          fi
+          rm -f -- "$transfer/key"
+          expected_sha=8cab64bc211a22f21353a6bdc25b76cf42076464d14f6ab99b091582935ab65e
+          if ! printf '%s  %s\n' "$expected_sha" "$transfer/splits.zip" | sha256sum --strict --status -c -; then
+            echo "::error::The downloaded Keeta package did not match its expected SHA-256."
+            exit 1
+          fi
+          echo "- Oracle bundle downloaded and SHA-256 verified" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          splits=(base.apk split_config.ar.apk split_config.arm64_v8a.apk split_config.xxhdpi.apk)
+          unzip -q "$transfer/splits.zip" "${splits[@]}" -d "$transfer"
+          for index in "${!splits[@]}"; do
+            splits[index]="$transfer/${splits[index]}"
+          done
+          adb install-multiple "${splits[@]}"
+          app=com.sankuai.sailor.afooddelivery
+          launcher="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN \
+            -c android.intent.category.LAUNCHER "$app" | tr -d '\r' | tail -n 1)"
+          if [[ "$launcher" != "$app/"* ]]; then
+            echo "::error::Keeta was installed, but its launcher could not be resolved."
+            exit 1
+          fi
+          adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$launcher"
+          sleep 12
+          if [[ -z "$(adb shell pidof "$app" | tr -d '\r')" ]]; then
+            echo "::error::Keeta did not stay running after opening."
+            exit 1
+          fi
+          echo "- Keeta installed and its app process stayed running for the launch check" | tee -a "$GITHUB_STEP_SUMMARY"
+          if adb shell dumpsys activity activities | awk '/topResumedActivity/ && /com\.sankuai\.sailor\.afooddelivery/ { shown = 1 } END { exit !shown }'; then
+            echo "- Keeta was in the foreground" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- An Android system activity or another screen was in the foreground" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
