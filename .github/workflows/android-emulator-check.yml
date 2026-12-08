@@ -866,8 +866,9 @@ jobs:
               if any(re.fullmatch(r"GO|بحث|اذهب|انطلق|تسوق الآن|متابعة", label, re.I) for label in labels):
                   return bool(re.search(r"free delivery|min delivery|discover more|توصيل مجاني|دقيقة",
                                         storefront_text, re.I))
-              return bool(re.search(r"التوصيل مجان|توصيل مجان|اكتشف المزيد", storefront_text)
-                          and re.search(r"العليا|الرياض|Al Olaya|Riyadh", storefront_text, re.I))
+              return bool(re.search(r"التوصيل مجان|توصيل مجان|اكتشف المزيد|free delivery", storefront_text, re.I)
+                          and re.search(r"العليا|الرياض|Al Olaya|Riyadh", storefront_text, re.I)
+                          and any(re.fullmatch(r"ALL|الكل|Discover more|اكتشف المزيد|10", label, re.I) for label in labels))
 
           def open_storefront(current, sizes):
               storefront = []
