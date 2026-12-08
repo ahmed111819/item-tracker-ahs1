@@ -1006,7 +1006,7 @@ jobs:
                                        for column in range(3)]
                       except (subprocess.SubprocessError, OSError):
                           print(f"- Grid {category}: screenshot unavailable.", flush=True)
-                          return set()
+                          return set(), None, []
 
                       def read_column(tile):
                           tile = tile.convert("L").resize((tile.width * 3, tile.height * 3), Image.Resampling.LANCZOS)
@@ -1050,10 +1050,48 @@ jobs:
                                       break
                               if title:
                                   rows.add((" ".join(title), prices))
-                          return rows
+                          return rows, frame, buttons
 
-                      with ThreadPoolExecutor(max_workers=3) as workers:
+                      def find_more_buttons():
+                          top = screen_h * 190 // 640
+                          with Image.open(io.BytesIO(capture)) as full:
+                              body = full.crop((0, top, screen_w, screen_h * 580 // 640)).convert("L")
+                              thumbnail = body.resize((48, 72)).tobytes()
+                              scaled = body.resize((body.width * 3, body.height * 3), Image.Resampling.LANCZOS)
+                              buffer = io.BytesIO()
+                              scaled.save(buffer, format="PNG")
+                          try:
+                              result = subprocess.run(
+                                  ["tesseract", "stdin", "stdout", "--psm", "11", "-l", "ara+eng", "tsv"],
+                                  input=buffer.getvalue(), capture_output=True, timeout=9, check=True,
+                                  env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+                              )
+                          except subprocess.SubprocessError:
+                              return thumbnail, []
+                          lines = {}
+                          for word in csv.DictReader(io.StringIO(result.stdout.decode(errors="replace")), delimiter="\t"):
+                              if word["level"] != "5" or not word["text"] or float(word["conf"]) < 60:
+                                  continue
+                              line_id = tuple(word[key] for key in ("block_num", "par_num", "line_num"))
+                              lines.setdefault(line_id, []).append(word)
+                          buttons = []
+                          for line in lines.values():
+                              label = " ".join(word["text"] for word in line)
+                              label = re.sub(r"[\u200e\u200f\u2066-\u2069]|[›»<>⌄▼]", "", label).strip()
+                              if not re.fullmatch(r"عرض المزيد|إظهار المزيد|اظهار المزيد|عرض منتجات أكثر|"
+                                                  r"show more|view more|see more|load more", label, re.I):
+                                  continue
+                              left = min(int(word["left"]) for word in line)
+                              right = max(int(word["left"]) + int(word["width"]) for word in line)
+                              upper = min(int(word["top"]) for word in line)
+                              lower = max(int(word["top"]) + int(word["height"]) for word in line)
+                              buttons.append(((left + right) // 6, top + (upper + lower) // 6))
+                          return thumbnail, sorted(buttons, key=lambda point: point[1])
+
+                      with ThreadPoolExecutor(max_workers=4) as workers:
+                          control_scan = workers.submit(find_more_buttons)
                           rows = set().union(*workers.map(read_column, tiles))
+                          frame, buttons = control_scan.result()
                       print(f"- Grid {category}: read {len(rows)} named price cards in "
                             f"{time.monotonic() - started:.1f}s.", flush=True)
                       return rows
@@ -1089,21 +1127,40 @@ jobs:
                                   time.sleep(2)
                                   continue
                           category_cards = set()
+                          previous_frame = None
+                          previous_expansion = None
                           unchanged = 0
-                          for page in range(6):
-                              rows = read_category_image(category)
+                          expansions = 0
+                          for page in range(28):
+                              rows, frame, more_buttons = read_category_image(category)
+                              if frame is None:
+                                  print(f"- Grid {category}: scan stopped at an unreadable screen.", flush=True)
+                                  break
                               new_rows = rows - category_cards
                               category_cards.update(rows)
-                              unchanged = unchanged + 1 if not new_rows else 0
                               print(f"- Grid {category} page {page + 1}: {len(new_rows)} new price cards.", flush=True)
                               for name, prices in sorted(new_rows):
                                   print(f"- Grid card {category}: {name} | SAR {', '.join(prices)}", flush=True)
-                              if page == 5 or unchanged == 2 or not try_android_input(
-                                  "swipe", str(width * 155 // 320), str(height * 505 // 640),
-                                  str(width * 155 // 320), str(height * 260 // 640), "490"
-                              ):
+                              unchanged = unchanged + 1 if frame == previous_frame else 0
+                              previous_frame = frame
+                              if more_buttons and frame != previous_expansion:
+                                  x, y = more_buttons[0]
+                                  previous_expansion = frame
+                                  if try_android_input("tap", str(x), str(y)):
+                                      expansions += 1
+                                      print(f"- Grid {category}: selected Show more ({expansions}).", flush=True)
+                                      time.sleep(2)
+                                      continue
+                              if unchanged >= 2:
+                                  print(f"- Grid {category}: no screen movement after two scrolls.", flush=True)
+                                  break
+                              if not try_android_input("swipe", str(width * 155 // 320), str(height * 505 // 640),
+                                                       str(width * 155 // 320), str(height * 260 // 640), "490"):
                                   break
                               time.sleep(1.2)
+                          else:
+                              print(f"- Grid {category}: reached the 28-screen trial limit.", flush=True)
+                          print(f"- Grid {category}: {expansions} Show more buttons selected.", flush=True)
                           ocr_card_count += len(category_cards)
                           print(f"- Timing: {category} grid took {time.monotonic() - category_started:.1f}s; "
                                 f"observed price cards: {len(category_cards)}", flush=True)
