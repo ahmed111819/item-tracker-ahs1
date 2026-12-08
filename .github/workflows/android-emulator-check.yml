@@ -38,6 +38,7 @@ jobs:
         shell: bash
         env:
           KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
+          KEETA_SCREEN_PUBLIC_KEY: MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9WuqhkadqSumbrJHZpxY+0LgrsjsmaZdQjS2eJENkHnZqP5ZOdcOGfJddUkwK075J5b2TvpWdskORoJbyF3gb46F9pSGfUlhL2HIleB4sxFscjbOXOm+J7wYjm4iqKMdV9xbCZe9RKltwfRb/M+M7BKBhKPEJmaaE0dteWNwwskjA52onnxuMZdgKdNrCaTo7iiynJNoIcJwCBMcEo2wcHiwk2jmzbcPgBUs+HgixFMY+/f103kz80GCjoAxlTda0JCROvcFnlgyTlsRQf6RmR2P/Y4zuOq6YpplloAkcq2137iHvjOe/XWN50mQuIwSLg+yL2TVKvrP59qQMwylLOa4n3kpEldW5W6V6jSb11k9aCjdB5XXy38LgifXVJLe+g+tnRdmv5beui2PBTAZbxDMhGfI1A8K68YkBOEQaUBLWKaUShYCIraVADKaupvTknyWAkq6yhi5bKFTv5eLilIsQ/qlKmyFeDtMKUNIPKBY1t/xxHUUE4e42KU0E25XAgMBAAE=
         run: |
           export ANDROID_SERIAL=emulator-5554
           log="${RUNNER_TEMP}/keeta-emulator.log"
@@ -151,6 +152,8 @@ jobs:
           fi
 
           python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import os
+          import pathlib
           import re
           import subprocess
           import time
@@ -235,13 +238,17 @@ jobs:
               if "Keemart" in actions:
                   if tap(nodes, r"vegetables|الخضار", actions, "vegetables category"):
                       continue
-                  prices = [label for label in labels if re.search(r"(?:SAR|ر\.?س\.?|ريال|⃁)\s*\d|\d\s*(?:SAR|ر\.?س\.?|ريال|⃁)", label, re.I)]
+                  prices = [label for label in labels if re.search(r"(?:SAR|ر\.?س\.?|ريال|⃁)\s*\d|\d\s*(?:SAR|ر\.?س\.?|ريال|⃁)|^\d+\.\d{2}$", label, re.I)]
                   if prices and ("vegetables category" in actions or re.search(r"fresh|products|add to cart|طازج|المنتجات|أضف إلى السلة", screen, re.I)):
+                      (pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-prices-shown").touch()
                       print("- Keemart visible prices: " + " | ".join(prices[:10]))
                       break
               if tap(nodes, r"keemart|كيمارت|كي مارت", actions, "Keemart"):
                   continue
               location_permission = [node for node in nodes if node.get("package") in permission_packages]
+              if location_permission and re.search(r"send you notifications|إرسال الإشعارات|إرسال إشعارات", screen, re.I):
+                  if tap(location_permission, r"allow|سماح|السماح", actions, "virtual Android notifications"):
+                      continue
               if location_permission and re.search(r"location|الموقع", screen, re.I):
                   if tap(location_permission, r"while using the app|أثناء استخدام التطبيق", actions, "virtual location permission"):
                       subprocess.run(["adb", "emu", "geo", "fix", "46.6753758", "24.7118668"], timeout=8, check=True)
@@ -258,9 +265,54 @@ jobs:
                   continue
               if setup.search(screen) and tap(nodes, r"continue|استمرار|متابعة", actions, "Continue"):
                   continue
+              if "confirm test location" in actions and "Keemart" not in actions:
+                  if tap(nodes, r"close|skip|not now|إغلاق|تخطي|ليس الآن", actions, "optional startup popup"):
+                      continue
               if re.search(r"log.?in|sign.?in|phone number|verify|تسجيل الدخول|رقم الجوال|رمز التحقق", screen, re.I):
                   print("- Stopped at the sign-in or verification screen.")
               else:
                   print("- No supported next control was visible.")
               break
           PY
+
+          if [[ -n "$KEETA_SCREEN_PUBLIC_KEY" ]]; then
+            adb exec-out screencap -p >"$transfer/keeta-screen.png"
+            node - "$transfer/keeta-screen.png" "$RUNNER_TEMP/keeta-screen.encrypted.json" <<'JS'
+          const fs = require("node:fs");
+          const crypto = require("node:crypto");
+          const input = fs.readFileSync(process.argv[2]);
+          if (input.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a") {
+            throw new Error("Android did not return a PNG screenshot");
+          }
+          const recipient = crypto.createPublicKey({
+            key: Buffer.from(process.env.KEETA_SCREEN_PUBLIC_KEY, "base64"),
+            format: "der",
+            type: "spki",
+          });
+          const key = crypto.randomBytes(32);
+          const nonce = crypto.randomBytes(12);
+          const cipher = crypto.createCipheriv("aes-256-gcm", key, nonce);
+          const ciphertext = Buffer.concat([cipher.update(input), cipher.final()]);
+          const wrapped = crypto.publicEncrypt({
+            key: recipient,
+            padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+            oaepHash: "sha256",
+          }, key);
+          fs.writeFileSync(process.argv[3], JSON.stringify({
+            key: wrapped.toString("base64"),
+            nonce: nonce.toString("base64"),
+            tag: cipher.getAuthTag().toString("base64"),
+            ciphertext: ciphertext.toString("base64"),
+          }));
+          JS
+            rm -f -- "$transfer/keeta-screen.png"
+          fi
+
+      - name: Save the encrypted diagnostic screenshot
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: keeta-screen-encrypted
+          path: ${{ runner.temp }}/keeta-screen.encrypted.json
+          if-no-files-found: ignore
+          retention-days: 1
