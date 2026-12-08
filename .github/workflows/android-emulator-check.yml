@@ -469,12 +469,26 @@ jobs:
                   r"open in keeta|open keeta|افتح التطبيق|التطبيق مثبت|فتح في كيتا",
                   actions, "share page open-app button", pause=12)
               link_nodes = snapshot()
-          notification_controls = [node for node in link_nodes if node.get("package") in permission_packages]
-          if any(re.search(r"send you notifications|إرسال الإشعارات", caption(node), re.I)
-                 for node in notification_controls):
-              if tap(notification_controls, r"allow|سماح|السماح", actions,
-                     "share link notification prompt", pause=8):
-                  link_nodes = snapshot()
+          def product_is_visible(current):
+              return any(node.get("package") == app and
+                         re.search(r"candy plum cherry tomato|طماطم الكرز", caption(node), re.I)
+                         for node in current)
+
+          def wait_for_shared_item(current):
+              for attempt in range(6):
+                  if product_is_visible(current):
+                      return current
+                  permission_nodes = [node for node in current if node.get("package") in permission_packages]
+                  if any(re.search(r"send you notifications|إرسال الإشعارات", caption(node), re.I)
+                         for node in permission_nodes):
+                      tap(permission_nodes, r"allow|سماح|السماح", actions,
+                          "share link notification prompt", pause=3)
+                  if attempt < 5:
+                      time.sleep(6)
+                      current = snapshot()
+              return current
+
+          link_nodes = wait_for_shared_item(link_nodes)
           packages = sorted({node.get("package") for node in link_nodes if node.get("package")})
           link_labels = list(dict.fromkeys(text for node in link_nodes if (text := caption(node))))
           print("- Visible Android packages: " + (", ".join(packages) or "unavailable"))
@@ -485,10 +499,6 @@ jobs:
           def summarize(label, current):
               labels = list(dict.fromkeys(text for node in current if (text := caption(node))))
               print(f"- {label}: " + (" | ".join(text[:120] for text in labels[:45]) or "no visible labels"), flush=True)
-
-          def product_is_visible(current):
-              return any(re.search(r"candy plum cherry tomato|طماطم الكرز", caption(node), re.I)
-                         for node in current)
 
           print("\n### Keemart catalog navigation", flush=True)
           display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
@@ -522,7 +532,7 @@ jobs:
                               "-c", "android.intent.category.BROWSABLE", "-d", link],
                              capture_output=True, text=True, timeout=35)
               time.sleep(8)
-              product_nodes = keeta_ui()
+              product_nodes = wait_for_shared_item(keeta_ui())
               if product_is_visible(product_nodes):
                   subprocess.run(["adb", "shell", "input", "tap", str(width * 24 // 320),
                                   str(height * 48 // 640)], timeout=8, check=True)
