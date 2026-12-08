@@ -495,6 +495,15 @@ jobs:
                          for node in permission_nodes):
                       tap(permission_nodes, r"allow|سماح|السماح", actions,
                           "share link notification prompt", pause=3)
+                  elif permission_nodes and tap(
+                      permission_nodes, r"while using the app|أثناء استخدام التطبيق",
+                      actions, "share link location permission", pause=4
+                  ):
+                      subprocess.run(["adb", "emu", "geo", "fix", "46.6753758", "24.7118668"],
+                                     timeout=8, check=True)
+                  elif re.search(r"welcome to keeta|مرحب(?:ا|ًا).*كيتا", app_text, re.I) and legal.search(app_text):
+                      tap(app_nodes, r"continue|استمرار|متابعة", actions,
+                          "share link approved Keeta welcome", pause=5)
                   elif re.search(r"delivery country/region|دولة/منطقة التوصيل|بلد التوصيل", app_text, re.I):
                       if legal.search(app_text) or re.search(r"you will be redirected|ستتم إعادة توجيهك", app_text, re.I):
                           tap(app_nodes, r"confirm|تأكيد", actions,
