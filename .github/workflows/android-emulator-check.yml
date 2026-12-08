@@ -513,6 +513,14 @@ jobs:
                                      actions, "share link Saudi Arabia region", pause=4):
                               tap(app_nodes, r"confirm|تأكيد", actions,
                                   "share link region continue", prefer_last=True, pause=4)
+                  elif any(node.get("package") == "com.android.chrome" for node in current):
+                      chrome_nodes = [node for node in current if node.get("package") == "com.android.chrome"]
+                      if not tap(chrome_nodes, r"use without an account|continue without signing in|"
+                                 r"استخدام بدون حساب|المتابعة بدون تسجيل الدخول",
+                                 actions, "late Chrome guest mode", pause=5):
+                          tap(chrome_nodes, r"open (?:the )?(?:keeta )?app|app installed|already installed|"
+                              r"open in keeta|open keeta|افتح التطبيق|التطبيق مثبت|فتح في كيتا",
+                              actions, "late share page open Keeta", pause=5)
                   elif "homepage address selector popup" in app_text.lower():
                       if not tap(app_nodes, r"use current location|استخدم الموقع الحالي|استخدم موقعي",
                                  actions, "share link use public test location", pause=4):
