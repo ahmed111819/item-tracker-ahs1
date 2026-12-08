@@ -1056,7 +1056,7 @@ jobs:
                       def find_more_buttons():
                           top = screen_h * 190 // 640
                           with Image.open(io.BytesIO(capture)) as full:
-                              body = full.crop((0, top, screen_w, screen_h * 580 // 640)).convert("L")
+                              body = full.crop((0, top, screen_w, screen_h * 617 // 640)).convert("L")
                               thumbnail = body.resize((48, 72)).tobytes()
                               scaled = body.resize((body.width * 3, body.height * 3), Image.Resampling.LANCZOS)
                               buffer = io.BytesIO()
@@ -1080,7 +1080,7 @@ jobs:
                           for line in lines.values():
                               label = " ".join(word["text"] for word in line)
                               label = re.sub(r"[\u200e\u200f\u2066-\u2069]|[›»<>⌄▼]", "", label).strip()
-                              natural_flowers |= bool(re.search(r"(?:ورد|ورود|زهور)\s+طبيعي(?:ة)?|natural flowers|fresh flowers", label, re.I))
+                              natural_flowers |= bool(re.search(r"(?:ورد|ورود|زهور)\s+طبيعي(?:ة)?|natural flowers?|fresh flowers?", label, re.I))
                               if not re.fullmatch(r"(?:عرض |إظهار |اظهار )?المزيد|عرض منتجات أكثر|"
                                                   r"(?:show |view |see |load )?more", label, re.I):
                                   continue
@@ -1089,6 +1089,26 @@ jobs:
                               upper = min(int(word["top"]) for word in line)
                               lower = max(int(word["top"]) + int(word["height"]) for word in line)
                               buttons.append(((left + right) // 6, top + (upper + lower) // 6))
+                          if not buttons:
+                              # The free-delivery banner can hide the upper part of the More control.
+                              footer_y = body.height - screen_h * 22 // 640
+                              footer_x = screen_w * 30 // 100
+                              footer = body.crop((footer_x, footer_y, screen_w - footer_x, body.height))
+                              footer = footer.resize((footer.width * 4, footer.height * 4), Image.Resampling.LANCZOS)
+                              buffer = io.BytesIO()
+                              footer.save(buffer, format="PNG")
+                              try:
+                                  result = subprocess.run(
+                                      ["tesseract", "stdin", "stdout", "--psm", "7", "-l", "ara+eng"],
+                                      input=buffer.getvalue(), capture_output=True, timeout=6, check=True,
+                                      env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+                                  )
+                                  label = result.stdout.decode(errors="replace").strip()
+                                  label = re.sub(r"[\u200e\u200f\u2066-\u2069›»<>⌄▼✓∨]", "", label).strip()
+                                  if re.fullmatch(r"more|المزيد|عرض المزيد", label, re.I):
+                                      buttons.append((screen_w // 2, screen_h * 603 // 640))
+                              except subprocess.SubprocessError:
+                                  pass
                           return thumbnail, sorted(buttons, key=lambda point: point[1]), natural_flowers
 
                       with ThreadPoolExecutor(max_workers=4) as workers:
