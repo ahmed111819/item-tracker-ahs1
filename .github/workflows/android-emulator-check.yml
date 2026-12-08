@@ -732,7 +732,17 @@ jobs:
               print(f"- Verified Arabic interface in dedicated Keeta language probe: {probe_arabic}", flush=True)
               raise SystemExit(0)
 
-          arabic_selected = set_keeta_arabic() if mode == "catalog-alerts" else False
+          arabic_selected = False
+          if mode == "catalog-alerts":
+              for attempt in range(4):
+                  current = [node for node in snapshot() if node.get("package") == app]
+                  if any(re.fullmatch(r"account|my account|الحساب|حسابي", caption(node), re.I)
+                         for node in current):
+                      arabic_selected = set_keeta_arabic(current)
+                      break
+                  if attempt < 3:
+                      time.sleep(3)
+              print(f"- Keeta Arabic interface verified before catalog entry: {arabic_selected}", flush=True)
 
           shared_started = time.monotonic()
           print("\n### Keeta share link", flush=True)
@@ -852,10 +862,12 @@ jobs:
 
           def storefront_is_visible(current):
               labels = visible_labels(current)
-              return any(re.search(r"free delivery|min delivery|discover more|توصيل مجاني|دقيقة",
-                                   label, re.I) for label in labels) and any(
-                  re.fullmatch(r"GO|بحث|اذهب|انطلق|تسوق الآن|متابعة", label, re.I) for label in labels
-              )
+              storefront_text = " ".join(labels)
+              if any(re.fullmatch(r"GO|بحث|اذهب|انطلق|تسوق الآن|متابعة", label, re.I) for label in labels):
+                  return bool(re.search(r"free delivery|min delivery|discover more|توصيل مجاني|دقيقة",
+                                        storefront_text, re.I))
+              return bool(re.search(r"التوصيل مجان|توصيل مجان|اكتشف المزيد", storefront_text)
+                          and re.search(r"العليا|الرياض|Al Olaya|Riyadh", storefront_text, re.I))
 
           def open_storefront(current, sizes):
               storefront = []
@@ -921,6 +933,8 @@ jobs:
               storefront = open_storefront(link_nodes, sizes)
               print(f"- Timing: share link to storefront took {time.monotonic() - shared_started:.1f}s", flush=True)
               if sizes and storefront_is_visible(storefront):
+                  storefront_labels = visible_labels(storefront)
+                  print("- Confirmed Keemart storefront: " + " | ".join(storefront_labels[:18]), flush=True)
                   scan_started = time.monotonic()
                   width, height = map(int, sizes[-1])
                   discount_badge = re.compile(r"(?:(\d{1,2})[%٪]\s*off|خصم\s*[%٪]?\s*(\d{1,2})\s*[%٪]?|(\d{1,2})\s*[%٪]\s*خصم)", re.I)
