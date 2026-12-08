@@ -88,6 +88,40 @@ jobs:
             exit 1
           fi
 
+          read_setting() {
+            adb shell "$@" | tr -d '\r'
+          }
+          before_location="$(read_setting cmd location is-location-enabled --user 0)"
+          if [[ "$before_location" == false ]]; then
+            adb shell cmd location set-location-enabled true --user 0
+          fi
+          before_airplane="$(read_setting settings get global airplane_mode_on)"
+          if [[ "$before_airplane" == 1 ]]; then
+            adb shell cmd connectivity airplane-mode disable
+          fi
+          if read_setting cmd wifi status | grep -qi 'Wi-Fi is disabled'; then
+            adb shell svc wifi enable
+          fi
+          if [[ "$(read_setting settings get global mobile_data)" == 0 ]]; then
+            adb shell svc data enable
+          fi
+          sleep 4
+          location="$(read_setting cmd location is-location-enabled --user 0)"
+          airplane="$(read_setting settings get global airplane_mode_on)"
+          wifi="$(read_setting cmd wifi status | sed -n '1p')"
+          data="$(read_setting settings get global mobile_data)"
+          {
+            echo "- Android location setting: $before_location → $location"
+            echo "- Airplane mode: $before_airplane → $airplane (0 means off)"
+            echo "- Wi-Fi: $wifi"
+            echo "- Android mobile-data setting: $data (1 means on)"
+            if adb shell dumpsys connectivity | awk '/Active default network/ {active = 1} /VALIDATED/ && /INTERNET/ {validated = 1} END {exit !(active && validated)}'; then
+              echo "- Android reports an active default network and an internet-validated connection"
+            else
+              echo "- Android did not report a validated active connection"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
           umask 077
           transfer="$(mktemp -d "$RUNNER_TEMP/keeta-transfer.XXXXXX")"
           python3 - "$transfer" <<'PY'
@@ -123,6 +157,48 @@ jobs:
             exit 1
           fi
           echo "- Oracle bundle downloaded and SHA-256 verified" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          cat >"$transfer/KeetaHttpsProbe.java" <<'JAVA'
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+
+          public class KeetaHttpsProbe {
+              public static void main(String[] args) {
+                  check("Google connectivity", "https://www.google.com/generate_204");
+                  check("Keeta website", "https://www.keeta-global.com/SA/ar/wst");
+                  check("Keemart public origin", "https://keemart.mykeeta.com/");
+              }
+
+              private static void check(String label, String url) {
+                  HttpURLConnection request = null;
+                  try {
+                      request = (HttpURLConnection) new URL(url).openConnection();
+                      request.setConnectTimeout(6000);
+                      request.setReadTimeout(6000);
+                      request.setInstanceFollowRedirects(false);
+                      System.out.println("- Emulator HTTPS " + label + ": HTTP " + request.getResponseCode());
+                  } catch (Exception error) {
+                      System.out.println("- Emulator HTTPS " + label + ": " + error.getClass().getSimpleName());
+                  } finally {
+                      if (request != null) {
+                          request.disconnect();
+                      }
+                  }
+              }
+          }
+          JAVA
+          d8="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -type f -name d8 | sort -V | tail -n 1)"
+          if [[ -x "$d8" ]] && javac --release 8 -d "$transfer" "$transfer/KeetaHttpsProbe.java" &&
+            "$d8" --min-api 28 --output "$transfer/keeta-probe.jar" "$transfer/KeetaHttpsProbe.class"; then
+            adb push "$transfer/keeta-probe.jar" /data/local/tmp/keeta-probe.jar >/dev/null
+            adb shell chmod 444 /data/local/tmp/keeta-probe.jar
+            if ! timeout 45 adb shell 'CLASSPATH=/data/local/tmp/keeta-probe.jar app_process /system/bin KeetaHttpsProbe' |
+              tee -a "$GITHUB_STEP_SUMMARY"; then
+              echo "- Emulator HTTPS diagnostic could not start" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "- Emulator HTTPS diagnostic could not be built" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
           splits=(base.apk split_config.ar.apk split_config.arm64_v8a.apk split_config.xxhdpi.apk)
           unzip -q "$transfer/splits.zip" "${splits[@]}" -d "$transfer"
@@ -287,6 +363,11 @@ jobs:
               if location_permission and re.search(r"location|الموقع", screen, re.I):
                   if tap(location_permission, r"while using the app|أثناء استخدام التطبيق", actions, "virtual location permission"):
                       subprocess.run(["adb", "emu", "geo", "fix", "46.6753758", "24.7118668"], timeout=8, check=True)
+                      installed_permissions = subprocess.check_output(["adb", "shell", "dumpsys", "package", app],
+                                                                     text=True, timeout=10)
+                      granted = re.findall(r"android\.permission\.ACCESS_(FINE|COARSE)_LOCATION: granted=(true|false)",
+                                           installed_permissions)
+                      print("- Keeta Android location permissions: " + ", ".join(f"{kind}={value}" for kind, value in granted))
                       time.sleep(2)
                       continue
               if tap(nodes, r"use (?:my |current )?location|use my current location|current location|locate me|استخدم موقعي|استخدم الموقع الحالي", actions, "test landmark location"):
