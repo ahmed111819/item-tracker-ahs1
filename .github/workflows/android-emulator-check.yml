@@ -144,19 +144,19 @@ jobs:
           echo "$ANDROID_HOME/platform-tools" >>"$GITHUB_PATH"
 
       - name: Prepare category screen reader
-        if: ${{ (inputs.check_mode || 'catalog-benchmark') == 'catalog-benchmark' }}
+        if: ${{ (inputs.check_mode || 'catalog-benchmark') == 'catalog-benchmark' || (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan') }}
         shell: bash
         run: |
-          if ! command -v tesseract >/dev/null || ! /usr/bin/python3 -c 'import PIL' 2>/dev/null; then
+          if ! command -v tesseract >/dev/null || ! /usr/bin/python3 -c 'import PIL' 2>/dev/null || ! tesseract --list-langs 2>/dev/null | grep -Fxq ara; then
             sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends tesseract-ocr python3-pil
+            sudo apt-get install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-ara python3-pil
           fi
 
       - name: Boot Android and launch Keeta
         shell: bash
         env:
           KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
-          KEETA_CHECK_MODE: ${{ inputs.check_mode || 'catalog-benchmark' }}
+          KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
           KEETA_SCREEN_PUBLIC_KEY: MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9WuqhkadqSumbrJHZpxY+0LgrsjsmaZdQjS2eJENkHnZqP5ZOdcOGfJddUkwK075J5b2TvpWdskORoJbyF3gb46F9pSGfUlhL2HIleB4sxFscjbOXOm+J7wYjm4iqKMdV9xbCZe9RKltwfRb/M+M7BKBhKPEJmaaE0dteWNwwskjA52onnxuMZdgKdNrCaTo7iiynJNoIcJwCBMcEo2wcHiwk2jmzbcPgBUs+HgixFMY+/f103kz80GCjoAxlTda0JCROvcFnlgyTlsRQf6RmR2P/Y4zuOq6YpplloAkcq2137iHvjOe/XWN50mQuIwSLg+yL2TVKvrP59qQMwylLOa4n3kpEldW5W6V6jSb11k9aCjdB5XXy38LgifXVJLe+g+tnRdmv5beui2PBTAZbxDMhGfI1A8K68YkBOEQaUBLWKaUShYCIraVADKaupvTknyWAkq6yhi5bKFTv5eLilIsQ/qlKmyFeDtMKUNIPKBY1t/xxHUUE4e42KU0E25XAgMBAAE=
         run: |
           export ANDROID_SERIAL=emulator-5554
@@ -395,6 +395,16 @@ jobs:
           adb install-multiple "${splits[@]}"
           echo "- Timing: installed Keeta splits in $((SECONDS - install_start))s" | tee -a "$GITHUB_STEP_SUMMARY"
           app=com.sankuai.sailor.afooddelivery
+          if [[ "$KEETA_CHECK_MODE" == catalog-alerts ]]; then
+            adb shell cmd locale set-app-locales "$app" --user 0 --locales ar-SA
+            app_locales="$(adb shell cmd locale get-app-locales "$app" --user 0 | tr -d '\r')"
+            if [[ "$app_locales" == *ar-SA* ]]; then
+              echo "- Keeta Android app locale confirmed as ar-SA" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::Android did not confirm the Arabic locale for Keeta."
+              exit 1
+            fi
+          fi
           launcher="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN \
             -c android.intent.category.LAUNCHER "$app" | tr -d '\r' | tail -n 1)"
           if [[ "$launcher" != "$app/"* ]]; then
@@ -418,6 +428,7 @@ jobs:
           /usr/bin/python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import os
           import pathlib
+          import json
           import re
           import subprocess
           import time
@@ -503,7 +514,7 @@ jobs:
                        node.get("package") in permission_packages]
               labels = list(dict.fromkeys(label for node in nodes if (label := caption(node))))
               print(f"- Screen {page + 1}: " + " | ".join(label[:200] for label in labels[:22]), flush=True)
-              if not labels and mode == "catalog-benchmark" and "confirm test location" in actions:
+              if not labels and mode in {"catalog-benchmark", "catalog-alerts"} and "confirm test location" in actions:
                   break
               if not labels and empty_rounds < 3:
                   empty_rounds += 1
@@ -546,7 +557,7 @@ jobs:
               if tap(nodes, r"keemart|كيمارت|كي مارت", actions, "Keemart"):
                   continue
               home_screen = re.search(r"homepage address bar|homepage header searchbar|search for stores or items", screen, re.I)
-              if home_screen and mode == "catalog-benchmark" and "confirm test location" in actions:
+              if home_screen and mode in {"catalog-benchmark", "catalog-alerts"} and "confirm test location" in actions:
                   break
               if home_screen and any(re.fullmatch(r"refresh|تحديث|إعادة المحاولة", caption(node), re.I) for node in nodes):
                   selected_olaya = bool(re.search(r"العليا|al[ -]?olaya|riyadh|الرياض", screen, re.I))
@@ -614,7 +625,7 @@ jobs:
           for line in opened.stdout.splitlines():
               if line.startswith(("Status:", "Activity:")):
                   print(f"- {line}")
-          time.sleep(4 if mode == "catalog-benchmark" else 10)
+          time.sleep(4 if mode in {"catalog-benchmark", "catalog-alerts"} else 10)
           link_nodes = snapshot()
           web_controls = [node for node in link_nodes if node.get("package") in
                           {"com.android.chrome", "com.android.browser", "com.android.intentresolver"}]
@@ -717,16 +728,26 @@ jobs:
               print(f"- {label}: " + (" | ".join(text[:120] for text in labels[:limit]) or "no visible labels"), flush=True)
               return labels
 
+          def storefront_is_visible(current):
+              labels = visible_labels(current)
+              return any(re.search(r"free delivery|min delivery|discover more|توصيل مجاني|دقيقة",
+                                   label, re.I) for label in labels) and any(
+                  re.fullmatch(r"GO|بحث|اذهب|انطلق|تسوق الآن|متابعة", label, re.I) for label in labels
+              )
+
           def open_storefront(current, sizes):
               storefront = []
               for entry_attempt in range(1, 4):
                   if product_is_visible(current) and sizes:
                       width, height = map(int, sizes[-1])
-                      subprocess.run(["adb", "shell", "input", "tap", str(width * 24 // 320),
+                      arabic_product = any("طماطم الكرز" in caption(node) for node in current)
+                      close_x = 296 if arabic_product else 24
+                      print(f"- Keeta product text in Arabic: {arabic_product}", flush=True)
+                      subprocess.run(["adb", "shell", "input", "tap", str(width * close_x // 320),
                                       str(height * 48 // 640)], timeout=8, check=True)
                       time.sleep(6)
                       storefront = keeta_ui()
-                      if "GO" in visible_labels(storefront):
+                      if storefront_is_visible(storefront):
                           break
                   if entry_attempt < 3:
                       opened = subprocess.run(
@@ -773,17 +794,27 @@ jobs:
               print(f"- Shared emulator process: {os.environ['KEETA_EMULATOR_PID']}", flush=True)
               print(f"- Android uptime across cycles (seconds): {', '.join(observed_uptimes)}", flush=True)
               print(f"- Storefront checks passed: {successful_reads}/3", flush=True)
-          elif mode == "catalog-benchmark":
+          elif mode in {"catalog-benchmark", "catalog-alerts"}:
               print("\n### Keemart product scan benchmark", flush=True)
               storefront = open_storefront(link_nodes, sizes)
               print(f"- Timing: share link to storefront took {time.monotonic() - shared_started:.1f}s", flush=True)
-              if sizes and "GO" in visible_labels(storefront):
+              if sizes and storefront_is_visible(storefront):
                   scan_started = time.monotonic()
                   width, height = map(int, sizes[-1])
-                  discount_badge = re.compile(r"(?:(\d{1,2})%\s*off|خصم\s*(\d{1,2})\s*[%٪])", re.I)
-                  currency_price = re.compile(r"(?:SAR|﷼|⃁)?\s*(\d+\.\d{2})\s*(?:SAR|﷼|⃁)?", re.I)
+                  discount_badge = re.compile(r"(?:(\d{1,2})[%٪]\s*off|خصم\s*[%٪]?\s*(\d{1,2})\s*[%٪]?|(\d{1,2})\s*[%٪]\s*خصم)", re.I)
+                  currency_price = re.compile(r"(?:SAR|﷼|⃁|ر\.?س\.?)?\s*(\d+\.\d{2})\s*(?:SAR|﷼|⃁|ر\.?س\.?)?", re.I)
+
+                  def prices_in(labels):
+                      values = []
+                      for label in labels:
+                          label = re.sub(r"[\u200e\u200f\u2066-\u2069]", "", label).replace("٫", ".")
+                          match = currency_price.fullmatch(label)
+                          if match:
+                              values.append(Decimal(match.group(1)))
+                      return values
                   listing_names = set()
                   qualifying = set()
+                  verified_alerts = set()
                   skipped_badges = 0
 
                   diagnostic = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-benchmark-category.png"
@@ -807,7 +838,8 @@ jobs:
                               buffer = io.BytesIO()
                               tile.save(buffer, format="PNG")
                               try:
-                                  result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "6", "-l", "eng"],
+                                  result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "6", "-l",
+                                                           "ara+eng" if mode == "catalog-alerts" else "eng"],
                                                           input=buffer.getvalue(), capture_output=True, timeout=9, check=True)
                               except subprocess.SubprocessError:
                                   continue
@@ -823,10 +855,11 @@ jobs:
 
                   for category in ("Storefront offers", "Vegetables", "Milk"):
                       category_started = time.monotonic()
+                      category_pattern = {"Vegetables": r"vegetables|الخضار|الخضروات", "Milk": r"milk|الحليب|حليب"}.get(category)
                       if category != "Storefront offers":
                           nodes = keeta_ui()
                           for seek in range(7):
-                              choice = [node for node in nodes if re.fullmatch(re.escape(category), caption(node), re.I)]
+                              choice = [node for node in nodes if re.fullmatch(category_pattern, caption(node), re.I)]
                               if choice:
                                   break
                               subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
@@ -837,7 +870,7 @@ jobs:
                           else:
                               print(f"- Benchmark category {category}: no visible category link.", flush=True)
                               continue
-                          if not tap(choice, re.escape(category), actions, f"benchmark open {category}", pause=4):
+                          if not tap(choice, category_pattern, actions, f"benchmark open {category}", pause=4):
                               print(f"- Benchmark category {category}: could not tap its category link.", flush=True)
                               continue
 
@@ -853,11 +886,12 @@ jobs:
                           if page > 0 and labels == previous:
                               break
                           previous = labels
+                          page_candidates = set()
                           for node in listing_nodes:
                               badge = discount_badge.fullmatch(caption(node))
                               if not badge:
                                   continue
-                              percent = int(badge.group(1) or badge.group(2))
+                              percent = int(next(group for group in badge.groups() if group is not None))
                               ancestor = node
                               paired = False
                               for depth in range(6):
@@ -867,9 +901,7 @@ jobs:
                                   cluster = visible_labels(list(ancestor.iter("node")))
                                   if len(cluster) > 12:
                                       break
-                                  prices = [Decimal(match.group(1)) for label in cluster
-                                            if (match := currency_price.fullmatch(
-                                                re.sub(r"[\u200e\u200f\u2066-\u2069]", "", label)))]
+                                  prices = prices_in(cluster)
                                   if len(prices) != 2 or len(set(prices)) != 2:
                                       continue
                                   if sum(bool(discount_badge.fullmatch(label)) for label in cluster) != 1:
@@ -893,10 +925,29 @@ jobs:
                                   listing_names.add(item)
                                   if percent >= 70 and difference >= 70 and available:
                                       qualifying.add(item)
+                                      page_candidates.add(item)
                                   paired = True
                                   break
                               if percent >= 70 and not paired:
                                   skipped_badges += 1
+                          if mode == "catalog-alerts":
+                              for item in sorted(page_candidates - verified_alerts):
+                                  name, current, original, _ = item
+                                  current_nodes = keeta_ui()
+                                  if not tap(current_nodes, re.escape(name), actions, f"verify offer {name}", pause=5):
+                                      continue
+                                  item_nodes = keeta_ui()
+                                  detail_labels = visible_labels(item_nodes)
+                                  detail_prices = set(prices_in(detail_labels))
+                                  if (any(label.casefold() == name.casefold() for label in detail_labels)
+                                          and {Decimal(current), Decimal(original)} <= detail_prices
+                                          and any(re.fullmatch(r"add to cart|أضف إلى السلة|أضف للسلة",
+                                                               label, re.I) for label in detail_labels)):
+                                      verified_alerts.add(item)
+                                      print(f"- Confirmed eligible offer in product details: {name}", flush=True)
+                                  subprocess.run(["adb", "shell", "input", "keyevent", "KEYCODE_BACK"],
+                                                 timeout=8, check=True)
+                                  time.sleep(3)
                           if page < 2:
                               subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
                                               str(height * 474 // 640), str(width * 155 // 320),
@@ -917,6 +968,12 @@ jobs:
                   for name, current, original, percent in sorted(qualifying):
                       print(f"- Dry run alert: {name} | SAR {current} / SAR {original} | {percent}% | topic 45295", flush=True)
                   print(f"- Timing: category benchmark took {time.monotonic() - scan_started:.1f}s", flush=True)
+                  if mode == "catalog-alerts":
+                      report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-verified-alerts.json"
+                      rows = [{"name": name, "current": current, "original": original, "percent": percent}
+                              for name, current, original, percent in sorted(verified_alerts)]
+                      report.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+                      print(f"- Offers verified in product details with stock and 70% or more: {len(rows)}", flush=True)
               else:
                   summarize("Benchmark blocked before opening the storefront", storefront or link_nodes)
           else:
@@ -1025,6 +1082,70 @@ jobs:
           JS
             rm -f -- "$transfer/keeta-screen.png"
           fi
+
+      - name: Deliver verified Keemart alerts
+        if: ${{ github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' }}
+        shell: bash
+        env:
+          KEEMART_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
+          KEEMART_TELEGRAM_BOT_TOKEN: ${{ secrets.KEEMART_TELEGRAM_BOT_TOKEN }}
+          KEEMART_TELEGRAM_TOPIC_ID: "45295"
+        run: |
+          node --input-type=module <<'JS'
+          import { createHash } from "node:crypto";
+          import { existsSync, readFileSync } from "node:fs";
+          import { join } from "node:path";
+          const report = join(process.env.RUNNER_TEMP, "keeta-verified-alerts.json");
+          if (!existsSync(report)) {
+            console.log("No alert sent: the catalog scan did not reach the point of verifying products.");
+            process.exit(0);
+          }
+          const rows = JSON.parse(readFileSync(report, "utf8"));
+          if (rows.length === 0) {
+            console.log("No alert sent: no in-stock product qualified with a verified discount of 70% or greater.");
+            process.exit(0);
+          }
+          const chatId = process.env.KEEMART_TELEGRAM_CHAT_ID;
+          const token = process.env.KEEMART_TELEGRAM_BOT_TOKEN;
+          const topic = Number(process.env.KEEMART_TELEGRAM_TOPIC_ID);
+          if (!chatId || !token || createHash("sha256").update(chatId).digest("hex") !== "181e3cc98acb0b4f900409db6ff065a29d192d4b34fd787689bcfc64ef36377c") {
+            console.error("Telegram destination or token is missing or mismatched.");
+            process.exit(1);
+          }
+          const sent = new Set();
+          for (const row of rows) {
+            const current = Math.round(Number(row.current) * 100);
+            const original = Math.round(Number(row.original) * 100);
+            const key = row.name.normalize("NFKC").trim().toLowerCase() + "|" + current + "|" + original;
+            if (sent.has(key) || !Number.isSafeInteger(current) || !Number.isSafeInteger(original) ||
+                current <= 0 || (original - current) * 100 < original * 70) continue;
+            const discount = Math.floor((original - current) * 100 / original);
+            const text = [
+              "🔥 عرض كيتا مارت | خصم " + discount + "٪",
+              row.name,
+              "السعر الحالي: " + row.current + " ريال",
+              "السعر السابق: " + row.original + " ريال",
+              "الموقع: الرياض، حسب عنوان التوصيل في المحاكي",
+            ].join("\n");
+            try {
+              const response = await fetch("https://api.telegram.org/bot" + token + "/sendMessage", {
+                method: "POST",
+                headers: { "content-type": "application/json", connection: "close" },
+                body: JSON.stringify({ chat_id: chatId, message_thread_id: topic, text }),
+                signal: AbortSignal.timeout(12_000),
+              });
+              const result = await response.json();
+              if (!response.ok || result.ok !== true || result.result?.message_thread_id !== topic ||
+                  String(result.result?.chat?.id) !== chatId) throw new Error("Delivery not confirmed");
+              sent.add(key);
+              console.log("Keemart alert delivered. Topic: " + topic + ". Message: " + result.result.message_id + ".");
+            } catch {
+              console.error("Keemart alert delivery could not be confirmed.");
+              process.exitCode = 1;
+            }
+          }
+          console.log("Verified alerts delivered: " + sent.size + ".");
+          JS
 
       - name: Save the encrypted diagnostic screenshot
         if: always()
