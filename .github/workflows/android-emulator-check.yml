@@ -550,14 +550,41 @@ jobs:
 
           def complete_keeta_address(nodes, used):
               labels = " ".join(map(caption, nodes))
-              if "homepage address selector popup" not in labels.lower():
+              in_selector = "homepage address selector popup" in labels.lower()
+              in_map = bool(re.search(r"google map|خرائط جوجل", labels, re.I))
+              if not in_selector and not in_map:
                   return False
               if re.search(r"العليا|الرياض|\briyadh\b|\bal olaya\b", labels, re.I):
                   if tap(nodes, r"confirm (?:address|location)|تأكيد (?:العنوان|الموقع)", used,
                          "confirm visible Riyadh address", pause=5):
                       return True
-              return tap(nodes, r"use (?:my )?current location|استخدم الموقع الحالي|استخدم موقعي الحالي|استخدم موقعي",
-                         used, "resolve Riyadh from current location", pause=5)
+              if in_selector:
+                  if tap(nodes, r"use (?:my )?current location|استخدم الموقع الحالي|استخدم موقعي الحالي|استخدم موقعي",
+                         used, "resolve Riyadh from current location", pause=7):
+                      return True
+                  if tap(nodes, r"new address|add (?:new |an )?address|عنوان جديد|إضافة عنوان(?: جديد)?", used,
+                         "open address selection map", pause=6):
+                      return True
+                  if "dismiss address selector" not in used:
+                      used.add("dismiss address selector")
+                      subprocess.run(["adb", "shell", "input", "keyevent", "KEYCODE_BACK"], timeout=8, check=True)
+                      time.sleep(4)
+                      print("- Dismissed the address selector to reach account settings.", flush=True)
+                      return True
+              if not in_selector and tap(nodes, r"enter an address|search(?: for (?:a place|an address))?|أدخل عنوانًا|ابحث عن عنوان",
+                                         used, "search the map for the Riyadh test location", pause=2):
+                  subprocess.run(["adb", "shell", "input", "text", "Al%sOlaya%sRiyadh"], timeout=8, check=True)
+                  time.sleep(5)
+                  return True
+              if "search the map for the Riyadh test location" in used:
+                  matches = [node for node in nodes if re.search(r"العليا|\bal\s+olaya\b", caption(node), re.I)
+                             and not re.fullmatch(r"Al Olaya Riyadh", caption(node), re.I)]
+                  if tap(matches, r".+", used, "select the Al Olaya map suggestion", pause=6):
+                      return True
+              if not in_selector and "skip map for account settings" not in used:
+                  if tap(nodes, r"skip|تخطي|تخطّ", used, "skip map for account settings", pause=5):
+                      return True
+              return False
 
           def set_keeta_arabic(initial_nodes=None):
               print("\n### Keeta in-app language", flush=True)
@@ -657,7 +684,7 @@ jobs:
               print(f"- Screen {page + 1}: " + " | ".join(label[:200] for label in labels[:22]), flush=True)
               if not labels and mode == "catalog-benchmark" and "confirm test location" in actions:
                   break
-              if (not labels and empty_rounds == 2 and mode == "catalog-alerts"
+              if (not labels and empty_rounds == 4 and mode == "catalog-alerts"
                       and "approved Saudi Arabia delivery region" in actions
                       and "reopened Keeta after country setup" not in actions):
                   actions.add("reopened Keeta after country setup")
@@ -935,6 +962,8 @@ jobs:
               for attempt in range(8):
                   time.sleep(4)
                   current = [node for node in snapshot() if node.get("package") == app]
+                  labels = " | ".join(dict.fromkeys(caption(node) for node in current if caption(node)))
+                  print("- Language recovery screen: " + labels[:500], flush=True)
                   if complete_keeta_address(current, language_recovery):
                       continue
                   if tap(current, r"confirm(?: delivery)? location|تأكيد الموقع", language_recovery,
