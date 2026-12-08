@@ -504,6 +504,12 @@ jobs:
                                      actions, "share link Saudi Arabia region", pause=4):
                               tap(app_nodes, r"confirm|تأكيد", actions,
                                   "share link region continue", prefer_last=True, pause=4)
+                  elif "homepage address selector popup" in app_text.lower():
+                      if not tap(app_nodes, r"use current location|استخدم الموقع الحالي|استخدم موقعي",
+                                 actions, "share link use public test location", pause=4):
+                          if re.search(r"al olaya|riyadh|العليا|الرياض", app_text, re.I):
+                              tap(app_nodes, r"confirm address|تأكيد العنوان", actions,
+                                  "share link confirm Riyadh address", pause=4)
                   elif tap(app_nodes, r"confirm location|confirm delivery location|تأكيد الموقع",
                            actions, "share link test address confirmation", pause=4):
                       print("- Confirmed the public Riyadh test address from the shared item flow.")
@@ -546,52 +552,57 @@ jobs:
               return labels
 
           if os.environ["KEETA_CHECK_MODE"] == "reuse-smoke":
-              print("\n### Keemart reuse smoke test", flush=True)
+              print("\n### Keemart storefront reuse trial", flush=True)
               display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
               sizes = re.findall(r"(\d+)x(\d+)", display)
-              successful_reads = 0
-              observed_uptimes = []
-              for cycle in range(1, 4):
-                  cycle_started = time.monotonic()
-                  os.kill(int(os.environ["KEETA_EMULATOR_PID"]), 0)
-                  if cycle > 1 or not product_is_visible(link_nodes):
+              storefront = []
+              for entry_attempt in range(1, 4):
+                  if product_is_visible(link_nodes) and sizes:
+                      width, height = map(int, sizes[-1])
+                      subprocess.run(["adb", "shell", "input", "tap", str(width * 24 // 320),
+                                      str(height * 48 // 640)], timeout=8, check=True)
+                      time.sleep(6)
+                      storefront = keeta_ui()
+                      if "GO" in visible_labels(storefront):
+                          break
+                  if entry_attempt < 3:
                       opened = subprocess.run(
                           ["adb", "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
                            "-c", "android.intent.category.BROWSABLE", "-d", link],
                           capture_output=True, text=True, timeout=35,
                       )
-                      print(f"- Cycle {cycle} URL launch exit code: {opened.returncode}", flush=True)
-                      time.sleep(6)
+                      print(f"- Storefront entry retry {entry_attempt}: URL exit code {opened.returncode}", flush=True)
+                      time.sleep(4)
                       link_nodes = wait_for_shared_item(snapshot())
-                  summarize(f"Cycle {cycle} product screen", link_nodes, limit=27)
-                  if sizes and product_is_visible(link_nodes):
-                      width, height = map(int, sizes[-1])
-                      # The verified English product screen closes at the top left.
-                      subprocess.run(["adb", "shell", "input", "tap", str(width * 24 // 320),
-                                      str(height * 48 // 640)], timeout=8, check=True)
-                      time.sleep(5)
-                      storefront = keeta_ui()
-                      for attempt in range(3):
-                          storefront_labels = visible_labels(storefront)
-                          if "GO" in storefront_labels and any(
-                              re.search(r"free delivery|min delivery|discover more", text, re.I)
-                              for text in storefront_labels
-                          ):
-                              successful_reads += 1
-                              break
-                          if attempt < 2:
-                              time.sleep(4)
-                              storefront = keeta_ui()
-                      summarize(f"Cycle {cycle} storefront", storefront, limit=28)
-                  uptime = subprocess.run(["adb", "shell", "cat", "/proc/uptime"],
-                                          capture_output=True, text=True, timeout=8)
-                  observed_uptimes.append(uptime.stdout.split()[0] if uptime.stdout.split() else "unavailable")
-                  print(f"- Cycle {cycle} completed in {time.monotonic() - cycle_started:.1f} seconds.", flush=True)
-                  if cycle < 3:
-                      time.sleep(15)
+
+              successful_reads = 0
+              observed_uptimes = []
+              if sizes and "GO" in visible_labels(storefront):
+                  width, height = map(int, sizes[-1])
+                  for cycle in range(1, 4):
+                      cycle_started = time.monotonic()
+                      os.kill(int(os.environ["KEETA_EMULATOR_PID"]), 0)
+                      if cycle > 1:
+                          subprocess.run(["adb", "shell", "input", "swipe", str(width * 155 // 320),
+                                          str(height * 215 // 640), str(width * 155 // 320),
+                                          str(height * 479 // 640), "650"], timeout=8, check=True)
+                          time.sleep(5)
+                          storefront = keeta_ui()
+                      labels = summarize(f"Cycle {cycle} storefront after refresh or initial load", storefront, limit=28)
+                      if "GO" in labels and any(re.search(r"free delivery|min delivery|discover more", text, re.I)
+                                                for text in labels):
+                          successful_reads += 1
+                      uptime = subprocess.run(["adb", "shell", "cat", "/proc/uptime"],
+                                              capture_output=True, text=True, timeout=8)
+                      observed_uptimes.append(uptime.stdout.split()[0] if uptime.stdout.split() else "unavailable")
+                      print(f"- Cycle {cycle} completed in {time.monotonic() - cycle_started:.1f} seconds.", flush=True)
+                      if cycle < 3:
+                          time.sleep(15)
+              else:
+                  summarize("Storefront entry blocked before reuse trial", storefront or link_nodes)
               print(f"- Shared emulator process: {os.environ['KEETA_EMULATOR_PID']}", flush=True)
               print(f"- Android uptime across cycles (seconds): {', '.join(observed_uptimes)}", flush=True)
-              print(f"- Product plus storefront checks passed: {successful_reads}/3", flush=True)
+              print(f"- Storefront checks passed: {successful_reads}/3", flush=True)
           else:
               print("\n### Keemart catalog and delivery area survey", flush=True)
               display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
