@@ -820,6 +820,21 @@ jobs:
                   return False
 
               app_only = [node for node in snapshot() if node.get("package") == app]
+              address_controls = set()
+              for attempt in range(5):
+                  if not address_selector_is_visible(app_only):
+                      break
+                  capture_onboarding("address-over-account", visible_labels_for_capture(app_only))
+                  print("- Address selection reopened while entering Account; confirming it before trying Account again.", flush=True)
+                  if not complete_keeta_address(app_only, address_controls):
+                      break
+                  app_only = [node for node in snapshot() if node.get("package") == app]
+                  if address_selector_is_visible(app_only):
+                      continue
+                  if any(re.fullmatch(language_control, caption(node), re.I) for node in app_only):
+                      break
+                  tap(app_only, r"account|my account|الحساب|حسابي", set(), "Keeta account tab after address confirmation", pause=3)
+                  app_only = [node for node in snapshot() if node.get("package") == app]
               capture_onboarding("account-screen", visible_labels_for_capture(app_only))
               account_text = " | ".join(dict.fromkeys(caption(node) for node in app_only if caption(node)))
               print("- Keeta Account screen: " + account_text[:600], flush=True)
@@ -1504,7 +1519,6 @@ jobs:
                   if set_keeta_arabic(nodes):
                       settle_address_after_language()
                       return open_storefront([], sizes)
-                  break
               return []
 
           def storefront_has_arabic_ui(nodes):
