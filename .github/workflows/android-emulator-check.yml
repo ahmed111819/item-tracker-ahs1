@@ -2635,6 +2635,7 @@ jobs:
                       def next_tab(previous_category):
                           seen = set()
                           tried = set()
+                          reveal_attempts = 0
                           # Arabic tabs appear to the left of the active tab; drag right to reveal the next ones.
                           for _ in range(14):
                               if time.monotonic() >= trial_stop or foreground_is_keeta() is False:
@@ -2657,6 +2658,18 @@ jobs:
                                   tabs = visible_tabs(rail, sh, read_accessibility=True)
                               add_visible_new_labels(tabs, sw, sh)
                               appeared.update(tabs)
+                              if not underline and len(tabs) < 2:
+                                  if reveal_attempts == 0:
+                                      record_issue("ribbon-hidden-after-category-end", previous_category, png)
+                                  if reveal_attempts < 4:
+                                      reveal_attempts += 1
+                                      # After reaching the bottom, scroll back slightly to reveal the pinned tabs.
+                                      if try_android_input("swipe", str(sw // 2), str(sh * 220 // 640),
+                                                           str(sw // 2), str(sh * 373 // 640), "460"):
+                                          time.sleep(0.9)
+                                          continue
+                                  record_issue("ribbon-still-hidden", previous_category, png)
+                                  return None, "ribbon_not_readable_after_vertical_end"
                               selected_center = tabs.get(previous_category, (None, None))[0]
                               if selected_center is None and underline:
                                   selected_center = sum(underline)//2
@@ -2681,7 +2694,10 @@ jobs:
                                   continue
                               signature = rail.convert("L").resize((96, 14)).tobytes()
                               if signature in seen:
-                                  return None, "ribbon_scroll_stopped"
+                                  record_issue("ribbon-stationary", previous_category, png)
+                                  if len(appeared) > 1 and tabs:
+                                      return None, "ribbon_scroll_stopped"
+                                  return None, "ribbon_stopped_without_other_tabs"
                               seen.add(signature)
                               from_percent, to_percent = (26, 69) if arabic_catalog else (74, 31)
                               y = sh * 104 // 640
