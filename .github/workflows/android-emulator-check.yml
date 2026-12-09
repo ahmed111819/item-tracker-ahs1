@@ -1680,18 +1680,18 @@ jobs:
                       "Imports": "المستوردات|المنتجات المستوردة|منتجات مستوردة",
                       "Frozen Food": "الأطعمة المجمدة|المجمدات",
                       "Frozen Poultry & Meat": "الدواجن واللحوم المجمدة|لحوم ودواجن مجمدة",
-                      "Pasta, Rice & Grains": "المعكرونة والأرز والحبوب|المكرونة والأرز والحبوب",
-                      "Cooking Needs": "مستلزمات الطبخ|احتياجات الطبخ",
+                      "Pasta, Rice & Grains": "المعكرونة والأرز والحبوب|المكرونة والأرز والحبوب|المكرونة والرز والحبوب",
+                      "Cooking Needs": "مستلزمات الطبخ|احتياجات الطبخ|أساسيات الطبخ",
                       "Sauces & Dressings": "الصلصات والتتبيلات|الصلصات",
                       "Spices & Seasoning": "البهارات والتوابل|التوابل والبهارات",
                       "Spread, Honey & Jam": "العسل والمربى|الأطعمة القابلة للدهن والعسل والمربى",
                       "Flour & Baking Needs": "الدقيق ومستلزمات الخبز",
                       "Canned Food": "المعلبات|الأطعمة المعلبة",
                       "Instant Foods": "الأطعمة سريعة التحضير|وجبات سريعة التحضير",
-                      "Breakfast": "الإفطار|الفطور",
+                      "Breakfast": "الإفطار|الفطور|القطور",
                       "Organic & Healthy Food": "الأطعمة العضوية والصحية|الأطعمة الصحية والعضوية",
                       "Water & lce": "المياه والثلج|الماء والثلج",
-                      "Juices": "العصائر",
+                      "Juices": "العصائر|العصير",
                       "Soft Drinks": "المشروبات الغازية",
                       "Energy Drinks & Malt": "مشروبات الطاقة والشعير",
                       "Specialty Coffee": "القهوة المختصة",
@@ -1715,27 +1715,28 @@ jobs:
                       "Hair Care": "العناية بالشعر",
                       "Body & Shower": "العناية بالجسم والاستحمام|العناية بالجسم|الجسم والاستحمام",
                       "Deodorants": "مزيلات العرق",
-                      "Oral Care": "العناية بالفم",
-                      "Shaving Care": "العناية بالحلاقة",
-                      "Feminine Care": "العناية النسائية",
+                      "Oral Care": "العناية بالفم|العناية بالقم",
+                      "Shaving Care": "العناية بالحلاقة|أدوات الحلاقة",
+                      "Feminine Care": "العناية النسائية|المستلزمات النسائية|المستلزمات التسائية",
                       "Supplements": "المكملات|المكملات الغذائية",
                       "Self Medications": "أدوية العناية الذاتية|الأدوية الذاتية",
+                      "المستلزمات الطبية": "المستلزمات الطبية|المستلزمات الطب",
                       "First Aid": "الإسعافات الأولية",
                       "Medical Devices": "الأجهزة الطبية",
-                      "Family Care & Planning": "العناية بالأسرة وتنظيمها|رعاية الأسرة وتنظيمها",
+                      "Family Care & Planning": "العناية بالأسرة وتنظيمها|رعاية الأسرة وتنظيمها|العناية العائلية|العتاية العائلية",
                       "Sports & Nutrition": "الرياضة والتغذية",
                       "Elderly Care": "العناية بكبار السن|رعاية كبار السن",
                       "Pain Relief": "مسكنات الألم",
                       "Formula": "حليب الأطفال|الحليب الصناعي",
-                      "Baby Food": "أغذية الأطفال|طعام الأطفال",
+                      "Baby Food": "أغذية الأطفال|طعام الأطفال|أطعمة الأطفال",
                       "Diapers & Wipes": "الحفاضات والمناديل|الحفاظات والمناديل",
                       "Toiletries & Accessories": "مستلزمات العناية والإكسسوارات|أدوات العناية والإكسسوارات",
                       "Laundry": "الغسيل",
-                      "Cleaning": "التنظيف",
-                      "Tissues & Rolls": "المناديل واللفائف",
-                      "Disposables": "مستلزمات الاستخدام الواحد|المستلزمات أحادية الاستخدام",
+                      "Cleaning": "التنظيف|المنظفات",
+                      "Tissues & Rolls": "المناديل واللفائف|المناديل|المتاديل",
+                      "Disposables": "مستلزمات الاستخدام الواحد|المستلزمات أحادية الاستخدام|المنتجات الاستهلاكية",
                       "Kitchen Tools": "أدوات المطبخ",
-                      "Outdoor": "الأماكن الخارجية|المستلزمات الخارجية|الأنشطة الخارجية",
+                      "Outdoor": "الأماكن الخارجية|المستلزمات الخارجية|مستلزمات خارجية|الأنشطة الخارجية",
                       "Stationery": "القرطاسية",
                       "Pet Food": "طعام الحيوانات الأليفة|طعام الحيوانات",
                       "Pet Treat": "مكافآت الحيوانات الأليفة|مكافآت الحيوانات",
@@ -2809,14 +2810,16 @@ jobs:
                               tile.save(buf, format="PNG")
                               tile_bytes = buf.getvalue()
                               label = recognize(tile_bytes, psm)
+                              if clipped:
+                                  return x, category_for_tab(label), label, False
                               name = match_ribbon_label(label)
-                              if name or clipped or psm != "7":
+                              if name or psm != "7":
                                   return x, name, label, False
                               alternate = recognize(tile_bytes, "13")
                               name = match_ribbon_label(alternate)
                               if name:
                                   return x, name, alternate, False
-                              if (4 <= len(label) <= 55 and re.fullmatch(r"[\u0621-\u064a\s]+", label)
+                              if (4 <= len(label) <= 55 and " " in label and re.fullmatch(r"[\u0621-\u064a\s]+", label)
                                       and arabic_tab_key(label) == arabic_tab_key(alternate)):
                                   return x, label, label, True
                               return x, None, "", False
