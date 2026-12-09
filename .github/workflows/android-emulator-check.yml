@@ -19,6 +19,7 @@ on:
           - locale-probe
           - full-catalog
           - arabic-flower-check
+          - onboarding-steps
       send_full_alerts:
         description: "Send verified 70% or higher deals during the full scan"
         type: boolean
@@ -226,7 +227,7 @@ jobs:
               for (const row of JSON.parse(data)) {
                 const current = Math.round(Number(row.current) * 100);
                 const original = row.original ? Math.round(Number(row.original) * 100) : null;
-                if (typeof row.name !== "string" || !row.name.trim() || !Number.isSafeInteger(current) ||
+                if (row.first_order || typeof row.name !== "string" || !row.name.trim() || !Number.isSafeInteger(current) ||
                     current <= 0 || !Number.isInteger(row.percent) || row.percent < 70 || row.percent > 99) continue;
                 if (original !== null && (!Number.isSafeInteger(original) || original <= current ||
                     Math.abs((original - current) * 100 / original - row.percent) > 1)) continue;
@@ -239,7 +240,6 @@ jobs:
                   row.name,
                   "السعر الحالي: " + row.current + " ريال",
                   ...(row.original ? ["السعر السابق: " + row.original + " ريال"] : []),
-                  ...(row.first_order ? ["شرط العرض: للطلب الأول"] : []),
                   "الموقع: الرياض، حسب عنوان التوصيل في المحاكي",
                 ].join("\n");
                 try {
@@ -275,6 +275,7 @@ jobs:
           KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
           KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || (github.event_name == 'push' && github.event.head_commit.message == 'Verify the Arabic Keemart flower grid from Account language settings' && 'catalog-alerts') || ((github.event.head_commit.message == 'Start the timed full Keemart category scan' || github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || inputs.check_mode == 'full-catalog') && 'catalog-alerts') || (inputs.check_mode == 'arabic-flower-check' && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
           KEETA_SWIPE_PROBE: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify the Keemart top category strip' }}
+          KEETA_ONBOARDING_STEPS: ${{ inputs.check_mode == 'onboarding-steps' || (github.event_name == 'push' && github.event.head_commit.message == 'Capture Keeta onboarding and Arabic verification') }}
           KEETA_FLOWER_CHECK: ${{ (github.event_name == 'push' && github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader') || inputs.check_mode == 'arabic-flower-check' }}
           KEETA_SPEED_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Measure Keemart category navigation recovery' }}
           KEETA_FULL_SCAN: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' }}
@@ -580,11 +581,35 @@ jobs:
           mode = 'catalog-alerts' if flower_check else os.environ["KEETA_CHECK_MODE"]
           speed_check = os.environ["KEETA_SPEED_CHECK"] == "true"
           full_scan = speed_check or os.environ["KEETA_FULL_SCAN"] == "true"
-          if speed_check:
+          onboarding_steps = os.environ["KEETA_ONBOARDING_STEPS"] == "true"
+          if onboarding_steps:
+              mode = "locale-probe"
+          elif speed_check:
               mode = "catalog-alerts"
           full_alerts = os.environ["KEETA_FULL_ALERTS"] == "true"
           legal = re.compile(r"by continuing|i agree|i accept|بالمتابعة|أوافق|أقرّ", re.I)
           setup = re.compile(r"welcome|language|country|region|english|العربية|اللغة|البلد|الدولة|المنطقة|أهل", re.I)
+
+          onboarding_frames = []
+          onboarding_seen = set()
+
+          def capture_onboarding(stage, labels=()):
+              if not onboarding_steps or stage in onboarding_seen:
+                  return
+              try:
+                  png = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=5)
+                  if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+                      return
+                  directory = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-issues"
+                  directory.mkdir(mode=0o700, exist_ok=True)
+                  filename = f"onboarding-{len(onboarding_frames) + 1:02d}-{stage}.png"
+                  (directory / filename).write_bytes(png)
+                  onboarding_seen.add(stage)
+                  onboarding_frames.append({"stage": stage, "file": filename.removesuffix(".png") + ".encrypted.json",
+                                            "labels": list(labels)[:20]})
+                  print(f"- Onboarding image {len(onboarding_frames):02d}: {stage}", flush=True)
+              except (OSError, subprocess.SubprocessError):
+                  print(f"- Could not save the onboarding image for {stage}.", flush=True)
 
           def dismiss_keeta_notification_dialog(nodes):
               controls = [node for node in nodes if node.get("package") in permission_packages]
@@ -598,6 +623,7 @@ jobs:
                       continue
                   bounds = [int(value) for value in re.findall(r"\d+", node.get("bounds", ""))]
                   if len(bounds) == 4 and bounds[0] < bounds[2] and bounds[1] < bounds[3]:
+                      capture_onboarding("notification-permission")
                       result = subprocess.run(
                           ["adb", "shell", "input", "tap", str((bounds[0] + bounds[2]) // 2),
                            str((bounds[1] + bounds[3]) // 2)], timeout=5, capture_output=True,
@@ -657,6 +683,23 @@ jobs:
                   bounds = [int(number) for number in re.findall(r"\d+", node.get("bounds", ""))]
                   if len(bounds) == 4 and bounds[0] < bounds[2] and bounds[1] < bounds[3]:
                       x1, y1, x2, y2 = bounds
+                      stage = {
+                          "approved Keeta privacy acknowledgement": "welcome",
+                          "virtual location permission": "location-permission",
+                          "Saudi Arabia": "country-before-selection",
+                          "approved Saudi Arabia delivery region": "confirm-saudi-arabia",
+                          "Saudi Arabia confirmation retry": "confirm-saudi-arabia-again",
+                          "zoom delivery map": "map-before-zoom",
+                          "confirm delivery map location": "map-confirm-location",
+                          "confirm address popup": "address-popup",
+                          "confirm address popup after current location": "address-confirm-retry",
+                          "Keeta account tab": "home-before-account",
+                          "Keeta Language": "account-language-setting",
+                          "Keeta Arabic": "choose-arabic",
+                          "Yes to changing Keeta language": "confirm-language-change",
+                      }.get(action)
+                      if onboarding_steps and stage:
+                          capture_onboarding(stage, (caption(node),))
                       subprocess.run(["adb", "shell", "input", "tap", str((x1 + x2) // 2),
                                       str((y1 + y2) // 2)], timeout=8, check=True)
                       used.add(action)
@@ -689,43 +732,39 @@ jobs:
                   print(f"- Android could not reopen Keeta during {stage}.", flush=True)
                   return False
 
-          def complete_keeta_address(nodes, used):
+          def address_selector_is_visible(nodes):
               labels = " ".join(map(caption, nodes))
-              in_selector = "homepage address selector popup" in labels.lower()
-              in_map = bool(re.search(r"google map|خرائط جوجل", labels, re.I))
-              if not in_selector and not in_map:
-                  return False
-              if re.search(r"العليا|الرياض|\briyadh\b|\bal olaya\b", labels, re.I):
-                  if tap(nodes, r"confirm (?:address|location)|تأكيد (?:العنوان|الموقع)", used,
-                         "confirm visible Riyadh address", pause=5):
-                      return True
+              return "homepage address selector popup" in labels.lower() or bool(
+                  re.search(r"confirm address|تأكيد العنوان", labels, re.I) and
+                  re.search(r"use current location|delivery address|new address|استخدم الموقع الحالي|عنوان التوصيل", labels, re.I)
+              )
+
+          def complete_keeta_address(nodes, used):
+              nodes = [node for node in nodes if node.get("package") == app]
+              labels = " ".join(map(caption, nodes))
+              in_selector = address_selector_is_visible(nodes)
+              in_map = bool(re.search(r"google map|خرائط جوجل|map marker|علامة الخريطة", labels, re.I))
               if in_selector:
+                  confirm = r"confirm address|تأكيد العنوان"
+                  if tap(nodes, confirm, used, "confirm address popup", pause=5):
+                      return True
                   if tap(nodes, r"use (?:my )?current location|استخدم الموقع الحالي|استخدم موقعي الحالي|استخدم موقعي",
-                         used, "resolve Riyadh from current location", pause=7):
+                         used, "resolve Riyadh from current location", pause=5):
                       return True
-                  if tap(nodes, r"new address|add (?:new |an )?address|عنوان جديد|إضافة عنوان(?: جديد)?", used,
-                         "open address selection map", pause=6):
+                  if "resolve Riyadh from current location" in used:
+                      return tap(nodes, confirm, used, "confirm address popup after current location", pause=5)
+                  return False
+              if in_map:
+                  capture_onboarding("delivery-map", visible_labels_for_capture(nodes))
+                  if tap(nodes, r"zoom in|zoom|تكبير(?: الخريطة)?", used, "zoom delivery map", pause=2):
                       return True
-                  if "dismiss address selector" not in used:
-                      used.add("dismiss address selector")
-                      subprocess.run(["adb", "shell", "input", "keyevent", "KEYCODE_BACK"], timeout=8, check=True)
-                      time.sleep(4)
-                      print("- Dismissed the address selector to reach account settings.", flush=True)
-                      return True
-              if not in_selector and tap(nodes, r"enter an address|search(?: for (?:a place|an address))?|أدخل عنوانًا|ابحث عن عنوان",
-                                         used, "search the map for the Riyadh test location", pause=2):
-                  subprocess.run(["adb", "shell", "input", "text", "Al%sOlaya%sRiyadh"], timeout=8, check=True)
-                  time.sleep(5)
-                  return True
-              if "search the map for the Riyadh test location" in used:
-                  matches = [node for node in nodes if re.search(r"العليا|\bal\s+olaya\b", caption(node), re.I)
-                             and not re.fullmatch(r"Al Olaya Riyadh", caption(node), re.I)]
-                  if tap(matches, r".+", used, "select the Al Olaya map suggestion", pause=6):
-                      return True
-              if not in_selector and "skip map for account settings" not in used:
-                  if tap(nodes, r"skip|تخطي|تخطّ", used, "skip map for account settings", pause=5):
-                      return True
+                  return tap(nodes, r"confirm(?: delivery)? location|use this location|deliver here|"
+                                    r"تأكيد الموقع|استخدم هذا الموقع|التوصيل هنا",
+                             used, "confirm delivery map location", pause=6)
               return False
+
+          def visible_labels_for_capture(nodes):
+              return list(dict.fromkeys(value for node in nodes if (value := caption(node))))
 
           def set_keeta_arabic(initial_nodes=None):
               print("\n### Keeta in-app language", flush=True)
@@ -736,6 +775,7 @@ jobs:
                           else [node for node in snapshot() if node.get("package") == app])
               labels = [caption(node) for node in app_only]
               if sum(bool(re.fullmatch(ui_arabic, label)) for label in dict.fromkeys(labels)) >= 2:
+                  capture_onboarding("arabic-interface-verified", labels)
                   print("- Confirmed Arabic Keeta interface: " + " | ".join(label for label in labels if label)[:500], flush=True)
                   return True
 
@@ -754,11 +794,13 @@ jobs:
                       opened = True
                       print("- Opened Account using the English home navigation position.", flush=True)
               if not opened:
+                  capture_onboarding("account-entry-blocked", labels)
                   print("- Keeta Account was not available on this screen: "
                         + " | ".join(label for label in labels if label)[:600], flush=True)
                   return False
 
               app_only = [node for node in snapshot() if node.get("package") == app]
+              capture_onboarding("account-screen", visible_labels_for_capture(app_only))
               account_text = " | ".join(dict.fromkeys(caption(node) for node in app_only if caption(node)))
               print("- Keeta Account screen: " + account_text[:600], flush=True)
               if not any(re.fullmatch(language_control, caption(node), re.I) for node in app_only):
@@ -773,6 +815,7 @@ jobs:
                   print("- Keeta Language control was not visible.", flush=True)
                   return False
               language_nodes = [node for node in snapshot() if node.get("package") == app]
+              capture_onboarding("language-options", visible_labels_for_capture(language_nodes))
               languages = " | ".join(dict.fromkeys(caption(node) for node in language_nodes if caption(node)))
               print("- Keeta Language screen: " + languages[:450], flush=True)
               if not tap(language_nodes, r"arabic|العربية|العربيّة|arabic\s*العربية|العربية\s*arabic",
@@ -786,6 +829,7 @@ jobs:
                   if tap(current, r"yes|نعم", language_actions, "Yes to changing Keeta language", pause=5):
                       continue
                   if sum(bool(re.fullmatch(ui_arabic, label)) for label in visible) >= 2:
+                      capture_onboarding("arabic-interface-verified", visible)
                       print("- Confirmed Arabic Keeta interface: " + " | ".join(visible)[:600], flush=True)
                       return True
                   if attempt >= 2 and not visible and not relaunched and "Yes to changing Keeta language" in language_actions:
@@ -804,6 +848,7 @@ jobs:
               return False
 
           actions = set()
+          capture_onboarding("app-first-screen")
           probe_arabic = False
           nodes = []
           refresh_rounds = 0
@@ -825,7 +870,7 @@ jobs:
               print(f"- Screen {page + 1}: " + " | ".join(label[:200] for label in labels[:22]), flush=True)
               if not labels and mode == "catalog-benchmark" and "confirm test location" in actions:
                   break
-              if (not labels and empty_rounds == 4 and mode == "catalog-alerts"
+              if (not labels and empty_rounds == 4 and mode in {"catalog-alerts", "locale-probe"}
                       and "approved Saudi Arabia delivery region" in actions
                       and "reopened Keeta after country setup" not in actions):
                   actions.add("reopened Keeta after country setup")
@@ -878,12 +923,24 @@ jobs:
                       (pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-prices-shown").touch()
                       print("- Keemart visible prices: " + " | ".join(prices[:10]))
                       break
+              if address_selector_is_visible(nodes) or re.search(r"google map|خرائط جوجل|map marker", screen, re.I):
+                  if complete_keeta_address(nodes, actions):
+                      continue
+                  if onboarding_steps:
+                      capture_onboarding("address-control-blocked", labels)
               if mode in {"locale-probe", "catalog-alerts"} and (
                   any(re.fullmatch(r"account|my account|الحساب|حسابي", label, re.I) for label in labels)
                   or re.search(r"homepage address bar|homepage header searchbar|search for stores or items", screen, re.I)
               ):
+                  capture_onboarding("home-after-address", labels)
                   probe_arabic = set_keeta_arabic(nodes)
-                  break
+                  if probe_arabic or not onboarding_steps:
+                      break
+                  if "retried onboarding account language" in actions:
+                      break
+                  actions.add("retried onboarding account language")
+                  time.sleep(3)
+                  continue
               if tap(nodes, r"keemart|كيمارت|كي مارت", actions, "Keemart"):
                   continue
               home_screen = re.search(r"homepage address bar|homepage header searchbar|search for stores or items", screen, re.I)
@@ -986,6 +1043,12 @@ jobs:
                              for node in current):
                           probe_arabic = set_keeta_arabic(current)
                           break
+              if onboarding_steps:
+                  final_nodes = [node for node in snapshot() if node.get("package") == app]
+                  capture_onboarding("arabic-final" if probe_arabic else "blocked-final", visible_labels_for_capture(final_nodes))
+                  report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-onboarding-steps.json"
+                  report.write_text(json.dumps({"arabic_verified": probe_arabic, "steps": onboarding_frames},
+                                               ensure_ascii=False, indent=2), encoding="utf-8")
               print(f"- Verified Arabic interface in dedicated Keeta language probe: {probe_arabic}", flush=True)
               raise SystemExit(0)
 
@@ -1160,6 +1223,8 @@ jobs:
               return labels
 
           def storefront_is_visible(current):
+              if address_selector_is_visible(current):
+                  return False
               labels = visible_labels(current)
               storefront_text = " ".join(labels)
               if any(re.fullmatch(r"GO|بحث|اذهب|انطلق|تسوق الآن|متابعة", label, re.I) for label in labels):
@@ -1171,6 +1236,7 @@ jobs:
 
           def open_storefront(current, sizes):
               storefront = []
+              address_controls = set()
               for entry_attempt in range(1, 4):
                   if product_is_visible(current) and sizes:
                       width, height = map(int, sizes[-1])
@@ -1181,6 +1247,8 @@ jobs:
                           try_android_input("tap", str(width * close_x // 320), str(height * 48 // 640))
                           time.sleep(3)
                       storefront = keeta_ui()
+                      while address_selector_is_visible(storefront) and complete_keeta_address(storefront, address_controls):
+                          storefront = keeta_ui()
                       if storefront_is_visible(storefront):
                           break
                       if product_is_visible(storefront):
@@ -1205,7 +1273,26 @@ jobs:
                       current = wait_for_shared_item(snapshot())
               return storefront
 
+          def foreground_is_keeta():
+              try:
+                  state = subprocess.check_output(["adb", "shell", "dumpsys", "activity", "activities"],
+                                                  text=True, timeout=4, stderr=subprocess.DEVNULL)
+              except subprocess.SubprocessError:
+                  return None
+              resumed = [line for line in state.splitlines()
+                         if re.search(r"\b(?:topResumedActivity|mResumedActivity)\s*[:=]", line)]
+              return any(app in line for line in resumed) if resumed else None
+
           def recover_storefront(sizes):
+              if foreground_is_keeta() is False:
+                  record_issue("keeta-not-in-foreground")
+                  print("- Returned to Keeta before searching for categories.", flush=True)
+                  try:
+                      subprocess.run(["adb", "shell", "monkey", "-p", app, "-c", "android.intent.category.LAUNCHER", "1"],
+                                     capture_output=True, timeout=12, check=True)
+                      time.sleep(3)
+                  except subprocess.SubprocessError:
+                      print("- Could not bring Keeta to the foreground.", flush=True)
               controls_used = set()
               nodes = keeta_ui(compressed_only=True, dump_timeout=6)
               if storefront_is_visible(nodes):
@@ -1674,7 +1761,7 @@ jobs:
                                   continue
                               item = (names[0], *pair, percent, any(first_order_pattern.search(label) for label in cluster))
                               category_seen.add(item)
-                              if 70 <= percent <= 99:
+                              if 70 <= percent <= 99 and not item[4]:
                                   page_candidates.add(item)
                               paired = True
                               break
@@ -2075,6 +2162,9 @@ jobs:
                           coverage["categories"][category] = {"status": "seeking", "attempt": 2 if retry else 1}
                           save_progress()
                       entered_from_strip = False
+                      if full_scan and foreground_is_keeta() is False:
+                          storefront_lost = True
+                          last_grid = None
                       if full_scan and storefront_lost:
                           if failed_recoveries == 2:
                               try:
@@ -2101,7 +2191,7 @@ jobs:
                           if not entered_from_strip:
                               current_storefront = []
                               for _ in range(2):
-                                  if not try_android_input("keyevent", "KEYCODE_BACK"):
+                                  if foreground_is_keeta() is not True or not try_android_input("keyevent", "KEYCODE_BACK"):
                                       break
                                   time.sleep(1.2)
                                   current_storefront = keeta_ui(compressed_only=True, dump_timeout=6)
@@ -2120,6 +2210,16 @@ jobs:
                               last_grid = None
                       if category != "Storefront offers" and not entered_from_strip:
                           nodes = keeta_ui(compressed_only=full_scan, dump_timeout=7 if full_scan else 16)
+                          if full_scan and address_selector_is_visible(nodes):
+                              overlay_actions = set()
+                              while complete_keeta_address(nodes, overlay_actions):
+                                  nodes = keeta_ui(compressed_only=True, dump_timeout=7)
+                              if address_selector_is_visible(nodes):
+                                  record_issue("address-popup-blocked", category)
+                                  coverage["categories"][category].update(status="storefront_recovery_failed")
+                                  save_progress()
+                                  storefront_lost = True
+                                  continue
                           choice = []
                           hunt_stop = min(deadline, time.monotonic() + 42) if full_scan else deadline
                           duplicate_views = 0
@@ -2146,7 +2246,10 @@ jobs:
                                       break
                                   time.sleep(1.5)
                                   nodes = keeta_ui(compressed_only=full_scan, dump_timeout=6 if full_scan else 16)
-                              if choice:
+                                  if full_scan and not nodes and foreground_is_keeta() is False:
+                                      storefront_lost = True
+                                      break
+                              if choice or storefront_lost:
                                   break
                           if not choice:
                               record_issue("category-not-found", category)
@@ -2173,11 +2276,10 @@ jobs:
                               if full_scan:
                                   last_grid = category_for_tab(selected_category_tab(), tolerate_ocr=True)
                                   if last_grid is None:
-                                      try_android_input("keyevent", "KEYCODE_BACK")
-                                      time.sleep(1.2)
-                                      if not storefront_is_visible(keeta_ui(compressed_only=True, dump_timeout=6)):
-                                          # A fallback tap can land on a non-category screen. Recover before the next seek.
-                                          last_grid = category
+                                      visible = keeta_ui(compressed_only=True, dump_timeout=6)
+                                      if address_selector_is_visible(visible):
+                                          complete_keeta_address(visible, set())
+                                      storefront_lost = not storefront_is_visible(keeta_ui(compressed_only=True, dump_timeout=6))
                               else:
                                   try_android_input("keyevent", "KEYCODE_BACK")
                                   time.sleep(2)
@@ -2237,12 +2339,12 @@ jobs:
                               if full_alerts and high_discount_hint:
                                   high_discount_views += 1
                                   observed, eligible, skipped = verify_cards(keeta_ui(compressed_only=True, dump_timeout=6))
-                                  visual_offers = read_colored_card_offers(capture)
+                                  visual_offers = {item for item in read_colored_card_offers(capture) if not item[4]}
                                   if visual_offers:
                                       eligible.update(visual_offers)
                                       print(f"- Verified {len(visual_offers)} discounts and prices on visual product cards.", flush=True)
                                   if not eligible:
-                                      eligible = confirm_visible_ocr_offers(capture)
+                                      eligible = {item for item in confirm_visible_ocr_offers(capture) if not item[4]}
                                   if not eligible:
                                       record_issue("unconfirmed-discount", category, capture)
                                   listing_names.update(observed)
@@ -2579,6 +2681,15 @@ jobs:
             console.log("Verified Telegram alerts delivered:", status.sent);
             if (status.failed) process.exitCode = 1;
           ' "$RUNNER_TEMP/keeta-alert-status.json"
+
+      - name: Save onboarding step list
+        if: ${{ always() && (inputs.check_mode == 'onboarding-steps' || github.event.head_commit.message == 'Capture Keeta onboarding and Arabic verification') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: keeta-onboarding-steps
+          path: ${{ runner.temp }}/keeta-onboarding-steps.json
+          if-no-files-found: warn
+          retention-days: 2
 
       - name: Save horizontal category strip proof
         if: ${{ always() && github.event.head_commit.message == 'Verify the Keemart top category strip' }}
