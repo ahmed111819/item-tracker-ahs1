@@ -2696,7 +2696,8 @@ jobs:
                           coverage["tabs_not_opened"] = [target for target in targets if target not in opened_tabs]
                           coverage["status"] = "all_tabs_opened" if len(opened_tabs) == len(targets) else "partial_navigation"
                           print(f"- Navigation verification: {len(opened_tabs)}/{len(targets)} category tabs opened.", flush=True)
-                      print(f"- Coverage: {coverage['categories_with_card_reads']}/{len(targets)} categories with card reads.", flush=True)
+                      if not navigation_check:
+                          print(f"- Coverage: {coverage['categories_with_card_reads']}/{len(targets)} categories with card reads.", flush=True)
                       save_progress()
                   print(f"- Benchmark price pairs verified: {len(listing_names)}", flush=True)
                   print(f"- Benchmark category cards with OCR price text: {ocr_card_count}", flush=True)
