@@ -278,8 +278,9 @@ jobs:
           KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || (github.event_name == 'push' && github.event.head_commit.message == 'Verify the Arabic Keemart flower grid from Account language settings' && 'catalog-alerts') || ((github.event.head_commit.message == 'Start the timed full Keemart category scan' || github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || inputs.check_mode == 'full-catalog') && 'catalog-alerts') || (inputs.check_mode == 'arabic-flower-check' && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
           KEETA_SWIPE_PROBE: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify the Keemart top category strip' }}
           KEETA_TAB_THEME_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' }}
-          KEETA_SEQUENTIAL_RIBBON_CHECK: ${{ inputs.check_mode == 'sequential-ribbon-check' || (github.event_name == 'push' && contains(fromJSON('["Test sequential Keemart ribbon browsing","Verify Keemart mobile accessories tab"]'), github.event.head_commit.message)) }}
+          KEETA_SEQUENTIAL_RIBBON_CHECK: ${{ inputs.check_mode == 'sequential-ribbon-check' || (github.event_name == 'push' && contains(fromJSON('["Test sequential Keemart ribbon browsing","Verify Keemart mobile accessories tab","Capture the complete Keemart category strip"]'), github.event.head_commit.message)) }}
           KEETA_RIBBON_MOBILE_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify Keemart mobile accessories tab' }}
+          KEETA_RIBBON_INVENTORY_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Capture the complete Keemart category strip' }}
           KEETA_NAVIGATION_CHECK: ${{ inputs.check_mode == 'category-navigation-check' || (github.event_name == 'push' && github.event.head_commit.message == 'Verify all Keemart category tabs without OCR') }}
           KEETA_ONBOARDING_STEPS: ${{ inputs.check_mode == 'onboarding-steps' || (github.event_name == 'push' && github.event.head_commit.message == 'Capture Keeta onboarding and Arabic verification') }}
           KEETA_FLOWER_CHECK: ${{ (github.event_name == 'push' && github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader') || inputs.check_mode == 'arabic-flower-check' }}
@@ -605,6 +606,7 @@ jobs:
           full_scan = speed_check or navigation_check or os.environ["KEETA_FULL_SCAN"] == "true"
           sequential_ribbon_check = os.environ["KEETA_SEQUENTIAL_RIBBON_CHECK"] == "true"
           ribbon_mobile_check = os.environ.get("KEETA_RIBBON_MOBILE_CHECK") == "true"
+          ribbon_inventory_check = os.environ.get("KEETA_RIBBON_INVENTORY_CHECK") == "true"
           onboarding_steps = os.environ["KEETA_ONBOARDING_STEPS"] == "true"
           if onboarding_steps:
               mode = "locale-probe"
@@ -2991,6 +2993,46 @@ jobs:
                           coverage["status"] = "first_fruits_tile_not_verified"
                           coverage["categories"][category] = {"status": coverage["status"], "products_visible": False}
                           record_issue("ribbon-first-fruits-tile-failed", category)
+                      elif ribbon_inventory_check:
+                          coverage["mode"] = "ribbon_inventory"
+                          coverage["status"] = "ribbon_inventory_incomplete"
+                          previous_strip = None
+                          still_frames = 0
+                          for frame in range(200):
+                              if time.monotonic() >= trial_stop:
+                                  break
+                              capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=6)
+                              if address_button_tile(capture) is not None:
+                                  nodes = keeta_ui(compressed_only=True, dump_timeout=5)
+                                  blocked, tapped = confirm_address_prompt(nodes, set(), capture=capture)
+                                  if blocked:
+                                      if tapped:
+                                          continue
+                                      break
+                              with Image.open(io.BytesIO(capture)) as screen:
+                                  w, h = screen.size
+                                  strip = screen.convert("RGB").crop((0, h * 83 // 640, w, h * 126 // 640))
+                              if not arabic_ribbon_segments(strip):
+                                  record_issue("ribbon-inventory-interrupted", capture=capture)
+                                  break
+                              signature = strip.tobytes()
+                              if signature == previous_strip:
+                                  still_frames += 1
+                                  if still_frames == 2:
+                                      coverage["status"] = "ribbon_inventory_end"
+                                      coverage["ribbon_end_verified"] = True
+                                      break
+                              else:
+                                  previous_strip = signature
+                                  still_frames = 0
+                                  output = io.BytesIO()
+                                  strip.save(output, format="PNG")
+                                  record_issue("ribbon-inventory-strip", f"frame-{frame:03d}", output.getvalue())
+                              y = h * 104 // 640
+                              if not try_android_input("swipe", str(w * 33 // 100), str(y),
+                                                       str(w * 55 // 100), str(y), "460"):
+                                  break
+                              time.sleep(0.45)
                       elif ribbon_mobile_check:
                           target = "Mobile & Computer Accessories"
                           opened, state = next_tab(category, target=target)
@@ -3957,7 +3999,7 @@ jobs:
           retention-days: 2
 
       - name: Save full catalog timing and coverage
-        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check' || github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' || github.event.head_commit.message == 'Test sequential Keemart ribbon browsing' || github.event.head_commit.message == 'Verify Keemart mobile accessories tab' || inputs.check_mode == 'sequential-ribbon-check') }}
+        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check' || github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' || github.event.head_commit.message == 'Test sequential Keemart ribbon browsing' || github.event.head_commit.message == 'Verify Keemart mobile accessories tab' || github.event.head_commit.message == 'Capture the complete Keemart category strip' || inputs.check_mode == 'sequential-ribbon-check') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: keeta-full-scan
