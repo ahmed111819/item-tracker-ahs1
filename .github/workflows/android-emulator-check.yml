@@ -1337,7 +1337,7 @@ jobs:
                   link_nodes = snapshot()
               link_nodes = wait_for_shared_item(link_nodes)
           strict_arabic = full_scan or flower_check or sequential_ribbon_check
-          if strict_arabic and not arabic_selected and not category_swipe_probe and not speed_check:
+          if strict_arabic and not arabic_selected and not category_swipe_probe and not speed_check and not ten_category_pilot:
               # The first shared view can load while the home screen is still finishing address setup.
               print("- Returning to Keeta home to finish the delivery address and select Arabic before scanning.", flush=True)
               language_recovery = set()
@@ -1552,6 +1552,45 @@ jobs:
                       phrases.add("navigation")
               return len(phrases) >= 2
 
+          def try_pilot_arabic_from_home():
+              address_taps = set()
+              home_controls = r"account|my account|الحساب|حسابي|homepage address bar|homepage header searchbar"
+              language_options = r"language|arabic|english|اللغة|العربية|الإنجليزية"
+              for _ in range(7):
+                  nodes = keeta_ui(compressed_only=True, dump_timeout=6)
+                  if complete_keeta_address(nodes, address_taps):
+                      continue
+                  if any(re.fullmatch(home_controls, caption(node), re.I) for node in nodes):
+                      return set_keeta_arabic(nodes)
+                  if storefront_is_visible(nodes) or product_is_visible(nodes) or any(
+                      re.fullmatch(language_options, caption(node), re.I) for node in nodes
+                  ):
+                      try_android_input("keyevent", "KEYCODE_BACK")
+                  time.sleep(2)
+              return False
+
+          def prepare_pilot_language(storefront, sizes):
+              if storefront_has_arabic_ui(storefront):
+                  return storefront
+              for attempt in range(1, 5):
+                  if attempt == 4:
+                      print("- Arabic attempt 4/4: closing Keeta and opening the Keemart share link.", flush=True)
+                      try:
+                          subprocess.run(["adb", "shell", "am", "force-stop", app], timeout=8, check=True)
+                      except subprocess.SubprocessError:
+                          print("- Keeta could not close before the last Arabic attempt.", flush=True)
+                      storefront = open_storefront([], sizes)
+                      if storefront_has_arabic_ui(storefront):
+                          return storefront
+                  else:
+                      print(f"- Arabic attempt {attempt}/4: opening Account and Language in Keeta.", flush=True)
+                  if try_pilot_arabic_from_home():
+                      settle_address_after_language()
+                      storefront = open_storefront([], sizes)
+                      if storefront_has_arabic_ui(storefront):
+                          return storefront
+              return open_storefront([], sizes)
+
           display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
           sizes = re.findall(r"(\d+)x(\d+)", display)
           if check_onboarding_catalog:
@@ -1601,7 +1640,10 @@ jobs:
               arabic_catalog = any(re.search(r"توصيل|تسوق|العروض", label) for label in visible_labels(storefront))
               if sequential_ribbon_check:
                   arabic_catalog = storefront_has_arabic_ui(storefront)
-                  if not arabic_catalog:
+                  if ten_category_pilot and not arabic_catalog:
+                      storefront = prepare_pilot_language(storefront, sizes)
+                      arabic_catalog = storefront_has_arabic_ui(storefront)
+                  elif not arabic_catalog:
                       print("- Retrying the in-app Arabic setting before visiting any category.", flush=True)
                       localized_storefront = retry_arabic_ribbon_storefront(sizes)
                       if localized_storefront:
