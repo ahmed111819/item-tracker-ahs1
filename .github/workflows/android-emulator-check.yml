@@ -2493,6 +2493,34 @@ jobs:
                                   if label not in coverage["unmapped_ribbon_names"]:
                                       coverage["unmapped_ribbon_names"].append(label)
 
+                      def fruit_loading_screen(png):
+                          try:
+                              with Image.open(io.BytesIO(png)) as original:
+                                  w, h = original.size
+                                  crop = original.convert("RGB").crop((w//20, h*132//640, w-w//20, h*575//640))
+                                  reduced = crop.resize((72, 90))
+                                  pixels = list(reduced.getdata())
+                              pale = sum(min(pixel) >= 224 and max(pixel)-min(pixel) <= 20 for pixel in pixels)
+                              shaded = sum(225 <= min(pixel) <= 247 and max(pixel)-min(pixel) <= 20 for pixel in pixels)
+                              return pale >= len(pixels)*0.96 and shaded >= len(pixels)*0.20
+                          except OSError:
+                              return False
+
+                      def verify_first_tile_after_loading(category):
+                          if category_grid_is_visible(category, wait_for_load=True):
+                              return True
+                          wait_until = min(trial_stop, time.monotonic()+45)
+                          while time.monotonic() < wait_until:
+                              try:
+                                  capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=5)
+                              except subprocess.SubprocessError:
+                                  return False
+                              if not fruit_loading_screen(capture):
+                                  return category_grid_is_visible(category, wait_for_load=True)
+                              print("- First category is still loading; waiting for the product grid.", flush=True)
+                              time.sleep(5)
+                          return False
+
                       def open_first_tile(nodes):
                           address_taps = set()
                           repeated = 0
@@ -2511,7 +2539,7 @@ jobs:
                               root = "Fruits & Flowers"
                               tile = next((node for node in nodes if safe_storefront_category_link(node, root)), None)
                               if tile is not None and tap([tile], re.escape(caption(tile)), set(), "open Fruits & Flowers tile", pause=2):
-                                  return category_grid_is_visible(root, wait_for_load=True)
+                                  return verify_first_tile_after_loading(root)
                               labels = visible_labels(nodes)
                               repeated = repeated + 1 if labels == previous else 0
                               if repeated >= 2:
@@ -2665,7 +2693,12 @@ jobs:
 
                       category = "Fruits & Flowers"
                       attempted.append(category)
-                      if not open_first_tile(storefront_nodes):
+                      opened_initial_tile = open_first_tile(storefront_nodes)
+                      if not opened_initial_tile and time.monotonic() < trial_stop:
+                          record_issue("ribbon-first-fruits-tile-retrying", category)
+                          print("- Returning through the Keemart link and retrying the same Fruits & Flowers tile once.", flush=True)
+                          opened_initial_tile = open_first_tile(open_storefront([], sizes))
+                      if not opened_initial_tile:
                           coverage["status"] = "first_fruits_tile_not_verified"
                           coverage["categories"][category] = {"status": coverage["status"], "products_visible": False}
                           record_issue("ribbon-first-fruits-tile-failed", category)
