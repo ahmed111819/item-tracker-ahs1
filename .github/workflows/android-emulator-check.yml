@@ -558,6 +558,13 @@ jobs:
             return 1
           }
 
+          if [[ "$KEETA_SEQUENTIAL_RIBBON_CHECK" == true ]]; then
+            if adb shell cmd locale set-app-locales "$app" --user 0 --locales ar-SA; then
+              echo "- Prepared the Arabic Android locale before opening Keeta." | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- Android locale setup was unavailable; the in-app language step will still be used."
+            fi
+          fi
           launch_keeta
           if [[ "$KEETA_CHECK_MODE" == catalog-alerts ]]; then
             adb shell cmd locale set-app-locales "$app" --user 0 --locales ar-SA
@@ -1484,6 +1491,35 @@ jobs:
                       return nodes
               return open_storefront(nodes, sizes)
 
+          def retry_arabic_ribbon_storefront(sizes):
+              try:
+                  subprocess.run(["adb", "shell", "am", "force-stop", app], timeout=8, check=True, capture_output=True)
+                  subprocess.run(["adb", "shell", "monkey", "-p", app, "-c", "android.intent.category.LAUNCHER", "1"],
+                                 timeout=15, check=True, capture_output=True)
+              except subprocess.SubprocessError:
+                  return []
+              used = set()
+              for attempt in range(6):
+                  time.sleep(2.5)
+                  nodes = keeta_ui(compressed_only=True, dump_timeout=7)
+                  if address_selector_is_visible(nodes):
+                      complete_keeta_address(nodes, used)
+                      continue
+                  if not any(re.fullmatch(r"account|my account|الحساب|حسابي|homepage address bar|homepage header searchbar",
+                                         caption(node), re.I) for node in nodes):
+                      continue
+                  if set_keeta_arabic(nodes):
+                      settle_address_after_language()
+                      return open_storefront([], sizes)
+                  break
+              return []
+
+          def storefront_has_arabic_ui(nodes):
+              markers = (r"توصيل|يوصلك|دقيقة", r"اكتشف المزيد|تسوق|العروض|الكل|موقع")
+              labels = visible_labels(nodes)
+              return storefront_is_visible(nodes) and all(any(re.search(pattern, label) for label in labels)
+                                                          for pattern in markers)
+
           display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
           sizes = re.findall(r"(\d+)x(\d+)", display)
           if check_onboarding_catalog:
@@ -1531,12 +1567,20 @@ jobs:
               storefront = open_storefront(link_nodes, sizes)
               print(f"- Timing: share link to storefront took {time.monotonic() - shared_started:.1f}s", flush=True)
               arabic_catalog = any(re.search(r"توصيل|تسوق|العروض", label) for label in visible_labels(storefront))
+              if sequential_ribbon_check:
+                  arabic_catalog = storefront_has_arabic_ui(storefront)
+                  if not arabic_catalog:
+                      print("- Retrying the in-app Arabic setting before visiting any category.", flush=True)
+                      localized_storefront = retry_arabic_ribbon_storefront(sizes)
+                      if localized_storefront:
+                          storefront = localized_storefront
+                      arabic_catalog = storefront_has_arabic_ui(storefront)
               print(f"- Keemart storefront Arabic verified before reading categories: {arabic_catalog}", flush=True)
               if full_scan and not arabic_catalog:
                   record_issue("arabic-unavailable")
                   print("- Arabic was unavailable. Continuing the full catalog scan in English.", flush=True)
               if sizes and storefront_is_visible(storefront) and (
-                  arabic_catalog or not strict_arabic or category_swipe_probe or full_scan or sequential_ribbon_check
+                  arabic_catalog or not strict_arabic or category_swipe_probe or full_scan
               ):
                   storefront_labels = visible_labels(storefront)
                   print("- Confirmed Keemart storefront: " + " | ".join(storefront_labels[:18]), flush=True)
@@ -3490,7 +3534,11 @@ jobs:
                       publish_verified_alerts()
                       print(f"- Offers verified on product cards with discounts of 70% or more: {len(verified_alerts)}", flush=True)
               else:
-                  record_issue("storefront-not-reached")
+                  if sequential_ribbon_check and not arabic_catalog:
+                      record_issue("ribbon-storefront-not-arabic")
+                      print("- Stopped the ribbon test before opening categories because Keemart Arabic could not be verified.", flush=True)
+                  else:
+                      record_issue("storefront-not-reached")
                   summarize("Benchmark blocked before opening the storefront", storefront or link_nodes)
                   if full_scan or flower_check or sequential_ribbon_check:
                       report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-full-scan.json"
