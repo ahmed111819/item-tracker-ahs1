@@ -1769,6 +1769,7 @@ jobs:
                               green_ink = green >= 145 and green - red >= 70 and green - blue >= 55
                               pink_ink = red >= 224 and 170 <= green <= 236 and red - green >= 18 and blue - green >= 12
                               blue_ink = blue >= 182 and blue - red >= 65 and blue - green >= 42
+                              pale_green_ink = green >= 240 and 214 <= red <= 246 and green - red >= 13 and green - blue >= 32
                               accent = False
                               if x < width and max(red, green, blue) - min(red, green, blue) >= 35:
                                   above = image.getpixel((x, max(0, y - max(3, height * 4 // 640))))
@@ -1777,7 +1778,7 @@ jobs:
                                       sum(abs(a-b) for a, b in zip((red, green, blue), neighbor))
                                       for neighbor in (above, below)
                                   ) >= 85
-                              if green_ink or pink_ink or blue_ink or accent:
+                              if green_ink or pink_ink or blue_ink or pale_green_ink or accent:
                                   if start is None:
                                       start = x
                               elif start is not None:
