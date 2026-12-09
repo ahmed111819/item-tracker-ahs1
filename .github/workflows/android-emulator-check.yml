@@ -239,6 +239,7 @@ jobs:
                   row.name,
                   "السعر الحالي: " + row.current + " ريال",
                   ...(row.original ? ["السعر السابق: " + row.original + " ريال"] : []),
+                  ...(row.first_order ? ["شرط العرض: للطلب الأول"] : []),
                   "الموقع: الرياض، حسب عنوان التوصيل في المحاكي",
                 ].join("\n");
                 try {
@@ -585,7 +586,28 @@ jobs:
           legal = re.compile(r"by continuing|i agree|i accept|بالمتابعة|أوافق|أقرّ", re.I)
           setup = re.compile(r"welcome|language|country|region|english|العربية|اللغة|البلد|الدولة|المنطقة|أهل", re.I)
 
-          def snapshot(compressed_only=False, dump_timeout=16):
+          def dismiss_keeta_notification_dialog(nodes):
+              controls = [node for node in nodes if node.get("package") in permission_packages]
+              labels = " ".join(node.get("text", "") for node in controls)
+              if not re.search(r"keeta|كيتا", labels, re.I) or not re.search(
+                  r"send you notifications|إرسال الإشعارات|إرسال إشعارات", labels, re.I
+              ):
+                  return False
+              for node in controls:
+                  if not re.fullmatch(r"allow|سماح|السماح", node.get("text", "").strip(), re.I):
+                      continue
+                  bounds = [int(value) for value in re.findall(r"\d+", node.get("bounds", ""))]
+                  if len(bounds) == 4 and bounds[0] < bounds[2] and bounds[1] < bounds[3]:
+                      result = subprocess.run(
+                          ["adb", "shell", "input", "tap", str((bounds[0] + bounds[2]) // 2),
+                           str((bounds[1] + bounds[3]) // 2)], timeout=5, capture_output=True,
+                      )
+                      if result.returncode == 0:
+                          print("- Dismissed the Keeta notification permission prompt.", flush=True)
+                          return True
+              return False
+
+          def snapshot(compressed_only=False, dump_timeout=16, dismiss_notifications=True):
               modes = [["--compressed"]] if compressed_only else [[], ["--compressed"]]
               for extra in modes:
                   try:
@@ -599,7 +621,11 @@ jobs:
                       root = ET.fromstring(xml)
                       node_parents.clear()
                       node_parents.update({child: parent for parent in root.iter() for child in parent})
-                      return list(root.iter("node"))
+                      nodes = list(root.iter("node"))
+                      if dismiss_notifications and dismiss_keeta_notification_dialog(nodes):
+                          time.sleep(0.6)
+                          return snapshot(compressed_only, dump_timeout, dismiss_notifications=False)
+                      return nodes
                   except (ET.ParseError, subprocess.SubprocessError):
                       time.sleep(1)
               return []
@@ -1269,6 +1295,8 @@ jobs:
                       r"توصيل مجاني|الطلب الأول|قسيمة|اشتر\s+\d+", re.I,
                   )
 
+                  first_order_pattern = re.compile(r"first[\s-]*order|الطلب الأول|أول طلب", re.I)
+
                   def text_price_pair(prices, percent):
                       positive = sorted({price for price in prices if price > 0})
                       if len(positive) == 1:
@@ -1295,8 +1323,9 @@ jobs:
 
                   def publish_verified_alerts():
                       pending = alert_report.with_suffix(".tmp")
-                      rows = [{"name": item[0], "current": item[1], "original": item[2] or None, "percent": item[3]}
-                              for item in sorted(verified_alerts)]
+                      rows = [{"name": item[0], "current": item[1], "original": item[2] or None,
+                               "percent": item[3], "first_order": item[4]}
+                              for item in sorted(verified_alerts, key=lambda item: (not item[4], item))]
                       pending.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
                       pending.replace(alert_report)
 
@@ -1398,7 +1427,19 @@ jobs:
                               "arabic_verified": arabic_catalog,
                               "storefront_language": "ar" if arabic_catalog else "en", "status": "running"}
 
+                  preserved_category_reads = {}
+
                   def save_progress():
+                      # Keep price observations even when a later navigation attempt fails.
+                      for name, summary in coverage["categories"].items():
+                          cards = summary.get("cards", ())
+                          if cards:
+                              preserved = preserved_category_reads.setdefault(name, {})
+                              for card in cards:
+                                  key = (card["name"], tuple(card["prices_as_read"]))
+                                  preserved[key] = card
+                          if name in preserved_category_reads:
+                              summary["cards"] = list(preserved_category_reads[name].values())
                       coverage["elapsed_seconds"] = round(time.monotonic() - scan_started, 1)
                       pending = progress.with_suffix(".tmp")
                       pending.write_text(json.dumps(coverage, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1461,10 +1502,15 @@ jobs:
                       score, closest = ranked[-1]
                       return closest if score >= 0.86 and score - ranked[-2][0] >= 0.09 else None
 
-                  def category_grid_is_visible(category):
-                      label = selected_category_tab()
-                      print(f"- Active grid tab for {category}: {label or 'unreadable'}", flush=True)
-                      return category_for_tab(label, tolerate_ocr=True) == category
+                  def category_grid_is_visible(category, *, wait_for_load=False):
+                      wait_until = time.monotonic() + (12 if wait_for_load else 0)
+                      while True:
+                          label = selected_category_tab()
+                          selected = category_for_tab(label, tolerate_ocr=True)
+                          if selected == category or time.monotonic() >= wait_until:
+                              print(f"- Active grid tab for {category}: {label or 'unreadable'}", flush=True)
+                              return selected == category
+                          time.sleep(0.75)
 
                   def strip_image():
                       capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
@@ -1538,7 +1584,7 @@ jobs:
                                   x, y = tabs[category]
                                   if try_android_input("tap", str(x), str(y)):
                                       time.sleep(1.5)
-                                      if category_grid_is_visible(category):
+                                      if category_grid_is_visible(category, wait_for_load=True):
                                           print(f"- Opened {category} from the top strip after {swipes} swipes in {time.monotonic()-started:.1f}s.", flush=True)
                                           return True
                               if settled:
@@ -1626,7 +1672,7 @@ jobs:
                                        and not re.fullmatch(r"\d+\s*(?:ml|kg|g|pc|غ|مل)", label, re.I)]
                               if len(names) != 1:
                                   continue
-                              item = (names[0], *pair, percent)
+                              item = (names[0], *pair, percent, any(first_order_pattern.search(label) for label in cluster))
                               category_seen.add(item)
                               if 70 <= percent <= 99:
                                   page_candidates.add(item)
@@ -1635,6 +1681,142 @@ jobs:
                           if 70 <= percent <= 99 and not paired:
                               skipped_badges += 1
                       return category_seen, page_candidates, skipped_badges
+
+                  def colored_discount_badges(image, column):
+                      width, height = image.size
+                      left, right = column * width // 3, (column + 1) * width // 3
+                      span = right - left
+                      pixels = image.load()
+                      blocks = []
+                      active = []
+                      # A discount badge is a filled orange/red patch on the left of a card.
+                      for y in range(height * 178 // 640, height * 548 // 640):
+                          colored = [
+                              x for x in range(left, left + span * 46 // 100)
+                              if (p := pixels[x, y])[0] >= 175 and p[0] >= p[1] + 66 and p[0] >= p[2] + 72 and p[1] < 155
+                          ]
+                          if len(colored) >= max(8, span * 11 // 100):
+                              active.append((y, min(colored), max(colored)))
+                          elif active:
+                              if span * 14 // 100 <= len(active) <= span * 44 // 100:
+                                  blocks.append((min(a[1] for a in active), active[0][0],
+                                                 max(a[2] for a in active) + 1, active[-1][0] + 1))
+                              active = []
+                      return (left, right), blocks
+
+                  def parse_badge_card_lines(lines, span, percent):
+                      price = re.compile(r"(?<![\d.])\d{1,4}\.\d{2}(?![\d.])")
+                      pairs = [(y, text, price.findall(text)) for y, text in lines if 0 <= y <= span * 0.55]
+                      anchor = next((i for i, (_, _, values) in enumerate(pairs) if values), None)
+                      if anchor is None:
+                          return None
+                      price_y, _, values = pairs[anchor]
+                      values = list(values)
+                      for y, _, row_values in pairs[anchor + 1:]:
+                          if y - price_y > span * 0.063:
+                              break
+                          values.extend(row_values)
+                      pair = text_price_pair([Decimal(value) for value in values], percent)
+                      if not pair:
+                          return None
+                      names = []
+                      first_order = False
+                      for y, label in lines:
+                          if y <= price_y + span * 0.063:
+                              continue
+                          if y - price_y > span * 0.83:
+                              break
+                          if first_order_pattern.search(label):
+                              first_order = True
+                              continue
+                          if price.search(label) or re.search(r"[%٪]", label):
+                              break
+                          if discount_title_exclusions.search(label) or re.match(r"^[\d\W]+(?:pcs?|kg|mg|g|ml|قطعة|غ|جرام)?\s*$", label, re.I):
+                              if names:
+                                  break
+                              continue
+                          if re.search(r"[A-Za-z\u0621-\u064a]{3}", label):
+                              names.append(label.strip(" .…|"))
+                          if len(names) >= 2:
+                              break
+                      if names:
+                          return (" ".join(names), *pair, percent, first_order)
+                      return None
+
+                  def discount_badge_tile(screen, bounds, *, lower=False):
+                      from PIL import ImageOps
+                      x0, y0, x1, y1 = bounds
+                      middle = y0 + (y1 - y0) * 47 // 100
+                      top, bottom = (middle, y1 - 2) if lower else (y0 + 3, middle)
+                      tile = screen.crop((x0 + 1, top, x1, bottom)).convert("L")
+                      return ImageOps.expand(tile.point(lambda value: 0 if value > 208 else 255), border=4, fill=255)
+
+                  def read_colored_card_offers(capture):
+                      import csv
+                      from concurrent.futures import ThreadPoolExecutor
+
+                      def recognize(tile, scale, page_mode, *, digits_only=False):
+                          enlarged = tile.resize((tile.width * scale, tile.height * scale), Image.Resampling.LANCZOS)
+                          source = io.BytesIO()
+                          enlarged.save(source, format="PNG")
+                          cmd = ["tesseract", "stdin", "stdout", "--psm", str(page_mode), "-l", "ara+eng" if arabic_catalog else "eng", "tsv"]
+                          if digits_only:
+                              cmd[-1:-1] = ["-c", "tessedit_char_whitelist=0123456789٠١٢٣٤٥٦٧٨٩%٪"]
+                          result = subprocess.run(cmd, input=source.getvalue(), capture_output=True, timeout=5, check=True,
+                                                  env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+                          pairs = {}
+                          for word in csv.DictReader(io.StringIO(result.stdout.decode(errors="replace")), delimiter="\t"):
+                              token = word["text"].translate(normalized_digits)
+                              if word["level"] != "5" or not token:
+                                  continue
+                              if float(word["conf"]) < 44 and (digits_only or not re.fullmatch(r"[#﷼⃁]+\d{1,4}\.\d{2}", token)):
+                                  continue
+                              key = tuple(word[part] for part in ("block_num", "par_num", "line_num"))
+                              row = pairs.setdefault(key, [int(word["top"]) / scale, []])
+                              row[0] = min(row[0], int(word["top"]) / scale)
+                              row[1].append(token)
+                          return sorted((y, " ".join(words).strip("\u200e\u200f\u2066\u2067\u2068\u2069"))
+                                        for y, words in pairs.values())
+
+                      def inspect_column(column):
+                          with Image.open(io.BytesIO(capture)) as original:
+                              screen = original.convert("RGB")
+                          (left, right), badges = colored_discount_badges(screen, column)
+                          span = right - left
+                          checked = set()
+                          for i, (x0, y0, x1, y1) in enumerate(badges):
+                              percent = None
+                              for lower in ((False, True) if arabic_catalog else (False,)):
+                                  badge = discount_badge_tile(screen, (x0, y0, x1, y1), lower=lower)
+                                  discounts = []
+                                  for scale in (4, 5):
+                                      words = " ".join(line for _, line in recognize(badge, scale, 7, digits_only=True))
+                                      match = re.search(r"(?<!\d)([7-9]\d)\s*[%٪]|[%٪]\s*([7-9]\d)(?!\d)", words)
+                                      if match:
+                                          discounts.append(int(next(value for value in match.groups() if value)))
+                                  if len(discounts) == 2 and discounts[0] == discounts[1]:
+                                      percent = discounts[0]
+                                      break
+                              if percent is None:
+                                  continue
+                              stop_y = badges[i + 1][1] if i + 1 < len(badges) else screen.height * 557 // 640
+                              text_top = y0 + int(span * 0.78)
+                              text_bottom = min(stop_y, y0 + int(span * 2.05))
+                              if text_bottom - text_top < span * 0.35:
+                                  continue
+                              region = screen.crop((left, text_top, right, text_bottom)).convert("L")
+                              readings = [parse_badge_card_lines(recognize(region, scale, 11), span, percent) for scale in (3, 4)]
+                              first, second = readings
+                              if first and second and first[1:4] == second[1:4]:
+                                  if category_key(first[0])[:12] == category_key(second[0])[:12]:
+                                      checked.add((first[0], first[1], first[2], first[3], first[4] or second[4]))
+                          return checked
+
+                      try:
+                          with ThreadPoolExecutor(max_workers=3) as workers:
+                              return set().union(*workers.map(inspect_column, range(3)))
+                      except (OSError, subprocess.SubprocessError, ValueError):
+                          return set()
 
                   def confirm_visible_ocr_offers(capture):
                       import csv
@@ -1694,7 +1876,8 @@ jobs:
                                       if yy - y > tile.height * 0.095 or re.search(r"[٪%]|\d+\.\d{2}", name):
                                           break
                                       if not discount_title_exclusions.search(name) and re.search(r"[A-Za-z\u0621-\u064a]{4}", name):
-                                          offers.add((name.strip(" .…|"), *pair, matches[0]))
+                                          prefix = " ".join(line for _, line in labels[index:index + 4])
+                                          offers.add((name.strip(" .…|"), *pair, matches[0], bool(first_order_pattern.search(prefix))))
                                           break
                               transcripts.append(offers)
                           return transcripts[0] & transcripts[1]
@@ -1981,26 +2164,24 @@ jobs:
                               continue
 
                       if category != "Storefront offers":
-                          if not entered_from_strip and not category_grid_is_visible(category):
-                              time.sleep(2)
-                              if not category_grid_is_visible(category):
-                                  record_issue("category-header-unverified", category)
-                                  print(f"- Grid {category}: active category could not be verified; skipping its prices.", flush=True)
-                                  if full_scan or flower_check:
-                                      coverage["categories"][category].update(status="category_header_not_verified", seconds=round(time.monotonic()-category_started, 1))
-                                      save_progress()
-                                  if full_scan:
-                                      last_grid = category_for_tab(selected_category_tab(), tolerate_ocr=True)
-                                      if last_grid is None:
-                                          try_android_input("keyevent", "KEYCODE_BACK")
-                                          time.sleep(1.2)
-                                          if not storefront_is_visible(keeta_ui(compressed_only=True, dump_timeout=6)):
-                                              # A fallback tap can land on a non-category screen. Recover before the next seek.
-                                              last_grid = category
-                                  else:
+                          if not entered_from_strip and not category_grid_is_visible(category, wait_for_load=True):
+                              record_issue("category-header-unverified", category)
+                              print(f"- Grid {category}: active category could not be verified; skipping its prices.", flush=True)
+                              if full_scan or flower_check:
+                                  coverage["categories"][category].update(status="category_header_not_verified", seconds=round(time.monotonic()-category_started, 1))
+                                  save_progress()
+                              if full_scan:
+                                  last_grid = category_for_tab(selected_category_tab(), tolerate_ocr=True)
+                                  if last_grid is None:
                                       try_android_input("keyevent", "KEYCODE_BACK")
-                                      time.sleep(2)
-                                  continue
+                                      time.sleep(1.2)
+                                      if not storefront_is_visible(keeta_ui(compressed_only=True, dump_timeout=6)):
+                                          # A fallback tap can land on a non-category screen. Recover before the next seek.
+                                          last_grid = category
+                              else:
+                                  try_android_input("keyevent", "KEYCODE_BACK")
+                                  time.sleep(2)
+                              continue
                           if category_swipe_probe:
                               probe_category_strip(category)
                           if full_scan:
@@ -2056,6 +2237,10 @@ jobs:
                               if full_alerts and high_discount_hint:
                                   high_discount_views += 1
                                   observed, eligible, skipped = verify_cards(keeta_ui(compressed_only=True, dump_timeout=6))
+                                  visual_offers = read_colored_card_offers(capture)
+                                  if visual_offers:
+                                      eligible.update(visual_offers)
+                                      print(f"- Verified {len(visual_offers)} discounts and prices on visual product cards.", flush=True)
                                   if not eligible:
                                       eligible = confirm_visible_ocr_offers(capture)
                                   if not eligible:
@@ -2191,7 +2376,7 @@ jobs:
                                                        str(height * 235 // 640), "430"):
                                   break
                               time.sleep(2)
-                      for name, current, original, percent in sorted(category_seen)[:8]:
+                      for name, current, original, percent, first_order in sorted(category_seen)[:8]:
                           print(f"- Verified {category} listing: {name} | SAR {current} / SAR {original} | {percent}%", flush=True)
                       print(f"- Timing: {category} took {time.monotonic() - category_started:.1f}s; "
                             f"verified price pairs: {len(category_seen)}", flush=True)
@@ -2205,9 +2390,13 @@ jobs:
                                                                   if not coverage["categories"].get(target, {}).get("cards")]
                       coverage["issue_images"] = [{"issue": kind, "category": category, "file": filename.removesuffix(".png") + ".encrypted.json"}
                                                   for (kind, category), filename in issue_paths.items()]
+                      coverage["categories_with_incomplete_reads"] = [
+                          target for target in targets
+                          if coverage["categories"].get(target, {}).get("status") != "no_screen_movement"
+                      ]
                       coverage["status"] = (
                           "time_budget_reached" if time.monotonic() >= deadline
-                          else "partial_coverage" if coverage["categories_without_card_reads"]
+                          else "partial_coverage" if coverage["categories_with_incomplete_reads"]
                           else "all_categories_read"
                       )
                       print(f"- Coverage: {coverage['categories_with_card_reads']}/{len(targets)} categories with card reads.", flush=True)
@@ -2216,7 +2405,7 @@ jobs:
                   print(f"- Benchmark category cards with OCR price text: {ocr_card_count}", flush=True)
                   print(f"- Benchmark candidates with at least 70% discount: {len(qualifying)}", flush=True)
                   print(f"- Benchmark unverified high-discount badge sightings: {skipped_badges}", flush=True)
-                  for name, current, original, percent in sorted(qualifying):
+                  for name, current, original, percent, first_order in sorted(qualifying):
                       print(f"- Dry run alert: {name} | SAR {current} / SAR {original} | {percent}% | topic 45295", flush=True)
                   print(f"- Timing: category benchmark took {time.monotonic() - scan_started:.1f}s", flush=True)
                   if mode == "catalog-alerts":
