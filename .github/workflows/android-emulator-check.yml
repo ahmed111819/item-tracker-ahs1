@@ -1033,6 +1033,36 @@ jobs:
                   print("- Android UI input stalled: " + args[0], flush=True)
                   return False
 
+          def settle_address_after_language():
+              used = set()
+              for attempt in range(7):
+                  time.sleep(2)
+                  nodes = [node for node in snapshot(compressed_only=True, dump_timeout=7)
+                           if node.get("package") == app]
+                  labels = visible_labels_for_capture(nodes)
+                  if address_selector_is_visible(nodes):
+                      capture_onboarding("address-popup-after-arabic", labels)
+                      if complete_keeta_address(nodes, used):
+                          capture_onboarding("after-pressing-confirm-address")
+                      continue
+                  screen = " ".join(labels)
+                  if re.search(r"العليا|الرياض|RHOB7731|Al Olaya|Riyadh", screen, re.I) and not re.search(
+                      r"locating|جارٍ تحديد الموقع|جاري تحديد الموقع", screen, re.I
+                  ):
+                      capture_onboarding("arabic-home-address-verified", labels)
+                      return True
+              capture_onboarding("address-after-arabic-still-blocked")
+              return False
+
+          def save_onboarding_report(arabic_ui, address_ready, arabic_catalog=None):
+              report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-onboarding-steps.json"
+              report.write_text(json.dumps({
+                  "arabic_verified": arabic_ui, "address_ready_after_language": address_ready,
+                  "arabic_catalog_verified": arabic_catalog, "steps": onboarding_frames,
+              }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+          check_onboarding_catalog = False
+          address_ready_after_language = False
           if mode == "locale-probe":
               if not probe_arabic and not any(re.fullmatch(r"account|my account|الحساب|حسابي", caption(node), re.I)
                                               for node in nodes):
@@ -1046,11 +1076,13 @@ jobs:
               if onboarding_steps:
                   final_nodes = [node for node in snapshot() if node.get("package") == app]
                   capture_onboarding("arabic-final" if probe_arabic else "blocked-final", visible_labels_for_capture(final_nodes))
-                  report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-onboarding-steps.json"
-                  report.write_text(json.dumps({"arabic_verified": probe_arabic, "steps": onboarding_frames},
-                                               ensure_ascii=False, indent=2), encoding="utf-8")
+                  if probe_arabic:
+                      address_ready_after_language = settle_address_after_language()
+                  save_onboarding_report(probe_arabic, address_ready_after_language)
+                  check_onboarding_catalog = probe_arabic
               print(f"- Verified Arabic interface in dedicated Keeta language probe: {probe_arabic}", flush=True)
-              raise SystemExit(0)
+              if not check_onboarding_catalog:
+                  raise SystemExit(0)
 
           arabic_selected = probe_arabic
           if mode == "catalog-alerts" and not arabic_selected:
@@ -1071,6 +1103,9 @@ jobs:
                   if attempt < 3:
                       time.sleep(3)
               print(f"- Keeta Arabic interface verified before catalog entry: {arabic_selected}", flush=True)
+
+          if full_scan and arabic_selected:
+              address_ready_after_language = settle_address_after_language()
 
           shared_started = time.monotonic()
           print("\n### Keeta share link", flush=True)
@@ -1325,6 +1360,14 @@ jobs:
 
           display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
           sizes = re.findall(r"(\d+)x(\d+)", display)
+          if check_onboarding_catalog:
+              storefront = open_storefront(link_nodes, sizes)
+              labels = visible_labels(storefront)
+              localized = storefront_is_visible(storefront) and any(re.search(r"توصيل|تسوق|العروض", label) for label in labels)
+              capture_onboarding("arabic-keemart-verified" if localized else "keemart-entry-blocked", labels)
+              save_onboarding_report(probe_arabic, address_ready_after_language, localized)
+              print(f"- Onboarding verification: Arabic app={probe_arabic}, address={address_ready_after_language}, Arabic Keemart={localized}", flush=True)
+              raise SystemExit(0)
           if mode == "reuse-smoke":
               print("\n### Keemart storefront reuse trial", flush=True)
               storefront = open_storefront(link_nodes, sizes)
