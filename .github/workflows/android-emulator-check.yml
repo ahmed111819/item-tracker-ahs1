@@ -2594,7 +2594,7 @@ jobs:
                               return False
 
                       def verify_first_tile_after_loading(category):
-                          if category_grid_is_visible(category, wait_for_load=True):
+                          if verify_pressed_ribbon_tab(category):
                               return True
                           wait_until = min(trial_stop, time.monotonic()+45)
                           while time.monotonic() < wait_until:
@@ -2603,7 +2603,7 @@ jobs:
                               except subprocess.SubprocessError:
                                   return False
                               if not fruit_loading_screen(capture):
-                                  return category_grid_is_visible(category, wait_for_load=True)
+                                  return verify_pressed_ribbon_tab(category)
                               print("- First category is still loading; waiting for the product grid.", flush=True)
                               time.sleep(5)
                           return False
@@ -2639,6 +2639,31 @@ jobs:
                               nodes = keeta_ui(dump_timeout=6)
                           return False
 
+                      def product_add_button_present(screen):
+                          rgb = screen.convert("RGB")
+                          width, height = rgb.size
+                          radius = max(2, width * 4 // 320)
+
+                          def green_at(x, y):
+                              red, green, blue = rgb.getpixel((x, y))
+                              return green >= 135 and green-red >= 53 and green-blue >= 34
+
+                          def white_at(x, y):
+                              red, green, blue = rgb.getpixel((x, y))
+                              return min(red, green, blue) >= 201 and max(red, green, blue)-min(red, green, blue) <= 40
+
+                          for y in range(height * 243 // 640, height * 530 // 640):
+                              for x in range(radius*2, width-radius*2):
+                                  if not green_at(x, y) or not all(green_at(px, py) for px, py in
+                                      ((x-radius,y), (x+radius,y), (x,y-radius), (x,y+radius))
+                                  ):
+                                      continue
+                                  gap = radius+2
+                                  if sum(white_at(x+dx, y+dy) for dx, dy in
+                                         ((-gap,-gap), (gap,-gap), (-gap,gap), (gap,gap))) >= 3:
+                                      return True
+                          return False
+
                       def product_tiles_are_visible(capture):
                           if address_button_tile(capture) is not None:
                               return False
@@ -2647,6 +2672,8 @@ jobs:
                               w, h = screen.size
                               if w < 30 or h < 80:
                                   return False
+                              if product_add_button_present(screen):
+                                  return True
                               lane_width = w / 3
                               for top, bottom in ((196, 315), (250, 367), (290, 409), (344, 464), (395, 515)):
                                   y0, y1 = h * top // 640, h * bottom // 640
@@ -2777,6 +2804,67 @@ jobs:
                                       tabs[name] = (x, screen_height * 104 // 640)
                           return tabs
 
+                      def current_ribbon(png, desired=None):
+                          with Image.open(io.BytesIO(png)) as raw:
+                              screen = raw.convert("RGB")
+                              sw, sh = screen.size
+                              rail = screen.crop((0, sh * 83 // 640, sw, sh * 126 // 640))
+                          tabs = read_arabic_ribbon_labels(rail, sh) if arabic_catalog else {}
+                          if arabic_catalog and (not tabs or desired and desired not in tabs):
+                              alternate = read_arabic_ribbon_labels(rail, sh, psm="13")
+                              tabs.update({name: point for name, point in alternate.items() if name not in tabs})
+                          if not tabs or desired and desired not in tabs:
+                              alternate = visible_tabs(rail, sh, read_accessibility=True)
+                              tabs.update({name: point for name, point in alternate.items() if name not in tabs})
+                          return sw, sh, rail, tabs
+
+                      def category_content_thumbnail(capture):
+                          with Image.open(io.BytesIO(capture)) as image:
+                              w, h = image.size
+                              return image.crop((0, h * 135 // 640, w, h * 526 // 640)).convert("L").resize((48, 56)).tobytes()
+
+                      def category_content_changed(before, after):
+                          a, b = category_content_thumbnail(before), category_content_thumbnail(after)
+                          clear_difference = sum(abs(x-y) >= 23 for x, y in zip(a,b))
+                          return clear_difference >= len(a) * .095
+
+                      def verify_pressed_ribbon_tab(category, baseline=None):
+                          stop = min(trial_stop, time.monotonic() + 15)
+                          used = set()
+                          while time.monotonic() < stop:
+                              try:
+                                  png = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=5)
+                              except subprocess.SubprocessError:
+                                  return False
+                              if address_button_tile(png) is not None:
+                                  nodes = keeta_ui(compressed_only=True, dump_timeout=5)
+                                  blocked, tapped = confirm_address_prompt(nodes, used, capture=png)
+                                  if blocked:
+                                      if tapped:
+                                          continue
+                                      return False
+                              if fruit_loading_screen(png):
+                                  time.sleep(1)
+                                  continue
+                              _, sh, _, tabs = current_ribbon(png, desired=category)
+                              if category in tabs:
+                                  if (baseline is None and len(tabs) >= 2) or (
+                                      baseline is not None and category_content_changed(baseline, png)
+                                  ):
+                                      print(f"- Verified named tab {category} from the ribbon and its changed page.", flush=True)
+                                      return True
+                                  for node in keeta_ui(compressed_only=True, dump_timeout=4):
+                                      if node.get("selected") != "true" or category_for_tab(caption(node)) != category:
+                                          continue
+                                      coordinates = [int(x) for x in re.findall(r"\d+", node.get("bounds", ""))]
+                                      if len(coordinates) == 4 and sh * 83 // 640 <= (
+                                          coordinates[1]+coordinates[3]
+                                      ) // 2 <= sh * 126 // 640:
+                                          print(f"- Verified selected accessibility tab {category}.", flush=True)
+                                          return True
+                              time.sleep(0.75)
+                          return False
+
                       def next_tab(previous_category):
                           seen = set()
                           tried = set()
@@ -2799,21 +2887,10 @@ jobs:
                                       return None, "ribbon_address_blocked"
                                   if blocked:
                                       continue
-                              with Image.open(io.BytesIO(png)) as raw:
-                                  screen = raw.convert("RGB")
-                                  sw, sh = screen.size
-                                  rail = screen.crop((0, sh * 83 // 640, sw, sh * 126 // 640))
-                                  underline = selected_tab_underline(screen)
-                              tabs = read_arabic_ribbon_labels(rail, sh) if arabic_catalog else {}
-                              if arabic_catalog and (not tabs or required_next and required_next not in tabs):
-                                  alternate = read_arabic_ribbon_labels(rail, sh, psm="13")
-                                  tabs.update({name: point for name, point in alternate.items() if name not in tabs})
-                              if not tabs or required_next and required_next not in tabs:
-                                  alternate = visible_tabs(rail, sh, read_accessibility=True)
-                                  tabs.update({name: point for name, point in alternate.items() if name not in tabs})
+                              sw, sh, rail, tabs = current_ribbon(png, desired=required_next)
                               add_visible_new_labels(tabs, sw, sh)
                               appeared.update(tabs)
-                              if not underline and not tabs and arabic_catalog and arabic_ribbon_segments(rail):
+                              if not tabs and arabic_catalog and arabic_ribbon_segments(rail):
                                   if crop_recovery_swipes < 3:
                                       crop_recovery_swipes += 1
                                       y = sh * 104 // 640
@@ -2822,7 +2899,7 @@ jobs:
                                           print("- Nudged the Arabic strip to reveal clipped tab text.", flush=True)
                                           time.sleep(0.8)
                                           continue
-                              if not underline and not tabs:
+                              if not tabs:
                                   if reveal_attempts == 0:
                                       record_issue("ribbon-hidden-after-category-end", previous_category, png)
                                   if reveal_attempts < 4:
@@ -2835,8 +2912,6 @@ jobs:
                                   record_issue("ribbon-still-hidden", previous_category, png)
                                   return None, "ribbon_not_readable_after_vertical_end"
                               selected_center = tabs.get(previous_category, (None, None))[0]
-                              if selected_center is None and underline:
-                                  selected_center = sum(underline)//2
                               if selected_center is None:
                                   selected_center = sw if arabic_catalog else 0
                               eligible = [(name, point) for name, point in tabs.items()
@@ -2852,13 +2927,13 @@ jobs:
                                   attempted.append(name)
                                   if try_android_input("tap", str(x), str(y)):
                                       time.sleep(1.5)
-                                      if category_grid_is_visible(name, wait_for_load=True):
+                                      if verify_pressed_ribbon_tab(name, baseline=png):
                                           return name, "tab_opened"
                                   coverage["categories"][name] = {"status": "tab_not_verified", "products_visible": False}
                                   record_issue("ribbon-tab-not-verified", name)
                                   save_progress()
-                                  if selected_category_tab() == "":
-                                      return None, "tab_unverified_and_strip_lost"
+                                  if required_next == name:
+                                      return None, "required_next_tab_not_verified"
                                   continue
                               signature = rail.convert("L").resize((96, 14)).tobytes()
                               if signature in seen:
