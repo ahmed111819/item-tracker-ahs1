@@ -1674,8 +1674,8 @@ jobs:
                       "Spices & Seasoning": "البهارات والتوابل|التوابل والبهارات",
                       "Spread, Honey & Jam": "العسل والمربى|الأطعمة القابلة للدهن والعسل والمربى",
                       "Flour & Baking Needs": "الدقيق ومستلزمات الخبز",
-                      "Canned Food": "المعلبات",
-                      "Instant Foods": "الأطعمة سريعة التحضير",
+                      "Canned Food": "المعلبات|الأطعمة المعلبة",
+                      "Instant Foods": "الأطعمة سريعة التحضير|وجبات سريعة التحضير",
                       "Breakfast": "الإفطار|الفطور",
                       "Organic & Healthy Food": "الأطعمة العضوية والصحية|الأطعمة الصحية والعضوية",
                       "Water & lce": "المياه والثلج|الماء والثلج",
@@ -2868,8 +2868,7 @@ jobs:
                       def next_tab(previous_category):
                           seen = set()
                           tried = set()
-                          reveal_attempts = 0
-                          crop_recovery_swipes = 0
+                          unreadable_swipes = 0
                           required_next = {
                               "Fruits & Flowers": "Vegetables",
                               "Vegetables": "Poultry",
@@ -2890,27 +2889,19 @@ jobs:
                               sw, sh, rail, tabs = current_ribbon(png, desired=required_next)
                               add_visible_new_labels(tabs, sw, sh)
                               appeared.update(tabs)
-                              if not tabs and arabic_catalog and arabic_ribbon_segments(rail):
-                                  if crop_recovery_swipes < 3:
-                                      crop_recovery_swipes += 1
-                                      y = sh * 104 // 640
-                                      if try_android_input("swipe", str(sw * 70 // 100), str(y),
-                                                           str(sw * 42 // 100), str(y), "385"):
-                                          print("- Nudged the Arabic strip to reveal clipped tab text.", flush=True)
-                                          time.sleep(0.8)
-                                          continue
                               if not tabs:
-                                  if reveal_attempts == 0:
-                                      record_issue("ribbon-hidden-after-category-end", previous_category, png)
-                                  if reveal_attempts < 4:
-                                      reveal_attempts += 1
-                                      # After reaching the bottom, scroll back slightly to reveal the pinned tabs.
-                                      if try_android_input("swipe", str(sw // 2), str(sh * 220 // 640),
-                                                           str(sw // 2), str(sh * 373 // 640), "460"):
-                                          time.sleep(0.9)
-                                          continue
-                                  record_issue("ribbon-still-hidden", previous_category, png)
-                                  return None, "ribbon_not_readable_after_vertical_end"
+                                  if unreadable_swipes >= 3:
+                                      record_issue("ribbon-labels-unreadable", previous_category, png)
+                                      return None, "ribbon_labels_unreadable"
+                                  unreadable_swipes += 1
+                                  y = sh * 104 // 640
+                                  start_percent, end_percent = (34, 52) if arabic_catalog else (66, 48)
+                                  if not try_android_input("swipe", str(sw * start_percent // 100), str(y),
+                                                           str(sw * end_percent // 100), str(y), "400"):
+                                      return None, "ribbon_swipe_failed"
+                                  time.sleep(0.65)
+                                  continue
+                              unreadable_swipes = 0
                               selected_center = tabs.get(previous_category, (None, None))[0]
                               if selected_center is None:
                                   selected_center = sw if arabic_catalog else 0
