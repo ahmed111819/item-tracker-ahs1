@@ -241,7 +241,7 @@ jobs:
                   row.name,
                   "السعر الحالي: " + row.current + " ريال",
                   ...(row.original ? ["السعر السابق: " + row.original + " ريال"] : []),
-                  "الموقع: الرياض، حسب عنوان التوصيل في المحاكي",
+                  "الأسعار حسب موقع التوصيل في التطبيق.",
                 ].join("\n");
                 try {
                   const messageId = await send(text);
@@ -1062,11 +1062,9 @@ jobs:
                       if complete_keeta_address(nodes, used):
                           capture_onboarding("after-pressing-confirm-address")
                       continue
-                  screen = " ".join(labels)
-                  if re.search(r"العليا|الرياض|RHOB7731|Al Olaya|Riyadh", screen, re.I) and not re.search(
-                      r"locating|جارٍ تحديد الموقع|جاري تحديد الموقع", screen, re.I
-                  ):
-                      capture_onboarding("arabic-home-address-verified", labels)
+                  if any(re.fullmatch(r"account|الحساب|homepage address bar|homepage header searchbar", label, re.I)
+                         for label in labels):
+                      capture_onboarding("arabic-home-ready", labels)
                       return True
               capture_onboarding("address-after-arabic-still-blocked")
               return False
@@ -1156,40 +1154,50 @@ jobs:
                          re.search(r"candy plum cherry tomato|طماطم الكرز", caption(node), re.I)
                          for node in current)
 
-          def confirm_address_over_product(current, used):
+          def address_button_tile(png):
+              import io
+              from PIL import Image
+
+              with Image.open(io.BytesIO(png)) as original:
+                  screen = original.convert("RGB")
+                  width, height = screen.size
+                  band = screen.crop((width * 24 // 100, height * 531 // 640,
+                                      width * 76 // 100, height * 570 // 640))
+                  yellow = sum(1 for x in range(band.width)
+                               if (pixel := band.getpixel((x, band.height // 2)))[0] > 210
+                               and pixel[1] > 150 and pixel[2] < 120)
+                  if yellow < band.width * 0.6:
+                      return None
+                  tile = band.convert("L").resize((band.width * 4, band.height * 4), Image.Resampling.LANCZOS)
+                  buf = io.BytesIO()
+                  tile.save(buf, format="PNG")
+                  return buf.getvalue(), width // 2, height * 550 // 640
+
+          def confirm_address_prompt(current, used, *, capture=None, visually_check=False):
               app_nodes = [node for node in current if node.get("package") == app]
               if address_selector_is_visible(app_nodes):
-                  record_issue("confirm-address-over-product")
+                  record_issue("confirm-address-visible", capture=capture)
                   return True, complete_keeta_address(app_nodes, used)
-              if not product_is_visible(current):
+              if capture is None and not visually_check:
                   return False, False
               try:
-                  import io
-                  from PIL import Image
-                  png = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=5)
-                  with Image.open(io.BytesIO(png)) as screen:
-                      screen = screen.convert("RGB")
-                      w, h = screen.size
-                      band = screen.crop((w * 24 // 100, h * 531 // 640, w * 76 // 100, h * 570 // 640))
-                      yellow = sum(1 for x in range(band.width)
-                                   if (pixel := band.getpixel((x, band.height // 2)))[0] > 210
-                                   and pixel[1] > 150 and pixel[2] < 120)
-                      if yellow < band.width * 0.6:
-                          return False, False
-                      tile = band.convert("L").resize((band.width * 4, band.height * 4), Image.Resampling.LANCZOS)
-                      buf = io.BytesIO()
-                      tile.save(buf, format="PNG")
+                  if capture is None:
+                      capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=5)
+                  tile = address_button_tile(capture)
+                  if tile is None:
+                      return False, False
+                  bitmap, tap_x, tap_y = tile
                   result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7", "-l", "ara+eng"],
-                                          input=buf.getvalue(), capture_output=True, timeout=5, check=True,
+                                          input=bitmap, capture_output=True, timeout=5, check=True,
                                           env={**os.environ, "OMP_THREAD_LIMIT": "1"})
                   label = " ".join(result.stdout.decode(errors="replace").split())
                   if not re.search(r"\bconfirm address\b|ت[أا]كيد العنوان", label, re.I):
                       return False, False
-                  record_issue("confirm-address-over-product", capture=png)
-                  if "visual confirm address" not in used and try_android_input("tap", str(w // 2), str(h * 550 // 640)):
+                  record_issue("confirm-address-visible", capture=capture)
+                  if "visual confirm address" not in used and try_android_input("tap", str(tap_x), str(tap_y)):
                       used.add("visual confirm address")
-                      print("- Pressed Confirm address over the shared product.", flush=True)
-                      time.sleep(4)
+                      print("- Pressed the visible Confirm address button.", flush=True)
+                      time.sleep(3)
                       return True, True
                   return True, False
               except (ImportError, OSError, subprocess.SubprocessError):
@@ -1200,7 +1208,7 @@ jobs:
               for attempt in range(9):
                   if recover_keeta_dialog(current, actions, "share link", link):
                       current = snapshot()
-                  address_visible, tapped_address = confirm_address_over_product(current, address_attempts)
+                  address_visible, tapped_address = confirm_address_prompt(current, address_attempts, visually_check=product_is_visible(current))
                   if address_visible:
                       if not tapped_address:
                           time.sleep(2)
@@ -1330,22 +1338,32 @@ jobs:
                   return False
               labels = visible_labels(current)
               storefront_text = " ".join(labels)
-              if any(re.fullmatch(r"GO|بحث|اذهب|انطلق|تسوق الآن|متابعة", label, re.I) for label in labels):
-                  return bool(re.search(r"free delivery|min delivery|discover more|توصيل مجاني|دقيقة",
-                                        storefront_text, re.I))
-              return bool(re.search(r"التوصيل مجان|توصيل مجان|اكتشف المزيد|free delivery", storefront_text, re.I)
-                          and re.search(r"العليا|الرياض|Al Olaya|Riyadh", storefront_text, re.I)
-                          and any(re.fullmatch(r"ALL|الكل|Discover more|اكتشف المزيد|10", label, re.I) for label in labels))
+              free_delivery = bool(re.search(
+                  r"التوصيل مجان|توصيل مجان|free delivery", storefront_text, re.I
+              ))
+              delivery_eta = bool(re.search(r"min(?:ute)?\s+delivery|دقيقة", storefront_text, re.I))
+              current_location = any(re.fullmatch(r"current location|الموقع الحالي", label, re.I) for label in labels)
+              start_controls = any(re.fullmatch(
+                  r"GO|بحث|اذهب|انطلق|تسوق الآن|متابعة", label, re.I
+              ) for label in labels)
+              catalog_departments = sum(bool(re.fullmatch(
+                  r"all|الكل|coffee|القهوة|beauty|الجمال|electronics|الإلكترونيات|health|الصحة",
+                  label, re.I
+              )) for label in labels)
+              discovery = any(re.fullmatch(r"discover more|اكتشف المزيد", label, re.I) for label in labels)
+              return (start_controls and (delivery_eta or free_delivery or discovery)) or (
+                  free_delivery and (discovery or catalog_departments >= 2 or (delivery_eta and current_location))
+              )
 
           def open_storefront(current, sizes):
               storefront = []
               address_controls = set()
               for entry_attempt in range(1, 4):
-                  address_visible, tapped_address = confirm_address_over_product(current, address_controls)
+                  address_visible, tapped_address = confirm_address_prompt(current, address_controls, visually_check=product_is_visible(current))
                   if address_visible:
                       if tapped_address:
                           current = snapshot()
-                          address_visible, _ = confirm_address_over_product(current, address_controls)
+                          address_visible, _ = confirm_address_prompt(current, address_controls, visually_check=product_is_visible(current))
                       if address_visible:
                           print("- Address confirmation is still covering the shared product.", flush=True)
                           current = []
@@ -1413,13 +1431,6 @@ jobs:
                       record_issue("keeta-home-network-error")
                       print("- Bypassing the Keeta home error by opening the Keemart share link.", flush=True)
                       return open_storefront([], sizes)
-                  if re.search(r"locating|جاري تحديد|جارٍ تحديد|تحديد موقعك", labels, re.I):
-                      record_issue("locating")
-                      try:
-                          subprocess.run(["adb", "emu", "geo", "fix", "46.6753758", "24.7118668"],
-                                         timeout=5, check=False, capture_output=True)
-                      except subprocess.SubprocessError:
-                          print("- Android did not accept the location refresh.", flush=True)
                   try:
                       if complete_keeta_address(nodes, controls_used):
                           nodes = keeta_ui(compressed_only=True, dump_timeout=6)
@@ -1741,8 +1752,24 @@ jobs:
 
                   def category_grid_is_visible(category, *, wait_for_load=False):
                       wait_until = time.monotonic() + (12 if wait_for_load else 0)
+                      address_taps = set()
                       while True:
-                          label = selected_category_tab()
+                          try:
+                              capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=5)
+                          except subprocess.SubprocessError:
+                              capture = None
+                          if capture and address_button_tile(capture) is not None:
+                              screen_nodes = keeta_ui(compressed_only=True, dump_timeout=5)
+                              visible, tapped = confirm_address_prompt(screen_nodes, address_taps, capture=capture)
+                              if visible:
+                                  if tapped:
+                                      wait_until = max(wait_until, time.monotonic() + 7)
+                                  if time.monotonic() < wait_until:
+                                      time.sleep(0.75)
+                                      continue
+                                  print(f"- Address prompt still covers {category}.", flush=True)
+                                  return False
+                          label = selected_category_tab(capture)
                           selected = category_for_tab(label, tolerate_ocr=True)
                           if selected == category or time.monotonic() >= wait_until:
                               print(f"- Active grid tab for {category}: {label or 'unreadable'}", flush=True)
@@ -2306,7 +2333,7 @@ jobs:
 
                   retryable_categories = {
                       "category_link_not_found", "category_input_failed", "category_header_not_verified",
-                      "storefront_recovery_failed", "unreadable_screen", "keeta_ui_unavailable",
+                      "storefront_recovery_failed", "unreadable_screen", "keeta_ui_unavailable", "address_popup_blocked",
                   }
                   scan_order = ("Storefront offers", *targets, *(targets if full_scan else ()))
                   last_grid = None
@@ -2491,6 +2518,7 @@ jobs:
                           more_result_rows = 0
                           more_result_pages = 0
                           unreadable_tab_frames = 0
+                          grid_address_taps = set()
                           high_discount_views = 0
                           verified_category_alerts = set()
                           stop_reason = "viewport_limit"
@@ -2507,6 +2535,19 @@ jobs:
                                   record_issue("unreadable-grid", category)
                                   print(f"- Grid {category}: scan stopped at an unreadable screen.", flush=True)
                                   break
+                              if address_button_tile(capture) is not None:
+                                  prompt_nodes = keeta_ui(compressed_only=True, dump_timeout=5)
+                                  address_visible, tapped_address = confirm_address_prompt(
+                                      prompt_nodes, grid_address_taps, capture=capture
+                                  )
+                                  if address_visible:
+                                      if not tapped_address:
+                                          stop_reason = "address_popup_blocked"
+                                          record_issue("address-popup-blocked", category, capture)
+                                          break
+                                      continue
+                              else:
+                                  grid_address_taps.clear()
                               if strict_arabic and page > 0:
                                   active_category = category_for_tab(selected_category_tab(capture), tolerate_ocr=True)
                                   if active_category and active_category != category:
