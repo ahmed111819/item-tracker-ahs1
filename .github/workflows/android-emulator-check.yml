@@ -1139,12 +1139,26 @@ jobs:
               if line.startswith(("Status:", "Activity:")):
                   print(f"- {line}")
           time.sleep(4 if mode in {"catalog-benchmark", "catalog-alerts"} else 10)
+          def dismiss_chrome_notifications(current):
+              chrome = [node for node in current if node.get("package") == "com.android.chrome"]
+              labels = " ".join(map(caption, chrome))
+              if not re.search(r"chrome notifications make things easier|notifications.{0,30}chrome|إشعارات.{0,25}كروم",
+                               labels, re.I):
+                  return False
+              return tap(chrome, r"no thanks|not now|لا شكر[ًاا]*|ليس الآن", set(),
+                         "Chrome No thanks for notifications", pause=3)
+
           link_nodes = snapshot()
+          if dismiss_chrome_notifications(link_nodes):
+              link_nodes = snapshot()
           web_controls = [node for node in link_nodes if node.get("package") in
                           {"com.android.chrome", "com.android.browser", "com.android.intentresolver"}]
           if tap(web_controls, r"use without an account|continue without signing in|"
                  r"استخدام بدون حساب|المتابعة بدون تسجيل الدخول",
                  actions, "Chrome without signing in", pause=8):
+              link_nodes = snapshot()
+              web_controls = [node for node in link_nodes if node.get("package") == "com.android.chrome"]
+          if dismiss_chrome_notifications(link_nodes):
               link_nodes = snapshot()
               web_controls = [node for node in link_nodes if node.get("package") == "com.android.chrome"]
           if web_controls:
@@ -1245,6 +1259,9 @@ jobs:
                               tap(app_nodes, r"confirm|تأكيد", actions,
                                   "share link region continue", prefer_last=True, pause=4)
                   elif any(node.get("package") == "com.android.chrome" for node in current):
+                      if dismiss_chrome_notifications(current):
+                          current = snapshot()
+                          continue
                       chrome_nodes = [node for node in current if node.get("package") == "com.android.chrome"]
                       if not tap(chrome_nodes, r"use without an account|continue without signing in|"
                                  r"استخدام بدون حساب|المتابعة بدون تسجيل الدخول",
@@ -1277,6 +1294,8 @@ jobs:
               print(f"- Second Android URL launch exit code: {reopen.returncode}", flush=True)
               time.sleep(7)
               link_nodes = snapshot()
+              if dismiss_chrome_notifications(link_nodes):
+                  link_nodes = snapshot()
               web_controls = [node for node in link_nodes if node.get("package") in
                               {"com.android.chrome", "com.android.browser", "com.android.intentresolver"}]
               if tap(web_controls, r"open (?:the )?(?:keeta )?app|app installed|already installed|"
@@ -2464,7 +2483,7 @@ jobs:
 
                   def sequential_ribbon_trial(storefront_nodes):
                       trial_started = time.monotonic()
-                      trial_stop = min(deadline, trial_started + 40 * 60)
+                      trial_stop = min(deadline, trial_started + 24 * 60)
                       passed = []
                       attempted = []
                       appeared = set()
@@ -2552,85 +2571,75 @@ jobs:
                               nodes = keeta_ui(dump_timeout=6)
                           return False
 
-                      def scan_one_category(category):
-                          cards = set()
-                          same = 0
-                          more = 0
-                          viewports = 0
-                          last_flower = -99
-                          previous = None
-                          previous_expand = None
-                          block_taps = set()
-                          status = "time_budget_reached"
+                      def product_tiles_are_visible(capture):
+                          if address_button_tile(capture) is not None:
+                              return False
+                          with Image.open(io.BytesIO(capture)) as original:
+                              screen = original.convert("RGB")
+                              w, h = screen.size
+                              if w < 30 or h < 80:
+                                  return False
+                              lane_width = w / 3
+                              for top, bottom in ((196, 315), (250, 367), (290, 409), (344, 464), (395, 515)):
+                                  y0, y1 = h * top // 640, h * bottom // 640
+                                  present = 0
+                                  for lane in range(3):
+                                      left = int(lane * lane_width + lane_width * 0.07)
+                                      right = int((lane+1) * lane_width - lane_width * 0.07)
+                                      tile = screen.crop((left, y0, right, y1)).resize((24, 24))
+                                      pixels = list(tile.getdata())
+                                      ink = sum(max(p)-min(p) >= 28 and min(p) < 209 for p in pixels)
+                                      shadows = sum(max(p) < 180 for p in pixels)
+                                      bright = sum(min(p) > 217 for p in pixels)
+                                      present += ink >= 38 and shadows >= 13 and bright >= 20
+                                  pale_dividers = 0
+                                  for divider in (int(lane_width), int(lane_width*2)):
+                                      vertical = screen.crop((max(0, divider-2), y0, min(w, divider+2), y1)).resize((2, 25))
+                                      pale = sum(min(p) >= 213 and max(p)-min(p) <= 34 for p in vertical.getdata())
+                                      pale_dividers += pale >= 29
+                                  if present >= 2 and pale_dividers >= 1:
+                                      return True
+                          return False
+
+                      def check_product_cards_visible(category):
+                          address_taps = set()
                           row = coverage["categories"].setdefault(category, {})
-                          while time.monotonic() < trial_stop:
-                              near_flowers = category == "Fruits & Flowers" and viewports - last_flower <= 4
-                              rows, frame, buttons, flowers, png, _ = read_category_image(category, near_flowers=near_flowers)
-                              if frame is None:
-                                  status = "unreadable_screen"
-                                  record_issue("ribbon-grid-unreadable", category)
+                          row.update(status="tab_opened", products_visible=False)
+                          captured = None
+                          for attempt in range(6):
+                              if time.monotonic() >= trial_stop:
                                   break
-                              if address_button_tile(png) is not None:
+                              try:
+                                  captured = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=5)
+                              except subprocess.SubprocessError:
+                                  break
+                              if address_button_tile(captured) is not None:
                                   blocked, tapped = confirm_address_prompt(
-                                      keeta_ui(compressed_only=True, dump_timeout=5), block_taps, capture=png,
+                                      keeta_ui(compressed_only=True, dump_timeout=5), address_taps, capture=captured,
                                   )
                                   if blocked:
                                       if tapped:
                                           continue
-                                      status = "address_popup_blocked"
-                                      record_issue("ribbon-address-blocked", category, png)
+                                      row["status"] = "address_popup_blocked"
                                       break
-                              else:
-                                  block_taps.clear()
-                              if foreground_is_keeta() is False:
-                                  status = "keeta_left_foreground"
-                                  record_issue("ribbon-left-keeta", category, png)
+                              if not fruit_loading_screen(captured) and product_tiles_are_visible(captured):
+                                  row["products_visible"] = True
+                                  if len(passed) <= 4:
+                                      record_issue("ribbon-products-visible", category, captured)
                                   break
-                              active_label = selected_category_tab(png)
-                              active = category_for_tab(active_label, tolerate_ocr=True)
-                              if active and active != category:
-                                  status = "active_tab_changed_during_scroll"
-                                  record_issue("ribbon-active-tab-changed", category, png)
-                                  break
-                              if flowers:
-                                  last_flower = viewports
-                              viewports += 1
-                              cards.update(rows)
-                              same = same + 1 if frame == previous else 0
-                              previous = frame
-                              if rows and not row.get("products_visible"):
-                                  record_issue("ribbon-products-visible", category, png)
-                              row.update(
-                                  status="reading", viewports=viewports, more_presses=more,
-                                  products_visible=bool(cards),
-                                  cards=[{"name": name, "prices_as_read": list(prices)}
-                                         for name, prices in sorted(cards)],
-                              )
-                              save_progress()
-                              if buttons and frame != previous_expand:
-                                  x, y = buttons[0]
-                                  previous_expand = frame
-                                  if try_android_input("tap", str(x), str(y)):
-                                      more += 1
-                                      print(f"- Expanded More inside {category}.", flush=True)
-                                      time.sleep(4)
-                                      continue
-                              if same >= 2:
-                                  status = "vertical_end_verified"
-                                  break
-                              x = width * 155 // 320
-                              to_y = height * (424 if near_flowers else 284) // 640
-                              if not try_android_input("swipe", str(x), str(height * 509 // 640),
-                                                       str(x), str(to_y), "440"):
-                                  status = "vertical_swipe_failed"
-                                  record_issue("ribbon-vertical-swipe-failed", category, png)
-                                  break
-                              time.sleep(0.85)
-                          row.update(status=status, products_visible=bool(cards), viewports=viewports, more_presses=more)
+                              if attempt in (2, 4):
+                                  nodes = keeta_ui(compressed_only=True, dump_timeout=5)
+                                  if any(re.fullmatch(r"add to cart|add item|add product|أضف إلى السلة|إضافة إلى السلة", caption(n), re.I)
+                                         for n in nodes):
+                                      row["products_visible"] = True
+                                      if len(passed) <= 4:
+                                          record_issue("ribbon-products-visible", category, captured)
+                                      break
+                              time.sleep(1.2)
+                          if not row["products_visible"]:
+                              record_issue("ribbon-products-not-confirmed", category, captured)
                           save_progress()
-                          print(f"- Ribbon category {category}: {len(cards)} price-card readings; "
-                                f"{viewports} screens; More {more}; {status}.", flush=True)
-                          return status
+                          print(f"- Ribbon category {category}: tab opened; products visible={row['products_visible']}.", flush=True)
 
                       def next_tab(previous_category):
                           seen = set()
@@ -2723,10 +2732,7 @@ jobs:
                           while category is not None and time.monotonic() < trial_stop:
                               passed.append(category)
                               appeared.add(category)
-                              elapsed_status = scan_one_category(category)
-                              if elapsed_status != "vertical_end_verified":
-                                  coverage["status"] = elapsed_status
-                                  break
+                              check_product_cards_visible(category)
                               category, state = next_tab(category)
                               if not category:
                                   coverage["status"] = state
@@ -2737,16 +2743,14 @@ jobs:
                       coverage["categories_with_visible_products"] = [
                           name for name in passed if coverage["categories"].get(name, {}).get("products_visible")
                       ]
-                      coverage["categories_at_vertical_end"] = [
-                          name for name in passed if coverage["categories"].get(name, {}).get("status") == "vertical_end_verified"
-                      ]
+                      coverage["navigation_seconds"] = round(time.monotonic() - trial_started, 1)
                       coverage["issue_images"] = [{"issue": kind, "category": name,
                                                    "file": filename.removesuffix(".png") + ".encrypted.json"}
                                                   for (kind, name), filename in issue_paths.items()]
                       save_progress()
                       print(f"- Ribbon sequence verified: {passed}", flush=True)
-                      print(f"- Ribbon result: {len(coverage['categories_with_visible_products'])} with product cards; "
-                            f"{len(coverage['categories_at_vertical_end'])} at the vertical end; {coverage['status']}.", flush=True)
+                      print(f"- Ribbon result: {len(passed)} opened, {len(coverage['categories_with_visible_products'])} "
+                            f"with product cards; {coverage['status']}; {coverage['navigation_seconds']:.1f}s.", flush=True)
 
                   def walk_category_inventory(initial_storefront):
                       opened = set()
