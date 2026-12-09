@@ -334,7 +334,19 @@ jobs:
             -o UserKnownHostsFile="$transfer/known_hosts" -i "$transfer/key" \
             -- "$target" >"$transfer/splits.zip" 2>"$transfer/ssh-error"; then
             rm -f -- "$transfer/key"
-            echo "::error::The restricted Oracle SSH download failed."
+            reason="unclassified SSH error"
+            if grep -qiE 'connection timed out|operation timed out|no route to host|network is unreachable' "$transfer/ssh-error"; then
+              reason="Oracle SSH endpoint unreachable from GitHub"
+            elif grep -qi 'connection refused' "$transfer/ssh-error"; then
+              reason="Oracle refused the SSH connection"
+            elif grep -qiE 'permission denied|no supported authentication methods|too many authentication failures' "$transfer/ssh-error"; then
+              reason="Oracle rejected GitHub SSH authentication"
+            elif grep -qiE 'host key verification failed|host identification has changed' "$transfer/ssh-error"; then
+              reason="Oracle SSH host key validation failed"
+            elif grep -qiE 'connection reset|connection closed|kex_exchange' "$transfer/ssh-error"; then
+              reason="Oracle SSH closed the connection during setup"
+            fi
+            echo "::error::The restricted Oracle SSH download failed ($reason)."
             exit 1
           fi
           rm -f -- "$transfer/key"
