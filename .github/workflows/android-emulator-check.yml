@@ -21,6 +21,7 @@ on:
           - arabic-flower-check
           - onboarding-steps
           - category-navigation-check
+          - sequential-ribbon-check
       send_full_alerts:
         description: "Send verified 70% or higher deals during the full scan"
         type: boolean
@@ -154,7 +155,7 @@ jobs:
           echo "$ANDROID_HOME/platform-tools" >>"$GITHUB_PATH"
 
       - name: Prepare category screen reader
-        if: ${{ inputs.check_mode == 'arabic-flower-check' || (inputs.check_mode || 'catalog-benchmark') == 'catalog-benchmark' || (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'category-navigation-check' }}
+        if: ${{ inputs.check_mode == 'arabic-flower-check' || (inputs.check_mode || 'catalog-benchmark') == 'catalog-benchmark' || (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'category-navigation-check' || inputs.check_mode == 'sequential-ribbon-check' }}
         timeout-minutes: 4
         shell: bash
         run: |
@@ -277,6 +278,7 @@ jobs:
           KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || (github.event_name == 'push' && github.event.head_commit.message == 'Verify the Arabic Keemart flower grid from Account language settings' && 'catalog-alerts') || ((github.event.head_commit.message == 'Start the timed full Keemart category scan' || github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || inputs.check_mode == 'full-catalog') && 'catalog-alerts') || (inputs.check_mode == 'arabic-flower-check' && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
           KEETA_SWIPE_PROBE: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify the Keemart top category strip' }}
           KEETA_TAB_THEME_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' }}
+          KEETA_SEQUENTIAL_RIBBON_CHECK: ${{ inputs.check_mode == 'sequential-ribbon-check' || (github.event_name == 'push' && github.event.head_commit.message == 'Test sequential Keemart ribbon browsing') }}
           KEETA_NAVIGATION_CHECK: ${{ inputs.check_mode == 'category-navigation-check' || (github.event_name == 'push' && github.event.head_commit.message == 'Verify all Keemart category tabs without OCR') }}
           KEETA_ONBOARDING_STEPS: ${{ inputs.check_mode == 'onboarding-steps' || (github.event_name == 'push' && github.event.head_commit.message == 'Capture Keeta onboarding and Arabic verification') }}
           KEETA_FLOWER_CHECK: ${{ (github.event_name == 'push' && github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader') || inputs.check_mode == 'arabic-flower-check' }}
@@ -598,10 +600,11 @@ jobs:
           tab_theme_check = os.environ["KEETA_TAB_THEME_CHECK"] == "true"
           navigation_check = tab_theme_check or os.environ["KEETA_NAVIGATION_CHECK"] == "true"
           full_scan = speed_check or navigation_check or os.environ["KEETA_FULL_SCAN"] == "true"
+          sequential_ribbon_check = os.environ["KEETA_SEQUENTIAL_RIBBON_CHECK"] == "true"
           onboarding_steps = os.environ["KEETA_ONBOARDING_STEPS"] == "true"
           if onboarding_steps:
               mode = "locale-probe"
-          elif speed_check or navigation_check:
+          elif speed_check or navigation_check or sequential_ribbon_check:
               mode = "catalog-alerts"
           full_alerts = os.environ["KEETA_FULL_ALERTS"] == "true"
           legal = re.compile(r"by continuing|i agree|i accept|بالمتابعة|أوافق|أقرّ", re.I)
@@ -1281,7 +1284,7 @@ jobs:
                      actions, "reopened share page open-app button", pause=6):
                   link_nodes = snapshot()
               link_nodes = wait_for_shared_item(link_nodes)
-          strict_arabic = full_scan or flower_check
+          strict_arabic = full_scan or flower_check or sequential_ribbon_check
           if strict_arabic and not arabic_selected and not category_swipe_probe and not speed_check:
               # The first shared view can load while the home screen is still finishing address setup.
               print("- Returning to Keeta home to finish the delivery address and select Arabic before scanning.", flush=True)
@@ -1513,7 +1516,9 @@ jobs:
               if full_scan and not arabic_catalog:
                   record_issue("arabic-unavailable")
                   print("- Arabic was unavailable. Continuing the full catalog scan in English.", flush=True)
-              if sizes and storefront_is_visible(storefront) and (arabic_catalog or not strict_arabic or category_swipe_probe or full_scan):
+              if sizes and storefront_is_visible(storefront) and (
+                  arabic_catalog or not strict_arabic or category_swipe_probe or full_scan or sequential_ribbon_check
+              ):
                   storefront_labels = visible_labels(storefront)
                   print("- Confirmed Keemart storefront: " + " | ".join(storefront_labels[:18]), flush=True)
                   scan_started = time.monotonic()
@@ -1795,11 +1800,15 @@ jobs:
                                   return False
                           label = selected_category_tab(capture)
                           selected = category_for_tab(label, tolerate_ocr=True)
-                          if selected == category or time.monotonic() >= wait_until:
-                              if selected == category:
+                          matches = selected == category or bool(
+                              sequential_ribbon_check and category not in arabic_category_aliases and label
+                              and arabic_tab_key(category) == arabic_tab_key(label)
+                          )
+                          if matches or time.monotonic() >= wait_until:
+                              if matches:
                                   remember_category_name(category, label, "active_tab")
                               print(f"- Active grid tab for {category}: {label or 'unreadable'}", flush=True)
-                              return selected == category
+                              return matches
                           time.sleep(0.75)
 
                   def strip_image():
@@ -2453,6 +2462,243 @@ jobs:
                       return (0 <= x0 < x1 <= width and height * 86 // 640 <= center_y <= height * 528 // 640
                               and x1 - x0 <= width * 0.68 and y0 < y1 <= height)
 
+                  def sequential_ribbon_trial(storefront_nodes):
+                      trial_started = time.monotonic()
+                      trial_stop = min(deadline, trial_started + 40 * 60)
+                      passed = []
+                      attempted = []
+                      appeared = set()
+                      coverage["mode"] = "sequential_ribbon"
+                      coverage["opened_in_order"] = passed
+                      coverage["tabs_attempted"] = attempted
+                      coverage["ribbon_end_verified"] = False
+                      coverage["unmapped_ribbon_names"] = []
+
+                      def add_visible_new_labels(tabs, sw, sh):
+                          for node in keeta_ui(compressed_only=True, dump_timeout=5):
+                              label = caption(node)
+                              if not 3 <= len(label) <= 55 or category_for_tab(label) or not re.search(r"[A-Za-z\u0600-\u06ff]{3}", label):
+                                  continue
+                              if re.search(r"[٪%\d]|بحث|تصفية|search|sort|filter", label, re.I):
+                                  continue
+                              bounds = [int(p) for p in re.findall(r"\d+", node.get("bounds", ""))]
+                              if len(bounds) != 4 or not 0 < bounds[0] < bounds[2] < sw:
+                                  continue
+                              x = (bounds[0] + bounds[2]) // 2
+                              y = (bounds[1] + bounds[3]) // 2
+                              if sh * 91 // 640 <= y <= sh * 116 // 640 and all(
+                                  abs(x - p[0]) > sw * 5 // 100 for p in tabs.values()
+                              ):
+                                  tabs[label] = (x, y)
+                                  if label not in coverage["unmapped_ribbon_names"]:
+                                      coverage["unmapped_ribbon_names"].append(label)
+
+                      def open_first_tile(nodes):
+                          address_taps = set()
+                          repeated = 0
+                          previous = None
+                          for _ in range(20):
+                              if foreground_is_keeta() is False:
+                                  return False
+                              if address_selector_is_visible(nodes):
+                                  if not complete_keeta_address(nodes, address_taps):
+                                      return False
+                                  nodes = keeta_ui(compressed_only=True, dump_timeout=6)
+                                  continue
+                              if not storefront_still_visible(nodes):
+                                  return False
+                              collect_storefront_labels(nodes)
+                              root = "Fruits & Flowers"
+                              tile = next((node for node in nodes if safe_storefront_category_link(node, root)), None)
+                              if tile is not None and tap([tile], re.escape(caption(tile)), set(), "open Fruits & Flowers tile", pause=2):
+                                  return category_grid_is_visible(root, wait_for_load=True)
+                              labels = visible_labels(nodes)
+                              repeated = repeated + 1 if labels == previous else 0
+                              if repeated >= 2:
+                                  return False
+                              previous = labels
+                              if not try_android_input("swipe", str(width // 2), str(height * 480 // 640),
+                                                       str(width // 2), str(height * 215 // 640), "390"):
+                                  return False
+                              time.sleep(0.8)
+                              nodes = keeta_ui(dump_timeout=6)
+                          return False
+
+                      def scan_one_category(category):
+                          cards = set()
+                          same = 0
+                          more = 0
+                          viewports = 0
+                          last_flower = -99
+                          previous = None
+                          previous_expand = None
+                          block_taps = set()
+                          status = "time_budget_reached"
+                          row = coverage["categories"].setdefault(category, {})
+                          while time.monotonic() < trial_stop:
+                              near_flowers = category == "Fruits & Flowers" and viewports - last_flower <= 4
+                              rows, frame, buttons, flowers, png, _ = read_category_image(category, near_flowers=near_flowers)
+                              if frame is None:
+                                  status = "unreadable_screen"
+                                  record_issue("ribbon-grid-unreadable", category)
+                                  break
+                              if address_button_tile(png) is not None:
+                                  blocked, tapped = confirm_address_prompt(
+                                      keeta_ui(compressed_only=True, dump_timeout=5), block_taps, capture=png,
+                                  )
+                                  if blocked:
+                                      if tapped:
+                                          continue
+                                      status = "address_popup_blocked"
+                                      record_issue("ribbon-address-blocked", category, png)
+                                      break
+                              else:
+                                  block_taps.clear()
+                              if foreground_is_keeta() is False:
+                                  status = "keeta_left_foreground"
+                                  record_issue("ribbon-left-keeta", category, png)
+                                  break
+                              active_label = selected_category_tab(png)
+                              active = category_for_tab(active_label, tolerate_ocr=True)
+                              if active and active != category:
+                                  status = "active_tab_changed_during_scroll"
+                                  record_issue("ribbon-active-tab-changed", category, png)
+                                  break
+                              if flowers:
+                                  last_flower = viewports
+                              viewports += 1
+                              cards.update(rows)
+                              same = same + 1 if frame == previous else 0
+                              previous = frame
+                              if rows and not row.get("products_visible"):
+                                  record_issue("ribbon-products-visible", category, png)
+                              row.update(
+                                  status="reading", viewports=viewports, more_presses=more,
+                                  products_visible=bool(cards),
+                                  cards=[{"name": name, "prices_as_read": list(prices)}
+                                         for name, prices in sorted(cards)],
+                              )
+                              save_progress()
+                              if buttons and frame != previous_expand:
+                                  x, y = buttons[0]
+                                  previous_expand = frame
+                                  if try_android_input("tap", str(x), str(y)):
+                                      more += 1
+                                      print(f"- Expanded More inside {category}.", flush=True)
+                                      time.sleep(4)
+                                      continue
+                              if same >= 2:
+                                  status = "vertical_end_verified"
+                                  break
+                              x = width * 155 // 320
+                              to_y = height * (424 if near_flowers else 284) // 640
+                              if not try_android_input("swipe", str(x), str(height * 509 // 640),
+                                                       str(x), str(to_y), "440"):
+                                  status = "vertical_swipe_failed"
+                                  record_issue("ribbon-vertical-swipe-failed", category, png)
+                                  break
+                              time.sleep(0.85)
+                          row.update(status=status, products_visible=bool(cards), viewports=viewports, more_presses=more)
+                          save_progress()
+                          print(f"- Ribbon category {category}: {len(cards)} price-card readings; "
+                                f"{viewports} screens; More {more}; {status}.", flush=True)
+                          return status
+
+                      def next_tab(previous_category):
+                          seen = set()
+                          tried = set()
+                          # Arabic tabs appear to the left of the active tab; drag right to reveal the next ones.
+                          for _ in range(14):
+                              if time.monotonic() >= trial_stop or foreground_is_keeta() is False:
+                                  return None, "ribbon_unavailable"
+                              png = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=6)
+                              if address_button_tile(png) is not None:
+                                  nodes = keeta_ui(compressed_only=True, dump_timeout=5)
+                                  blocked, tapped = confirm_address_prompt(nodes, set(), capture=png)
+                                  if blocked and not tapped:
+                                      return None, "ribbon_address_blocked"
+                                  if blocked:
+                                      continue
+                              with Image.open(io.BytesIO(png)) as raw:
+                                  screen = raw.convert("RGB")
+                                  sw, sh = screen.size
+                                  rail = screen.crop((0, sh * 83 // 640, sw, sh * 126 // 640))
+                                  underline = selected_tab_underline(screen)
+                              tabs = visible_tabs(rail, sh, read_accessibility=False)
+                              if not tabs:
+                                  tabs = visible_tabs(rail, sh, read_accessibility=True)
+                              add_visible_new_labels(tabs, sw, sh)
+                              appeared.update(tabs)
+                              selected_center = tabs.get(previous_category, (None, None))[0]
+                              if selected_center is None and underline:
+                                  selected_center = sum(underline)//2
+                              if selected_center is None:
+                                  selected_center = sw if arabic_catalog else 0
+                              eligible = [(name, point) for name, point in tabs.items()
+                                          if name not in attempted and name not in tried
+                                          and (point[0] < selected_center if arabic_catalog else point[0] > selected_center)]
+                              if eligible:
+                                  name, (x, y) = min(eligible, key=lambda entry: abs(entry[1][0] - selected_center))
+                                  tried.add(name)
+                                  attempted.append(name)
+                                  if try_android_input("tap", str(x), str(y)):
+                                      time.sleep(1.5)
+                                      if category_grid_is_visible(name, wait_for_load=True):
+                                          return name, "tab_opened"
+                                  coverage["categories"][name] = {"status": "tab_not_verified", "products_visible": False}
+                                  record_issue("ribbon-tab-not-verified", name)
+                                  save_progress()
+                                  if selected_category_tab() == "":
+                                      return None, "tab_unverified_and_strip_lost"
+                                  continue
+                              signature = rail.convert("L").resize((96, 14)).tobytes()
+                              if signature in seen:
+                                  return None, "ribbon_scroll_stopped"
+                              seen.add(signature)
+                              from_percent, to_percent = (26, 69) if arabic_catalog else (74, 31)
+                              y = sh * 104 // 640
+                              if not try_android_input("swipe", str(sw*from_percent//100), str(y),
+                                                       str(sw*to_percent//100), str(y), "430"):
+                                  return None, "ribbon_swipe_failed"
+                              time.sleep(0.65)
+                          return None, "ribbon_next_tab_not_found"
+
+                      category = "Fruits & Flowers"
+                      attempted.append(category)
+                      if not open_first_tile(storefront_nodes):
+                          coverage["status"] = "first_fruits_tile_not_verified"
+                          coverage["categories"][category] = {"status": coverage["status"], "products_visible": False}
+                          record_issue("ribbon-first-fruits-tile-failed", category)
+                      else:
+                          coverage["status"] = "reading"
+                          while category is not None and time.monotonic() < trial_stop:
+                              passed.append(category)
+                              appeared.add(category)
+                              elapsed_status = scan_one_category(category)
+                              if elapsed_status != "vertical_end_verified":
+                                  coverage["status"] = elapsed_status
+                                  break
+                              category, state = next_tab(category)
+                              if not category:
+                                  coverage["status"] = state
+                                  coverage["ribbon_end_verified"] = state == "ribbon_scroll_stopped"
+                      if coverage["status"] == "reading":
+                          coverage["status"] = "time_budget_reached"
+                      coverage["ribbon_names_seen"] = sorted(appeared)
+                      coverage["categories_with_visible_products"] = [
+                          name for name in passed if coverage["categories"].get(name, {}).get("products_visible")
+                      ]
+                      coverage["categories_at_vertical_end"] = [
+                          name for name in passed if coverage["categories"].get(name, {}).get("status") == "vertical_end_verified"
+                      ]
+                      coverage["issue_images"] = [{"issue": kind, "category": name,
+                                                   "file": filename.removesuffix(".png") + ".encrypted.json"}
+                                                  for (kind, name), filename in issue_paths.items()]
+                      save_progress()
+                      print(f"- Ribbon sequence verified: {passed}", flush=True)
+                      print(f"- Ribbon result: {len(coverage['categories_with_visible_products'])} with product cards; "
+                            f"{len(coverage['categories_at_vertical_end'])} at the vertical end; {coverage['status']}.", flush=True)
+
                   def walk_category_inventory(initial_storefront):
                       opened = set()
                       attempted = set()
@@ -2719,6 +2965,9 @@ jobs:
                       "category_link_not_found", "category_input_failed", "category_header_not_verified",
                       "storefront_recovery_failed", "unreadable_screen", "keeta_ui_unavailable", "address_popup_blocked",
                   }
+                  if sequential_ribbon_check:
+                      sequential_ribbon_trial(storefront)
+                      raise SystemExit(0)
                   if navigation_check and not tab_theme_check:
                       walk_category_inventory(storefront)
                       if not coverage.get("tabs_not_opened"):
@@ -3181,7 +3430,7 @@ jobs:
               else:
                   record_issue("storefront-not-reached")
                   summarize("Benchmark blocked before opening the storefront", storefront or link_nodes)
-                  if full_scan or flower_check:
+                  if full_scan or flower_check or sequential_ribbon_check:
                       report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-full-scan.json"
                       report.write_text(json.dumps({"status": "arabic_storefront_not_verified" if not arabic_catalog else "storefront_not_reached",
                                                     "arabic_verified": arabic_catalog,
@@ -3366,7 +3615,7 @@ jobs:
           retention-days: 2
 
       - name: Save full catalog timing and coverage
-        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check' || github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes') }}
+        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check' || github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' || github.event.head_commit.message == 'Test sequential Keemart ribbon browsing' || inputs.check_mode == 'sequential-ribbon-check') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: keeta-full-scan
