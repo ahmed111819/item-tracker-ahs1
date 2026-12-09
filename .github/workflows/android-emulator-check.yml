@@ -1522,10 +1522,17 @@ jobs:
               return []
 
           def storefront_has_arabic_ui(nodes):
-              markers = (r"توصيل|يوصلك|دقيقة", r"اكتشف المزيد|تسوق|العروض|الكل|موقع")
-              labels = visible_labels(nodes)
-              return storefront_is_visible(nodes) and all(any(re.search(pattern, label) for label in labels)
-                                                          for pattern in markers)
+              if not storefront_is_visible(nodes):
+                  return False
+              phrases = set()
+              for label in visible_labels(nodes):
+                  if re.search(r"دقيقة ويوصلك|دقائق ويوصلك|يوصلك خلال", label):
+                      phrases.add("delivery_eta")
+                  if re.search(r"توصيل مجاني|التوصيل مجاني", label):
+                      phrases.add("free_delivery")
+                  if re.search(r"اكتشف المزيد|تسوق|العروض|^الكل$|^الموقع الحالي$", label):
+                      phrases.add("navigation")
+              return len(phrases) >= 2
 
           display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
           sizes = re.findall(r"(\d+)x(\d+)", display)
