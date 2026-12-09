@@ -1663,8 +1663,8 @@ jobs:
                       "Frozen Poultry & Meat": "الدواجن واللحوم المجمدة|لحوم ودواجن مجمدة",
                       "Pasta, Rice & Grains": "المعكرونة والأرز والحبوب|المكرونة والأرز والحبوب",
                       "Cooking Needs": "مستلزمات الطبخ|احتياجات الطبخ",
-                      "Sauces & Dressings": "الصلصات والتتبيلات",
-                      "Spices & Seasoning": "البهارات والتوابل",
+                      "Sauces & Dressings": "الصلصات والتتبيلات|الصلصات",
+                      "Spices & Seasoning": "البهارات والتوابل|التوابل والبهارات",
                       "Spread, Honey & Jam": "العسل والمربى|الأطعمة القابلة للدهن والعسل والمربى",
                       "Flour & Baking Needs": "الدقيق ومستلزمات الخبز",
                       "Canned Food": "المعلبات",
@@ -2742,7 +2742,7 @@ jobs:
                           score, name = scores[-1]
                           return name if score >= 0.76 and score - scores[-2][0] >= 0.11 else None
 
-                      def read_arabic_ribbon_labels(rail, screen_height):
+                      def read_arabic_ribbon_labels(rail, screen_height, *, psm="7"):
                           from concurrent.futures import ThreadPoolExecutor
 
                           def read(piece):
@@ -2751,7 +2751,7 @@ jobs:
                               tile.save(buf, format="PNG")
                               try:
                                   result = subprocess.run(
-                                      ["tesseract", "stdin", "stdout", "--psm", "7", "-l", "ara"],
+                                      ["tesseract", "stdin", "stdout", "--psm", psm, "-l", "ara"],
                                       input=buf.getvalue(), capture_output=True, timeout=5, check=True,
                                       env={**os.environ, "OMP_THREAD_LIMIT": "1"},
                                   )
@@ -2773,6 +2773,12 @@ jobs:
                           seen = set()
                           tried = set()
                           reveal_attempts = 0
+                          crop_recovery_swipes = 0
+                          required_next = {
+                              "Fruits & Flowers": "Vegetables",
+                              "Vegetables": "Poultry",
+                              "Poultry": "Beef&Lamb",
+                          }.get(previous_category)
                           # Arabic tabs appear to the left of the active tab; drag right to reveal the next ones.
                           for _ in range(14):
                               if time.monotonic() >= trial_stop or foreground_is_keeta() is False:
@@ -2791,11 +2797,24 @@ jobs:
                                   rail = screen.crop((0, sh * 83 // 640, sw, sh * 126 // 640))
                                   underline = selected_tab_underline(screen)
                               tabs = read_arabic_ribbon_labels(rail, sh) if arabic_catalog else {}
-                              if not tabs:
-                                  tabs = visible_tabs(rail, sh, read_accessibility=True)
+                              if arabic_catalog and (not tabs or required_next and required_next not in tabs):
+                                  alternate = read_arabic_ribbon_labels(rail, sh, psm="13")
+                                  tabs.update({name: point for name, point in alternate.items() if name not in tabs})
+                              if not tabs or required_next and required_next not in tabs:
+                                  alternate = visible_tabs(rail, sh, read_accessibility=True)
+                                  tabs.update({name: point for name, point in alternate.items() if name not in tabs})
                               add_visible_new_labels(tabs, sw, sh)
                               appeared.update(tabs)
-                              if not underline and len(tabs) < 2:
+                              if not underline and not tabs and arabic_catalog and arabic_ribbon_segments(rail):
+                                  if crop_recovery_swipes < 3:
+                                      crop_recovery_swipes += 1
+                                      y = sh * 104 // 640
+                                      if try_android_input("swipe", str(sw * 70 // 100), str(y),
+                                                           str(sw * 42 // 100), str(y), "385"):
+                                          print("- Nudged the Arabic strip to reveal clipped tab text.", flush=True)
+                                          time.sleep(0.8)
+                                          continue
+                              if not underline and not tabs:
                                   if reveal_attempts == 0:
                                       record_issue("ribbon-hidden-after-category-end", previous_category, png)
                                   if reveal_attempts < 4:
@@ -2815,6 +2834,10 @@ jobs:
                               eligible = [(name, point) for name, point in tabs.items()
                                           if name not in attempted and name not in tried
                                           and (point[0] < selected_center if arabic_catalog else point[0] > selected_center)]
+                              if required_next:
+                                  eligible = [(name, point) for name, point in eligible if name == required_next]
+                                  if required_next in tabs and required_next not in tried and required_next not in attempted:
+                                      eligible = [(required_next, tabs[required_next])]
                               if eligible:
                                   name, (x, y) = min(eligible, key=lambda entry: abs(entry[1][0] - selected_center))
                                   tried.add(name)
@@ -2832,6 +2855,9 @@ jobs:
                               signature = rail.convert("L").resize((96, 14)).tobytes()
                               if signature in seen:
                                   record_issue("ribbon-stationary", previous_category, png)
+                                  if required_next and required_next not in passed:
+                                      print(f"- Required next tab could not be opened in order: {required_next}.", flush=True)
+                                      return None, "required_next_tab_not_verified"
                                   if len(appeared) > 1 and tabs:
                                       return None, "ribbon_scroll_stopped"
                                   return None, "ribbon_stopped_without_other_tabs"
