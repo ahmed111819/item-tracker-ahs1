@@ -1608,11 +1608,13 @@ jobs:
                           storefront = localized_storefront
                       arabic_catalog = storefront_has_arabic_ui(storefront)
               print(f"- Keemart storefront Arabic verified before reading categories: {arabic_catalog}", flush=True)
+              if ten_category_pilot and not arabic_catalog and storefront_is_visible(storefront):
+                  print("- The pilot will continue in English; Telegram messages use Arabic.", flush=True)
               if full_scan and not arabic_catalog:
                   record_issue("arabic-unavailable")
                   print("- Arabic was unavailable. Continuing the full catalog scan in English.", flush=True)
               if sizes and storefront_is_visible(storefront) and (
-                  arabic_catalog or not strict_arabic or category_swipe_probe or full_scan
+                  arabic_catalog or not strict_arabic or category_swipe_probe or full_scan or ten_category_pilot
               ):
                   storefront_labels = visible_labels(storefront)
                   print("- Confirmed Keemart storefront: " + " | ".join(storefront_labels[:18]), flush=True)
@@ -3249,7 +3251,11 @@ jobs:
                                   record_issue("ribbon-reopening-via-link")
                                   print("- Reopening Keemart through the share link and keeping verified categories.", flush=True)
                                   recovered_storefront = open_storefront([], sizes)
-                                  if storefront_has_arabic_ui(recovered_storefront) and open_first_tile(recovered_storefront):
+                                  recovered_language_matches = (
+                                      storefront_has_arabic_ui(recovered_storefront) == arabic_catalog
+                                      if ten_category_pilot else storefront_has_arabic_ui(recovered_storefront)
+                                  )
+                                  if recovered_language_matches and open_first_tile(recovered_storefront):
                                       attempted[:] = passed
                                       category, state = "Fruits & Flowers", "ribbon_recovered"
                                   else:
