@@ -16,16 +16,17 @@ const empty = { version: 1, vendors: {} };
 const overnight = Date.parse('2026-12-07T05:00:00+03:00');
 const othaimCatalog = { ...catalog, store: { key: 'othaim' } };
 
-test('a 25% drop uses the immediately preceding price and triggers without a store discount', () => {
+test('a drop of at least 55% uses the preceding price and triggers without a store discount', () => {
   let state = scan(empty, product(1000));
   state = scan(state, product(800));
   assert.deepEqual(state.vendors[catalog.vendor].pending, {});
-  state = scan(state, product(600));
+  assert.deepEqual(scan(state, product(361)).vendors[catalog.vendor].pending, {});
+  state = scan(state, product(360));
   const alert = state.vendors[catalog.vendor].pending.SKU01;
-  assert.equal(alert.drop, 25);
+  assert.equal(alert.drop, 55);
   assert.equal(alert.previous, 800);
   assert.equal(alert.strong, false);
-  assert.match(formatAlert(alert, catalog).caption, /25\.00%/);
+  assert.match(formatAlert(alert, catalog).caption, /55\.00%/);
   assert.match(formatAlert(alert, catalog).caption, /8\.00 SAR/);
   assert.match(formatAlert(alert, catalog).link, /\/product\/SKU01$/);
 });
@@ -33,22 +34,22 @@ test('a 25% drop uses the immediately preceding price and triggers without a sto
 test('does not alert when a discount returns after a one-scan price increase', () => {
   const state = scan(empty, product(600), othaimCatalog, overnight);
   const baseline = state.vendors[catalog.vendor].prices;
-  const higherPrice = new Map([['SKU01', product(1000)]]);
+  const higherPrice = new Map([['SKU01', product(1500)]]);
   let raised = reconcile(state, othaimCatalog, higherPrice, { baseline, keepUnseen: true, now: overnight });
   raised = reconcile(raised, othaimCatalog, higherPrice, { baseline, keepUnseen: true, now: overnight });
   assert.deepEqual(scan(raised, product(600), othaimCatalog, overnight).vendors[catalog.vendor].pending, {});
-  const genuineDrop = scan(raised, product(450), othaimCatalog, overnight).vendors[catalog.vendor].pending.SKU01;
+  const genuineDrop = scan(raised, product(270), othaimCatalog, overnight).vendors[catalog.vendor].pending.SKU01;
   assert.equal(genuineDrop.previous, 600);
-  assert.equal(genuineDrop.drop, 25);
+  assert.equal(genuineDrop.drop, 55);
 });
 
 test('uses a price increase as the drop reference when seen in two scans', () => {
   let state = scan(empty, product(600), othaimCatalog, overnight);
   state = scan(state, product(1000), othaimCatalog, overnight);
   state = scan(state, product(1000), othaimCatalog, overnight + 15 * 60000);
-  const alert = scan(state, product(600), othaimCatalog, overnight + 30 * 60000).vendors[catalog.vendor].pending.SKU01;
+  const alert = scan(state, product(400), othaimCatalog, overnight + 30 * 60000).vendors[catalog.vendor].pending.SKU01;
   assert.equal(alert.previous, 1000);
-  assert.equal(alert.drop, 40);
+  assert.equal(alert.drop, 60);
 });
 
 test('scopes rise confirmation to Othaim and Panda between 02:00 and 07:00 in Riyadh', () => {
@@ -59,8 +60,8 @@ test('scopes rise confirmation to Othaim and Panda between 02:00 and 07:00 in Ri
   ]) {
     const now = Date.parse(`2026-12-07T${time}+03:00`);
     const store = { ...catalog, store: { key } };
-    const raised = scan(scan(empty, product(600), store, now - 60000), product(1000), store, now);
-    const returned = scan(raised, product(600), store, now + 60000);
+    const raised = scan(scan(empty, product(400), store, now - 60000), product(1000), store, now);
+    const returned = scan(raised, product(400), store, now + 60000);
     assert.equal(!returned.vendors[catalog.vendor].pending.SKU01, suppressed, `${key} at ${time}`);
   }
 });
@@ -79,10 +80,10 @@ test('store discount is strictly above 70% and stable prices do not send again',
 
 test('pending price drops stay queued at the same price and prices are scoped to the selected store', () => {
   let state = scan(empty, product(1000));
-  state = scan(state, product(750));
-  assert.equal(scan(state, product(750)).vendors[catalog.vendor].pending.SKU01.drop, 25);
+  state = scan(state, product(450));
+  assert.equal(scan(state, product(450)).vendors[catalog.vendor].pending.SKU01.drop, 55);
   assert.deepEqual(scan(state, product(800)).vendors[catalog.vendor].pending, {});
-  assert.deepEqual(scan(state, product(750), { ...catalog, vendor: 'store-2' }).vendors['store-2'].pending, {});
+  assert.deepEqual(scan(state, product(450), { ...catalog, vendor: 'store-2' }).vendors['store-2'].pending, {});
 });
 
 test('discovers terminal categories and deduplicates complete pages across categories', async () => {
@@ -196,19 +197,19 @@ test('keeps separate prices and block buttons for the same SKU in both stores', 
   let state = { ...empty, blocks: { LEGACY: { price: 1200, messageId: 8 } } };
   state = scan(state, product(1000, 4000));
   state = scan(state, product(800, 800), othaim);
-  state = scan(state, product(600, 800), othaim);
+  state = scan(state, product(360, 800), othaim);
   const alert = state.vendors[othaim.vendor].pending.SKU01;
-  assert.equal(alert.drop, 25);
+  assert.equal(alert.drop, 55);
   assert.equal(alert.previous, 800);
   assert.equal(state.vendors[catalog.vendor].prices.SKU01.price, 1000);
   assert.equal(state.storeBlocks.hmarket.LEGACY.price, 1200);
   assert.match(formatAlert(alert, othaim).caption, /المتجر: العثيم/);
   assert.match(formatAlert(alert, othaim).link, /\/supermarkets\/al-othaim-65969\/product\/SKU01$/);
-  assert.match(productKeyboard('SKU01', 600, 'open', othaim.store).inline_keyboard[0][0].callback_data, /^ot:/);
+  assert.match(productKeyboard('SKU01', 360, 'open', othaim.store).inline_keyboard[0][0].callback_data, /^ot:/);
   press(state, 'block');
   assert.ok(state.vendors[othaim.vendor].pending.SKU01);
-  press(state, 'block', 600, 43025, 'ot');
-  assert.equal(state.storeBlocks.othaim.SKU01.price, 600);
+  press(state, 'block', 360, 43025, 'ot');
+  assert.equal(state.storeBlocks.othaim.SKU01.price, 360);
   assert.equal(state.storeBlocks.hmarket.SKU01.price, 1000);
   assert.deepEqual(state.vendors[othaim.vendor].pending, {});
 });

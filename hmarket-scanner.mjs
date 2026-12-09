@@ -20,6 +20,7 @@ const stores = [
 ];
 const safeSku = /^[A-Z\d]+(?:[-/][A-Z\d]+)*$/i;
 const strongDiscountThreshold = 70;
+const priceDropThreshold = 55;
 const bulkAlertThreshold = 700;
 const storeMessageDelay = 5000;
 const othaimRecoveryFile = new URL('./hmarket-recover-239.json', import.meta.url);
@@ -204,7 +205,7 @@ export function reconcile(state, catalog, products, {
     if (block && product.price * 100 > block.price * 95) continue;
     if (block) delete blocks[sku];
     const alreadySent = sent?.has(sku);
-    const isDrop = !alreadySent && product.price * 4 <= referencePrice * 3;
+    const isDrop = !alreadySent && product.price * 100 <= referencePrice * (100 - priceDropThreshold);
     const isNewStrong = !alreadySent && strong && (!previous?.strong || product.price < previous.price);
     const keepQueued = !alreadySent && queued?.product.price === product.price && (queued.drop !== null || strong);
     const quantityAlert = quantitySignature && quantitySignature !== sent?.get(sku) &&
