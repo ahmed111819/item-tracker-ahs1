@@ -1333,8 +1333,17 @@ jobs:
               return any(re.fullmatch(r"(?:your )?cart is empty|empty cart|السلة فارغة|سلة التسوق فارغة|review order|مراجعة الطلب",
                                       label, re.I) for label in labels)
 
+          def welcome_offers_are_visible(nodes):
+              labels = visible_labels(nodes)
+              return any(re.search(r"استمتع بهديتك الترحيبية|enjoy your welcome gift|welcome gift|welcome rewards", label, re.I)
+                         for label in labels) or (
+                  any(re.search(r"اختر واحد|choose one|pick one", label, re.I) for label in labels)
+                  and any(re.search(r"عرض\s*[١1]\s*ريال|\b1\s*(?:sar|riyal)\s+(?:offer|deal)", label, re.I)
+                          for label in labels)
+              )
+
           def storefront_is_visible(current):
-              if address_selector_is_visible(current) or cart_screen_is_visible(current):
+              if address_selector_is_visible(current) or cart_screen_is_visible(current) or welcome_offers_are_visible(current):
                   return False
               labels = visible_labels(current)
               storefront_text = " ".join(labels)
@@ -1378,6 +1387,11 @@ jobs:
                       storefront = keeta_ui()
                       while address_selector_is_visible(storefront) and complete_keeta_address(storefront, address_controls):
                           storefront = keeta_ui()
+                      if welcome_offers_are_visible(storefront):
+                          record_issue("welcome-offers-instead-of-catalog")
+                          if try_android_input("keyevent", "KEYCODE_BACK"):
+                              time.sleep(2)
+                              storefront = keeta_ui()
                       if storefront_is_visible(storefront):
                           break
                       if product_is_visible(storefront):
@@ -2363,7 +2377,9 @@ jobs:
                           return blue_rows >= 2
 
                   def storefront_still_visible(nodes):
-                      if address_selector_is_visible(nodes) or cart_screen_is_visible(nodes) or foreground_is_keeta() is False:
+                      if address_selector_is_visible(nodes) or cart_screen_is_visible(nodes) or welcome_offers_are_visible(nodes):
+                          return False
+                      if foreground_is_keeta() is False:
                           return False
                       if storefront_is_visible(nodes):
                           return True
@@ -2426,28 +2442,6 @@ jobs:
                           nodes = keeta_ui(compressed_only=True, dump_timeout=6)
                       return nodes, False
 
-                  def inventory_storefront(nodes):
-                      previous = []
-                      stalled = 0
-                      for index in range(24):
-                          if not storefront_still_visible(nodes):
-                              break
-                          collect_storefront_labels(nodes)
-                          labels = visible_labels(nodes)
-                          stalled = stalled + 1 if labels == previous else 0
-                          if stalled >= 2:
-                              break
-                          previous = labels
-                          if not try_android_input("swipe", str(width // 2), str(height * 485 // 640),
-                                                   str(width // 2), str(height * 202 // 640), "375"):
-                              break
-                          time.sleep(0.75)
-                          nodes = keeta_ui(compressed_only=True, dump_timeout=6)
-                          if address_selector_is_visible(nodes):
-                              return recover_storefront(sizes)
-                      print(f"- Storefront inventory recognized {len(coverage['observed_category_names'])} category names.", flush=True)
-                      return open_storefront([], sizes)
-
                   def safe_storefront_category_link(node, category):
                       if category_for_tab(caption(node)) != category:
                           return False
@@ -2459,14 +2453,186 @@ jobs:
                       return (0 <= x0 < x1 <= width and height * 86 // 640 <= center_y <= height * 528 // 640
                               and x1 - x0 <= width * 0.68 and y0 < y1 <= height)
 
+                  def walk_category_inventory(initial_storefront):
+                      opened = set()
+                      attempted = set()
+                      attempted_route = set()
+                      scope_metrics = {}
+                      coverage["opened_tabs"] = []
+                      nav_started = time.monotonic()
+                      nav_deadline = min(deadline, nav_started + 31 * 60)
+
+                      def update_status(category, state, route):
+                          coverage["categories"][category] = {"status": state, "entered_via": route}
+                          if state == "tab_opened":
+                              opened.add(category)
+                              coverage["opened_tabs"] = [name for name in targets if name in opened]
+                              print(f"- Opened and verified category tab: {category}", flush=True)
+                          save_progress()
+
+                      def read_strip():
+                          try:
+                              strip, screen_height = strip_image()
+                              tabs = visible_tabs(strip, screen_height, read_accessibility=False)
+                              return strip, screen_height, tabs
+                          except (OSError, ValueError, subprocess.SubprocessError):
+                              return None, 0, {}
+
+                      def walk_strip(scope, metrics, scope_deadline):
+                          seen_frames = set()
+                          strip_names = set()
+                          for moving_right in (arabic_catalog, not arabic_catalog):
+                              for _ in range(21):
+                                  if time.monotonic() >= scope_deadline or foreground_is_keeta() is False:
+                                      return
+                                  strip, screen_height, tabs = read_strip()
+                                  if strip is None:
+                                      return
+                                  if not tabs:
+                                      tabs = visible_tabs(strip, screen_height, read_accessibility=True)
+                                  strip_names.update(tabs)
+                                  metrics["rail_names_seen"] = len(strip_names)
+                                  candidates = [name for name in tabs if name in targets and
+                                                name not in opened and (name, scope, "strip") not in attempted_route]
+                                  if candidates:
+                                      name = candidates[0]
+                                      attempted.add(name)
+                                      attempted_route.add((name, scope, "strip"))
+                                      x, y = tabs[name]
+                                      if try_android_input("tap", str(x), str(y)):
+                                          time.sleep(1.2)
+                                          if category_grid_is_visible(name, wait_for_load=True):
+                                              update_status(name, "tab_opened", "category_strip")
+                                              continue
+                                      update_status(name, "category_header_not_verified", "category_strip")
+                                      if not selected_category_tab():
+                                          record_issue("strip-tab-not-verified", name)
+                                          return
+                                  thumb = strip.convert("L").resize((80, 12)).tobytes()
+                                  key = moving_right, thumb
+                                  if key in seen_frames:
+                                      break
+                                  seen_frames.add(key)
+                                  from_x, to_x = (17, 83) if moving_right else (83, 17)
+                                  y = screen_height * 104 // 640
+                                  if not try_android_input("swipe", str(strip.width * from_x // 100), str(y),
+                                                           str(strip.width * to_x // 100), str(y), "320"):
+                                      break
+                                  time.sleep(0.5)
+                                  metrics["rail_swipes"] += 1
+
+                      def return_to_scope(scope):
+                          nodes = keeta_ui(compressed_only=True, dump_timeout=5)
+                          if storefront_still_visible(nodes):
+                              return nodes
+                          if foreground_is_keeta() is True and not address_selector_is_visible(nodes):
+                              if try_android_input("keyevent", "KEYCODE_BACK"):
+                                  time.sleep(1.1)
+                                  nodes = keeta_ui(compressed_only=True, dump_timeout=5)
+                                  if storefront_still_visible(nodes):
+                                      return nodes
+                          return recover_storefront(sizes)
+
+                      for scope in ("storefront", "beauty", "health", "electronics"):
+                          if time.monotonic() >= nav_deadline:
+                              break
+                          scope_started = time.monotonic()
+                          scope_deadline = min(nav_deadline, scope_started + (12 * 60 if scope == "storefront" else 5 * 60))
+                          metrics = scope_metrics.setdefault(scope, {"rail_swipes": 0, "storefront_swipes": 0})
+                          nodes = initial_storefront if scope == "storefront" else open_storefront([], sizes)
+                          if scope != "storefront":
+                              nodes, switched = select_catalog_department(nodes, scope)
+                              if not switched:
+                                  metrics["status"] = "department_unavailable"
+                                  record_issue("department-unavailable", scope)
+                                  continue
+                          if not storefront_still_visible(nodes):
+                              metrics["status"] = "storefront_unavailable"
+                              record_issue("inventory-storefront-unavailable", scope)
+                              continue
+                          walked_rail = False
+                          seen_views = set()
+                          recoveries = 0
+                          while time.monotonic() < scope_deadline and metrics["storefront_swipes"] < 30:
+                              if not storefront_still_visible(nodes):
+                                  if recoveries >= 2:
+                                      metrics["status"] = "storefront_recovery_failed"
+                                      record_issue("inventory-recovery-failed", scope)
+                                      break
+                                  recoveries += 1
+                                  nodes = return_to_scope(scope)
+                                  if scope != "storefront":
+                                      nodes, switched = select_catalog_department(nodes, scope)
+                                      if not switched:
+                                          metrics["status"] = "department_unavailable_after_recovery"
+                                          break
+                                  continue
+                              collect_storefront_labels(nodes, scope)
+                              choices = {}
+                              for node in nodes:
+                                  name = category_for_tab(caption(node))
+                                  if name in targets and name not in opened and (name, scope, "tile") not in attempted_route:
+                                      if safe_storefront_category_link(node, name):
+                                          choices.setdefault(name, node)
+                              if choices:
+                                  name, node = next(iter(choices.items()))
+                                  attempted.add(name)
+                                  attempted_route.add((name, scope, "tile"))
+                                  if tap([node], re.escape(caption(node)), set(), f"open category tile {name}", pause=1.6):
+                                      if category_grid_is_visible(name, wait_for_load=True):
+                                          update_status(name, "tab_opened", scope)
+                                          if not walked_rail:
+                                              walked_rail = True
+                                              walk_strip(scope, metrics, scope_deadline)
+                                      else:
+                                          update_status(name, "category_header_not_verified", scope)
+                                          record_issue("inventory-tab-not-verified", name)
+                                  nodes = return_to_scope(scope)
+                                  continue
+                              view = tuple(visible_labels(nodes))
+                              if view in seen_views:
+                                  break
+                              seen_views.add(view)
+                              if not try_android_input("swipe", str(width // 2), str(height * 493 // 640),
+                                                       str(width // 2), str(height * 196 // 640), "350"):
+                                  break
+                              metrics["storefront_swipes"] += 1
+                              time.sleep(0.75)
+                              nodes = keeta_ui(compressed_only=True, dump_timeout=6)
+                          metrics["seconds"] = round(time.monotonic()-scope_started, 1)
+                          metrics.setdefault("status", "visited")
+                          print(f"- Navigation pass {scope}: {metrics}", flush=True)
+                          save_progress()
+                      unopened = [name for name in targets if name not in opened]
+                      for name in unopened:
+                          coverage["categories"].setdefault(
+                              name, {"status": "observed_not_opened" if name in coverage["observed_category_names"]
+                                     else "not_seen_in_navigation"}
+                          )
+                      coverage["tabs_not_opened"] = unopened
+                      coverage["storefront_name_candidates"] = sorted(inventory_candidates)
+                      coverage["categories_name_inventory"] = [
+                          {"category": name, "observed_names": coverage["observed_category_names"].get(name, {}),
+                           "state": coverage["categories"][name]["status"]} for name in targets
+                      ]
+                      coverage["navigation_scopes"] = scope_metrics
+                      coverage["issue_images"] = [{"issue": kind, "category": name,
+                                                   "file": filename.removesuffix(".png") + ".encrypted.json"}
+                                                  for (kind, name), filename in issue_paths.items()]
+                      coverage["status"] = "all_tabs_opened" if not unopened else "partial_navigation"
+                      coverage["navigation_seconds"] = round(time.monotonic()-nav_started, 1)
+                      save_progress()
+                      print(f"- Navigation verification: {len(opened)}/{len(targets)} category tabs opened.", flush=True)
+                      print(f"- Category name inventory: {len(coverage['observed_category_names'])} names recognized.", flush=True)
+                      print(f"- Navigation traversal took {coverage['navigation_seconds']:.1f}s", flush=True)
+
                   retryable_categories = {
                       "category_link_not_found", "category_input_failed", "category_header_not_verified",
                       "storefront_recovery_failed", "unreadable_screen", "keeta_ui_unavailable", "address_popup_blocked",
                   }
                   if navigation_check and not tab_theme_check:
-                      storefront = inventory_storefront(storefront)
-                      coverage["storefront_name_candidates"] = sorted(inventory_candidates)
-                      save_progress()
+                      walk_category_inventory(storefront)
+                      raise SystemExit(0)
                   scan_order = ("Storefront offers", *targets, *(targets if full_scan else ()))
                   last_grid = None
                   current_department = None
