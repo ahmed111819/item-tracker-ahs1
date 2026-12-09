@@ -16,10 +16,12 @@ const firstPhoto = new Promise(resolve => { allowEdit = resolve; });
 let edits = 0;
 let photos = 0;
 let warningSent = false;
+let finishBulkScan;
+const bulkHasSentOver40 = new Promise(resolve => { finishBulkScan = resolve; });
 if (mode === 'bulk') {
   const timers = createRequire(import.meta.url)('node:timers/promises');
   const wait = timers.setTimeout;
-  timers.setTimeout = (delay, ...args) => wait(delay === 8000 ? (warningSent ? 10 : 3500) :
+  timers.setTimeout = (delay, ...args) => wait(delay === 5000 ? (warningSent ? 10 : 3500) :
     delay === 4500 && warningSent ? 10 : delay, ...args);
   syncBuiltinESMExports();
 }
@@ -47,6 +49,7 @@ globalThis.fetch = async (url, options) => {
     const market = vendor === 'market';
     assert.equal(target.searchParams.get('isDarkstore'), String(market));
     if (exerciseBulk) {
+      if (mode === 'bulk' && vendor === 'panda') await bulkHasSentOver40;
       const section = target.searchParams.get('categoryId');
       const page = Number(target.searchParams.get('page'));
       let totalCount = 1;
@@ -117,6 +120,7 @@ globalThis.fetch = async (url, options) => {
     if (exerciseBulk) {
       log(`send-${title}`);
       allowEdit();
+      if (photos >= 46) finishBulkScan();
       return mode === 'bulk-below' ? limited(120) : success({ message_id: photos });
     }
     if (mode === 'photo-rejected') {
