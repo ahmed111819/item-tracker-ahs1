@@ -1324,19 +1324,18 @@ jobs:
           def recover_storefront(sizes):
               if foreground_is_keeta() is False:
                   record_issue("keeta-not-in-foreground")
-                  print("- Returned to Keeta before searching for categories.", flush=True)
-                  try:
-                      subprocess.run(["adb", "shell", "monkey", "-p", app, "-c", "android.intent.category.LAUNCHER", "1"],
-                                     capture_output=True, timeout=12, check=True)
-                      time.sleep(3)
-                  except subprocess.SubprocessError:
-                      print("- Could not bring Keeta to the foreground.", flush=True)
+                  print("- Reopening the Keemart share link from outside the app.", flush=True)
+                  return open_storefront([], sizes)
               controls_used = set()
               nodes = keeta_ui(compressed_only=True, dump_timeout=6)
               if storefront_is_visible(nodes):
                   return nodes
               for attempt in range(3):
                   labels = " ".join(visible_labels(nodes))
+                  if re.search(r"network (?:connection )?error|(?:check|verify).{0,18}network|خطأ في اتصال الشبكة|خطأ في الشبكة", labels, re.I):
+                      record_issue("keeta-home-network-error")
+                      print("- Bypassing the Keeta home error by opening the Keemart share link.", flush=True)
+                      return open_storefront([], sizes)
                   if re.search(r"locating|جاري تحديد|جارٍ تحديد|تحديد موقعك", labels, re.I):
                       record_issue("locating")
                       try:
@@ -1701,6 +1700,8 @@ jobs:
                       for moving_right in (prefer_right, not prefer_right):
                           last_strip = None
                           for index in range(14):
+                              if index % 3 == 0 and foreground_is_keeta() is False:
+                                  return False
                               if time.monotonic() >= stop:
                                   break
                               try:
@@ -2268,6 +2269,11 @@ jobs:
                                   save_progress()
                                   storefront_lost = True
                                   continue
+                          if full_scan and not nodes and foreground_is_keeta() is False:
+                              storefront_lost = True
+                              coverage["categories"][category].update(status="storefront_recovery_failed")
+                              save_progress()
+                              continue
                           choice = []
                           hunt_stop = min(deadline, time.monotonic() + 42) if full_scan else deadline
                           duplicate_views = 0
