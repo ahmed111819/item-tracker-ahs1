@@ -558,13 +558,6 @@ jobs:
             return 1
           }
 
-          if [[ "$KEETA_SEQUENTIAL_RIBBON_CHECK" == true ]]; then
-            if adb shell cmd locale set-app-locales "$app" --user 0 --locales ar-SA; then
-              echo "- Prepared the Arabic Android locale before opening Keeta." | tee -a "$GITHUB_STEP_SUMMARY"
-            else
-              echo "- Android locale setup was unavailable; the in-app language step will still be used."
-            fi
-          fi
           launch_keeta
           if [[ "$KEETA_CHECK_MODE" == catalog-alerts ]]; then
             adb shell cmd locale set-app-locales "$app" --user 0 --locales ar-SA
