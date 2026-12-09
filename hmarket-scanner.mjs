@@ -21,8 +21,7 @@ const stores = [
 const safeSku = /^[A-Z\d]+(?:[-/][A-Z\d]+)*$/i;
 const strongDiscountThreshold = 70;
 const bulkAlertThreshold = 700;
-const storeBatchLimit = 40;
-const storeMessageDelay = 8000;
+const storeMessageDelay = 5000;
 const othaimRecoveryFile = new URL('./hmarket-recover-239.json', import.meta.url);
 const maxTelegramAttempts = 4;
 const checkpointRetry = new Int32Array(new SharedArrayBuffer(4));
@@ -633,6 +632,12 @@ async function main() {
 async function runScans(session, path, env, live, limit) {
   const queue = new Map();
   const sentCounts = new Map();
+  if (live && !session.state.bulkAlertVendors) {
+    session.state.bulkAlertVendors = {};
+    const recoveredVendor = Object.entries(session.state.vendors)
+      .find(([, vendor]) => vendor.store === 'othaim' && Object.keys(vendor.pending).length);
+    if (session.state.othaimRun239Recovered && recoveredVendor) session.state.bulkAlertVendors[recoveredVendor[0]] = true;
+  }
   let scanning = true;
   const delivery = live ? runPhotoQueue(queue, sentCounts, () => scanning, session, path, env).catch(error => {
     console.error(`Telegram delivery paused: ${error.message}`);
@@ -652,7 +657,6 @@ async function runScans(session, path, env, live, limit) {
       const baseline = previousVendor?.prices ?? {};
       const previousPending = previousVendor?.pending ?? {};
       const guardBulkAlerts = store.key === 'othaim' || store.key === 'panda';
-      const rankBacklog = guardBulkAlerts && Object.keys(previousPending).length >= storeBatchLimit;
       const newAlerts = new Set();
       let bulkWarningQueued = false;
       const sent = new Map();
@@ -671,13 +675,13 @@ async function runScans(session, path, env, live, limit) {
             }
             if (newAlerts.size >= bulkAlertThreshold) {
               bulkWarningQueued = true;
+              session.state.bulkAlertVendors[catalog.vendor] = true;
               const warnings = session.state.bulkAlertWarnings ??= {};
               warnings[store.key] ??= { store: store.name, district: catalog.district, count: newAlerts.size };
               console.warn(`${store.name}: ${newAlerts.size} new qualifying products; delivery will continue in batches`);
               checkpoint(path, session.state);
             }
           }
-          if (rankBacklog) return;
           for (const sku of changed.keys()) {
             const key = `${catalog.vendor}:${sku}`;
             if (pending[sku]) queue.set(key, { catalog, sku, sent });
@@ -699,11 +703,9 @@ async function runScans(session, path, env, live, limit) {
         if (store.key === 'othaim' && !session.state.othaimRun239Recovered && existsSync(othaimRecoveryFile)) {
           const recovery = JSON.parse(readFileSync(othaimRecoveryFile, 'utf8'));
           const restored = recoverOthaimAlerts(session.state, catalog, products, sent, recovery);
+          if (restored.length) session.state.bulkAlertVendors[catalog.vendor] = true;
           for (const sku of restored) queue.set(`${catalog.vendor}:${sku}`, { catalog, sku, sent });
           if (restored.length) console.log(`${store.name}: restored ${restored.length} eligible alerts from run 239`);
-        }
-        if (rankBacklog) {
-          for (const sku of Object.keys(pending)) queue.set(`${catalog.vendor}:${sku}`, { catalog, sku, sent });
         }
       }
       const withPhoto = Object.values(pending).filter(alert => alert.product.image).length;
@@ -723,6 +725,9 @@ async function runScans(session, path, env, live, limit) {
   scanning = false;
   await delivery;
   if (!live) return;
+  for (const vendor of Object.keys(session.state.bulkAlertVendors)) {
+    if (!Object.keys(session.state.vendors[vendor]?.pending ?? {}).length) delete session.state.bulkAlertVendors[vendor];
+  }
   checkpoint(path, session.state);
   for (const store of stores) {
     const pending = Object.values(session.state.vendors)
@@ -744,14 +749,13 @@ function alertPriority(alert) {
   );
 }
 
-function nextQueuedPhoto(queue, state, sentCounts) {
+function nextQueuedPhoto(queue, state, scanning, marketRemaining) {
   let best;
   for (const [key, entry] of queue) {
     const alert = state.vendors[entry.catalog.vendor]?.pending[entry.sku];
     if (!alert) { queue.delete(key); continue; }
-    const storeKey = entry.catalog.store.key;
-    const count = sentCounts.get(storeKey);
-    if ((storeKey === 'othaim' || storeKey === 'panda') && (count?.photo ?? 0) + (count?.text ?? 0) >= storeBatchLimit) continue;
+    if ((!scanning && state.bulkAlertVendors[entry.catalog.vendor]) ||
+        (!marketRemaining && entry.catalog.store.key === 'hmarket')) continue;
     if ((alert.photoRetryAt ?? 0) > Date.now()) continue;
     const priority = alertPriority(alert);
     if (!best || priority > best.priority) best = { ...entry, key, alert, priority };
@@ -761,7 +765,7 @@ function nextQueuedPhoto(queue, state, sentCounts) {
 
 async function runPhotoQueue(queue, sentCounts, isScanning, session, path, env) {
   const deadline = Date.now() + 22 * 60 * 1000;
-  let remaining = 120;
+  let marketRemaining = 120;
   let photoFailures = 0;
   const deferredWarnings = new Set();
   while (Date.now() < deadline) {
@@ -782,7 +786,7 @@ async function runPhotoQueue(queue, sentCounts, isScanning, session, path, env) 
             text: [
               `⚠️ دفعة تنبيهات كبيرة في ${warning.store} (${warning.district})`,
               `وصل الفحص إلى ${warning.count} منتجًا مؤهلًا لتنبيه جديد في جولة واحدة.`,
-              `بتنرسل العروض تدريجيًا بحد ${storeBatchLimit} منتجًا لكل جولة، والباقي يبقى في الطابور ما دام العرض ساريًا.`,
+              'بتنرسل العروض تدريجيًا أثناء الفحص، والباقي يكمل مع الجولة التالية ما دام العرض ساريًا.',
             ].join('\n'),
           }, env);
           if (!result?.message_id) throw new TelegramDeliveryUnconfirmed('Telegram bulk alert warning delivery could not be confirmed');
@@ -800,7 +804,7 @@ async function runPhotoQueue(queue, sentCounts, isScanning, session, path, env) 
       await sleep(4500);
       continue;
     }
-    const next = remaining ? nextQueuedPhoto(queue, session.state, sentCounts) : null;
+    const next = nextQueuedPhoto(queue, session.state, isScanning(), marketRemaining);
     if (!next) {
       if (!isScanning()) return;
       await sleep(200);
@@ -813,7 +817,8 @@ async function runPhotoQueue(queue, sentCounts, isScanning, session, path, env) 
     checkpoint(path, session.state);
     let result;
     try {
-      result = await sendProductAlert(alert, catalog, env, () => pending()[sku] === alert);
+      result = await sendProductAlert(alert, catalog, env, () => pending()[sku] === alert &&
+        (isScanning() || !session.state.bulkAlertVendors[catalog.vendor]));
     } catch (error) {
       if (error instanceof TelegramRateLimit) {
         session.state.telegramSendRetryAt = error.retryAt;
@@ -854,7 +859,7 @@ async function runPhotoQueue(queue, sentCounts, isScanning, session, path, env) 
     const count = sentCounts.get(store.key) ?? { photo: 0, text: 0 };
     count[result]++;
     sentCounts.set(store.key, count);
-    remaining--;
+    if (store.key === 'hmarket') marketRemaining--;
     const total = count.photo + count.text;
     if (result === 'text') console.log(`${store.name}: sent alert ${sku} without a photo`);
     if (total === 1 || total % 10 === 0) {

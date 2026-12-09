@@ -294,14 +294,18 @@ test('starts Telegram delivery during scanning and takes the biggest available d
   assert.deepEqual(state.vendors.market.pending, {});
 });
 
-test('warns at 700 distinct new alerts and sends the largest discounts within a capped batch', () => {
+test('warns at 700 new alerts, sends beyond 40 in priority order, and holds the rest after scanning', () => {
   const { state, events } = runRateLimitTest('bulk');
   const deliveries = events.filter(event => event.startsWith('send-'));
   assert.deepEqual(deliveries.slice(0, 3), ['send-EARLY', 'send-bulk-warning', 'send-THRESHOLD']);
-  assert.equal(deliveries.length, 42);
+  const othaimDeliveries = deliveries.filter(event => event !== 'send-bulk-warning' && event !== 'send-PANDA01');
+  assert.ok(othaimDeliveries.length > 40);
   assert.ok(deliveries.includes('send-PANDA01'));
   assert.ok(events.indexOf('send-EARLY') < events.indexOf('threshold-section-read'));
-  assert.equal(Object.keys(state.vendors.othaim.pending).length, 661);
+  const pending = Object.keys(state.vendors.othaim.pending).length;
+  assert.ok(pending > 0);
+  assert.equal(pending + othaimDeliveries.length, 701);
+  assert.equal(state.bulkAlertVendors.othaim, true);
   assert.equal(state.vendors.othaim.prices.AFTER.price, 200);
   assert.equal(state.bulkAlertWarnings, undefined);
 });
