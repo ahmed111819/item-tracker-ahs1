@@ -21,6 +21,9 @@ const stores = [
 const safeSku = /^[A-Z\d]+(?:[-/][A-Z\d]+)*$/i;
 const strongDiscountThreshold = 70;
 const bulkAlertThreshold = 700;
+const storeBatchLimit = 40;
+const storeMessageDelay = 8000;
+const othaimRecoveryFile = new URL('./hmarket-recover-239.json', import.meta.url);
 const maxTelegramAttempts = 4;
 const checkpointRetry = new Int32Array(new SharedArrayBuffer(4));
 const saudiHour = new Intl.DateTimeFormat('en', { timeZone: 'Asia/Riyadh', hour: '2-digit', hourCycle: 'h23' });
@@ -169,7 +172,7 @@ function storeBlocks(state) {
 }
 
 export function reconcile(state, catalog, products, {
-  baseline, keepUnseen = false, sent, now = Date.now(), suppressNewAlerts = false,
+  baseline, keepUnseen = false, sent, now = Date.now(),
 } = {}) {
   const store = catalog.store ?? stores[0];
   const overnightStore = store.key === 'othaim' || store.key === 'panda';
@@ -197,11 +200,6 @@ export function reconcile(state, catalog, products, {
       ...(quantitySignature ? { quantitySignature } : {}),
     };
     const queued = old.pending[sku];
-    if (suppressNewAlerts) {
-      if (queued?.product.price !== product.price ||
-          (queued.quantitySignature && queued.quantitySignature !== quantitySignature)) delete pending[sku];
-      continue;
-    }
     delete pending[sku];
     const block = Object.hasOwn(blocks, sku) ? blocks[sku] : null;
     if (block && product.price * 100 > block.price * 95) continue;
@@ -240,6 +238,29 @@ function isNewQueuedAlert(alert, previous) {
     (alert.strong && !previous.strong) || (alert.drop !== null && previous.drop === null) ||
     (alert.released && !previous.released) ||
     (alert.quantitySignature && alert.quantitySignature !== previous.quantitySignature);
+}
+
+export function recoverOthaimAlerts(state, catalog, products, sent, recovery) {
+  if (state.othaimRun239Recovered || catalog.vendor !== recovery.vendor) return [];
+  const vendor = state.vendors[catalog.vendor];
+  const blocks = storeBlocks(state)[catalog.store.key] ?? {};
+  const restored = [];
+  for (const [sku, saved] of Object.entries(recovery.products)) {
+    const product = products.get(sku);
+    if (!product || product.price !== saved.price || sent.has(sku) || vendor.pending[sku] || Object.hasOwn(blocks, sku)) continue;
+    const strong = Boolean(saved.strong && vendor.prices[sku]?.strong);
+    const drop = saved.previous ? discount(product.price, saved.previous) : null;
+    const quantityOffers = product.quantityOffers ?? [];
+    const quantitySignature = saved.quantitySignature === JSON.stringify(quantityOffers) ? saved.quantitySignature : null;
+    if (!strong && drop === null && !quantitySignature) continue;
+    vendor.pending[sku] = {
+      product, strong, drop, previous: saved.previous ?? null,
+      ...(quantitySignature ? { quantitySignature, quantityOffers } : {}),
+    };
+    restored.push(sku);
+  }
+  state.othaimRun239Recovered = true;
+  return restored;
 }
 
 export function formatAlert({ product, strong, drop, previous, released, quantityOffers = [] }, catalog) {
@@ -631,8 +652,9 @@ async function runScans(session, path, env, live, limit) {
       const baseline = previousVendor?.prices ?? {};
       const previousPending = previousVendor?.pending ?? {};
       const guardBulkAlerts = store.key === 'othaim' || store.key === 'panda';
+      const rankBacklog = guardBulkAlerts && Object.keys(previousPending).length >= storeBatchLimit;
       const newAlerts = new Set();
-      let bulkAlertsStopped = false;
+      let bulkWarningQueued = false;
       const sent = new Map();
       const totalSections = limit ? Math.min(limit, catalog.sections.length) : catalog.sections.length;
       console.log(`Scanning ${totalSections} sections for ${store.name} / ${catalog.city} / ${catalog.district}`);
@@ -640,35 +662,22 @@ async function runScans(session, path, env, live, limit) {
         limit,
         onSection: live ? changed => {
           session.state = reconcile(session.state, catalog, changed, {
-            baseline, keepUnseen: true, sent, now: scanStartedAt, suppressNewAlerts: bulkAlertsStopped,
+            baseline, keepUnseen: true, sent, now: scanStartedAt,
           });
-          if (bulkAlertsStopped) return;
           const pending = session.state.vendors[catalog.vendor].pending;
-          if (guardBulkAlerts) {
+          if (guardBulkAlerts && !bulkWarningQueued) {
             for (const sku of changed.keys()) {
               if (pending[sku] && isNewQueuedAlert(pending[sku], previousPending[sku])) newAlerts.add(sku);
             }
             if (newAlerts.size >= bulkAlertThreshold) {
-              bulkAlertsStopped = true;
-              const blocks = storeBlocks(session.state)[store.key];
-              for (const sku of newAlerts) {
-                const alert = pending[sku];
-                const previous = previousPending[sku];
-                if (alert?.released && !previous?.released && !sent.has(sku)) blocks[sku] ??= alert.released;
-                if (previous && !sent.has(sku) && alert?.product.price === previous.product.price &&
-                    alert.quantitySignature === previous.quantitySignature) pending[sku] = previous;
-                else delete pending[sku];
-              }
-              for (const [key, entry] of queue) {
-                if (entry.catalog.vendor === catalog.vendor) queue.delete(key);
-              }
+              bulkWarningQueued = true;
               const warnings = session.state.bulkAlertWarnings ??= {};
               warnings[store.key] ??= { store: store.name, district: catalog.district, count: newAlerts.size };
-              console.warn(`${store.name}: stopped product alerts after ${newAlerts.size} new qualifying products in one scan`);
+              console.warn(`${store.name}: ${newAlerts.size} new qualifying products; delivery will continue in batches`);
               checkpoint(path, session.state);
-              return;
             }
           }
+          if (rankBacklog) return;
           for (const sku of changed.keys()) {
             const key = `${catalog.vendor}:${sku}`;
             if (pending[sku]) queue.set(key, { catalog, sku, sent });
@@ -686,6 +695,15 @@ async function runScans(session, path, env, live, limit) {
       if (live) {
         for (const sku of Object.keys(pending)) {
           if (!products.has(sku)) delete pending[sku];
+        }
+        if (store.key === 'othaim' && !session.state.othaimRun239Recovered && existsSync(othaimRecoveryFile)) {
+          const recovery = JSON.parse(readFileSync(othaimRecoveryFile, 'utf8'));
+          const restored = recoverOthaimAlerts(session.state, catalog, products, sent, recovery);
+          for (const sku of restored) queue.set(`${catalog.vendor}:${sku}`, { catalog, sku, sent });
+          if (restored.length) console.log(`${store.name}: restored ${restored.length} eligible alerts from run 239`);
+        }
+        if (rankBacklog) {
+          for (const sku of Object.keys(pending)) queue.set(`${catalog.vendor}:${sku}`, { catalog, sku, sent });
         }
       }
       const withPhoto = Object.values(pending).filter(alert => alert.product.image).length;
@@ -726,11 +744,14 @@ function alertPriority(alert) {
   );
 }
 
-function nextQueuedPhoto(queue, state) {
+function nextQueuedPhoto(queue, state, sentCounts) {
   let best;
   for (const [key, entry] of queue) {
     const alert = state.vendors[entry.catalog.vendor]?.pending[entry.sku];
     if (!alert) { queue.delete(key); continue; }
+    const storeKey = entry.catalog.store.key;
+    const count = sentCounts.get(storeKey);
+    if ((storeKey === 'othaim' || storeKey === 'panda') && (count?.photo ?? 0) + (count?.text ?? 0) >= storeBatchLimit) continue;
     if ((alert.photoRetryAt ?? 0) > Date.now()) continue;
     const priority = alertPriority(alert);
     if (!best || priority > best.priority) best = { ...entry, key, alert, priority };
@@ -759,9 +780,9 @@ async function runPhotoQueue(queue, sentCounts, isScanning, session, path, env) 
             chat_id: env.HMARKET_TELEGRAM_CHAT_ID,
             message_thread_id: env.HMARKET_TELEGRAM_TOPIC_ID || undefined,
             text: [
-              `⚠️ إيقاف دفعة تنبيهات ${warning.store} (${warning.district})`,
+              `⚠️ دفعة تنبيهات كبيرة في ${warning.store} (${warning.district})`,
               `وصل الفحص إلى ${warning.count} منتجًا مؤهلًا لتنبيه جديد في جولة واحدة.`,
-              'أوقفنا إرسال بقية تنبيهات المنتجات من هذه الجولة. راجع تغيّر الأسعار في المتجر.',
+              `بتنرسل العروض تدريجيًا بحد ${storeBatchLimit} منتجًا لكل جولة، والباقي يبقى في الطابور ما دام العرض ساريًا.`,
             ].join('\n'),
           }, env);
           if (!result?.message_id) throw new TelegramDeliveryUnconfirmed('Telegram bulk alert warning delivery could not be confirmed');
@@ -779,7 +800,7 @@ async function runPhotoQueue(queue, sentCounts, isScanning, session, path, env) 
       await sleep(4500);
       continue;
     }
-    const next = remaining ? nextQueuedPhoto(queue, session.state) : null;
+    const next = remaining ? nextQueuedPhoto(queue, session.state, sentCounts) : null;
     if (!next) {
       if (!isScanning()) return;
       await sleep(200);
@@ -824,8 +845,6 @@ async function runPhotoQueue(queue, sentCounts, isScanning, session, path, env) 
     sent.set(sku, alert.quantitySignature ?? null);
     photoFailures = 0;
     if (alert.released?.messageId) {
-      const blocks = storeBlocks(session.state)[store.key];
-      if (blocks?.[sku] === alert.released) delete blocks[sku];
       session.state.telegramKeyboardEdits ??= [];
       session.state.telegramKeyboardEdits.push({
         messageId: alert.released.messageId, sku, price: alert.released.price, store: store.key, name: alert.product.name,
@@ -841,7 +860,7 @@ async function runPhotoQueue(queue, sentCounts, isScanning, session, path, env) 
     if (total === 1 || total % 10 === 0) {
       console.log(`${store.name}: sent ${total} Telegram alerts; latest queued priority ${priority.toFixed(2)}%`);
     }
-    await sleep(4500);
+    await sleep(store.key === 'othaim' || store.key === 'panda' ? storeMessageDelay : 4500);
   }
 }
 
