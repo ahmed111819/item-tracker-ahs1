@@ -559,15 +559,17 @@ jobs:
           }
 
           launch_keeta
-          if [[ "$KEETA_CHECK_MODE" == catalog-alerts ]]; then
-            adb shell cmd locale set-app-locales "$app" --user 0 --locales ar-SA
+          if [[ "$KEETA_CHECK_MODE" == catalog-alerts || "$KEETA_SEQUENTIAL_RIBBON_CHECK" == true ]]; then
+            adb shell cmd locale set-app-locales "$app" --user 0 --locales ar-SA || true
             app_locales="$(adb shell cmd locale get-app-locales "$app" --user 0 | tr -d '\r')"
             if [[ "$app_locales" == *ar-SA* ]]; then
               echo "- Keeta Android app locale confirmed as ar-SA" | tee -a "$GITHUB_STEP_SUMMARY"
               launch_keeta
-            else
+            elif [[ "$KEETA_CHECK_MODE" == catalog-alerts ]]; then
               echo "::error::Android did not confirm the Arabic locale for Keeta."
               exit 1
+            else
+              echo "- Android did not confirm the per-app locale; checking Keeta’s Language screen." | tee -a "$GITHUB_STEP_SUMMARY"
             fi
           fi
           echo "- Keeta installed and its app process stayed running for the launch check" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -828,7 +830,12 @@ jobs:
                   print("- Address selection reopened while entering Account; confirming it before trying Account again.", flush=True)
                   if not complete_keeta_address(app_only, address_controls):
                       break
-                  app_only = [node for node in snapshot() if node.get("package") == app]
+                  for _ in range(3):
+                      app_only = [node for node in snapshot(compressed_only=True, dump_timeout=6)
+                                  if node.get("package") == app]
+                      if visible_labels_for_capture(app_only):
+                          break
+                      time.sleep(1)
                   if address_selector_is_visible(app_only):
                       continue
                   if any(re.fullmatch(language_control, caption(node), re.I) for node in app_only):
@@ -849,12 +856,17 @@ jobs:
               if not tap(app_only, language_control, language_actions, "Keeta Language", pause=3):
                   print("- Keeta Language control was not visible.", flush=True)
                   return False
-              language_nodes = [node for node in snapshot() if node.get("package") == app]
+              arabic_option = r"arabic|العربية|العربيّة|arabic\s*العربية|العربية\s*arabic"
+              for attempt in range(4):
+                  language_nodes = [node for node in snapshot(compressed_only=attempt < 3, dump_timeout=6)
+                                    if node.get("package") == app]
+                  if any(re.fullmatch(arabic_option, caption(node), re.I) for node in language_nodes):
+                      break
+                  time.sleep(1)
               capture_onboarding("language-options", visible_labels_for_capture(language_nodes))
               languages = " | ".join(dict.fromkeys(caption(node) for node in language_nodes if caption(node)))
               print("- Keeta Language screen: " + languages[:450], flush=True)
-              if not tap(language_nodes, r"arabic|العربية|العربيّة|arabic\s*العربية|العربية\s*arabic",
-                         language_actions, "Keeta Arabic", pause=3):
+              if not tap(language_nodes, arabic_option, language_actions, "Keeta Arabic", pause=3):
                   return False
 
               relaunched = False
@@ -2780,28 +2792,44 @@ jobs:
                       def read_arabic_ribbon_labels(rail, screen_height, *, psm="7"):
                           from concurrent.futures import ThreadPoolExecutor
 
+                          def recognize(tile_bytes, mode):
+                              try:
+                                  result = subprocess.run(
+                                      ["tesseract", "stdin", "stdout", "--psm", mode, "-l", "ara"],
+                                      input=tile_bytes, capture_output=True, timeout=5, check=True,
+                                      env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+                                  )
+                              except subprocess.SubprocessError:
+                                  return ""
+                              return " ".join(result.stdout.decode(errors="replace").split()).strip(" .|")
+
                           def read(piece):
                               x, tile, clipped = piece
                               buf = io.BytesIO()
                               tile.save(buf, format="PNG")
-                              try:
-                                  result = subprocess.run(
-                                      ["tesseract", "stdin", "stdout", "--psm", psm, "-l", "ara"],
-                                      input=buf.getvalue(), capture_output=True, timeout=5, check=True,
-                                      env={**os.environ, "OMP_THREAD_LIMIT": "1"},
-                                  )
-                              except subprocess.SubprocessError:
-                                  return x, None, "", clipped
-                              label = " ".join(result.stdout.decode(errors="replace").split())
-                              return x, match_ribbon_label(label), label, clipped
+                              tile_bytes = buf.getvalue()
+                              label = recognize(tile_bytes, psm)
+                              name = match_ribbon_label(label)
+                              if name or clipped or psm != "7":
+                                  return x, name, label, False
+                              alternate = recognize(tile_bytes, "13")
+                              name = match_ribbon_label(alternate)
+                              if name:
+                                  return x, name, alternate, False
+                              if (4 <= len(label) <= 55 and re.fullmatch(r"[\u0621-\u064a\s]+", label)
+                                      and arabic_tab_key(label) == arabic_tab_key(alternate)):
+                                  return x, label, label, True
+                              return x, None, "", False
 
                           tabs = {}
                           visible_segments = arabic_ribbon_segments(rail)
                           with ThreadPoolExecutor(max_workers=4) as pool:
-                              for x, name, label, clipped in pool.map(read, visible_segments):
+                              for x, name, label, unmapped in pool.map(read, visible_segments):
                                   if name:
                                       remember_category_name(name, label, "arabic_ribbon_crop")
                                       tabs[name] = (x, screen_height * 104 // 640)
+                                      if unmapped and name not in coverage["unmapped_ribbon_names"]:
+                                          coverage["unmapped_ribbon_names"].append(name)
                           return tabs
 
                       def current_ribbon(png, desired=None):
