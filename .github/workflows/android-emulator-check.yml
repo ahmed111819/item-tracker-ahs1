@@ -20,6 +20,7 @@ on:
           - full-catalog
           - arabic-flower-check
           - onboarding-steps
+          - category-navigation-check
       send_full_alerts:
         description: "Send verified 70% or higher deals during the full scan"
         type: boolean
@@ -153,7 +154,7 @@ jobs:
           echo "$ANDROID_HOME/platform-tools" >>"$GITHUB_PATH"
 
       - name: Prepare category screen reader
-        if: ${{ inputs.check_mode == 'arabic-flower-check' || (inputs.check_mode || 'catalog-benchmark') == 'catalog-benchmark' || (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan') || inputs.check_mode == 'full-catalog' }}
+        if: ${{ inputs.check_mode == 'arabic-flower-check' || (inputs.check_mode || 'catalog-benchmark') == 'catalog-benchmark' || (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'category-navigation-check' }}
         timeout-minutes: 4
         shell: bash
         run: |
@@ -275,6 +276,7 @@ jobs:
           KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
           KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || (github.event_name == 'push' && github.event.head_commit.message == 'Verify the Arabic Keemart flower grid from Account language settings' && 'catalog-alerts') || ((github.event.head_commit.message == 'Start the timed full Keemart category scan' || github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || inputs.check_mode == 'full-catalog') && 'catalog-alerts') || (inputs.check_mode == 'arabic-flower-check' && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
           KEETA_SWIPE_PROBE: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify the Keemart top category strip' }}
+          KEETA_NAVIGATION_CHECK: ${{ inputs.check_mode == 'category-navigation-check' || (github.event_name == 'push' && github.event.head_commit.message == 'Verify all Keemart category tabs without OCR') }}
           KEETA_ONBOARDING_STEPS: ${{ inputs.check_mode == 'onboarding-steps' || (github.event_name == 'push' && github.event.head_commit.message == 'Capture Keeta onboarding and Arabic verification') }}
           KEETA_FLOWER_CHECK: ${{ (github.event_name == 'push' && github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader') || inputs.check_mode == 'arabic-flower-check' }}
           KEETA_SPEED_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Measure Keemart category navigation recovery' }}
@@ -580,11 +582,12 @@ jobs:
           flower_check = category_swipe_probe or os.environ['KEETA_FLOWER_CHECK'] == 'true'
           mode = 'catalog-alerts' if flower_check else os.environ["KEETA_CHECK_MODE"]
           speed_check = os.environ["KEETA_SPEED_CHECK"] == "true"
-          full_scan = speed_check or os.environ["KEETA_FULL_SCAN"] == "true"
+          navigation_check = os.environ["KEETA_NAVIGATION_CHECK"] == "true"
+          full_scan = speed_check or navigation_check or os.environ["KEETA_FULL_SCAN"] == "true"
           onboarding_steps = os.environ["KEETA_ONBOARDING_STEPS"] == "true"
           if onboarding_steps:
               mode = "locale-probe"
-          elif speed_check:
+          elif speed_check or navigation_check:
               mode = "catalog-alerts"
           full_alerts = os.environ["KEETA_FULL_ALERTS"] == "true"
           legal = re.compile(r"by continuing|i agree|i accept|بالمتابعة|أوافق|أقرّ", re.I)
@@ -2193,7 +2196,9 @@ jobs:
                       retry = index > len(targets)
                       if retry:
                           prior = coverage["categories"].get(category, {})
-                          if prior.get("status") not in retryable_categories and prior.get("cards"):
+                          if prior.get("status") == "tab_opened" or (
+                              prior.get("status") not in retryable_categories and prior.get("cards")
+                          ):
                               continue
                           actions.discard(f"benchmark open {category}")
                           print(f"- Retrying {category} after {prior['status']}.", flush=True)
@@ -2331,6 +2336,16 @@ jobs:
                               probe_category_strip(category)
                           if full_scan:
                               last_grid = category
+                          if navigation_check:
+                              coverage["categories"][category].update(
+                                  status="tab_opened", entered_via="category_strip" if entered_from_strip else "storefront",
+                                  seconds=round(time.monotonic() - category_started, 1),
+                              )
+                              if category in {"Fruits & Flowers", "Poultry", "Deodorants", "Home Appliances"}:
+                                  record_issue("verified-tab", category)
+                              print(f"- Opened and verified category tab: {category}", flush=True)
+                              save_progress()
+                              continue
                           grid_started = time.monotonic()
                           category_cards = set()
                           previous_frame = None
@@ -2544,6 +2559,13 @@ jobs:
                           else "partial_coverage" if coverage["categories_with_incomplete_reads"]
                           else "all_categories_read"
                       )
+                      if navigation_check:
+                          opened_tabs = [target for target in targets
+                                         if coverage["categories"].get(target, {}).get("status") == "tab_opened"]
+                          coverage["opened_tabs"] = opened_tabs
+                          coverage["tabs_not_opened"] = [target for target in targets if target not in opened_tabs]
+                          coverage["status"] = "all_tabs_opened" if len(opened_tabs) == len(targets) else "partial_navigation"
+                          print(f"- Navigation verification: {len(opened_tabs)}/{len(targets)} category tabs opened.", flush=True)
                       print(f"- Coverage: {coverage['categories_with_card_reads']}/{len(targets)} categories with card reads.", flush=True)
                       save_progress()
                   print(f"- Benchmark price pairs verified: {len(listing_names)}", flush=True)
@@ -2744,7 +2766,7 @@ jobs:
           retention-days: 2
 
       - name: Save full catalog timing and coverage
-        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery') }}
+        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: keeta-full-scan
