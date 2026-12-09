@@ -86,6 +86,18 @@ test('pending price drops stay queued at the same price and prices are scoped to
   assert.deepEqual(scan(state, product(450), { ...catalog, vendor: 'store-2' }).vendors['store-2'].pending, {});
 });
 
+test('discards a queued drop below 55% unless another rule independently qualifies', () => {
+  const item = product(600);
+  const state = scan(empty, item);
+  state.vendors[catalog.vendor].pending.SKU01 = { product: item, drop: 40, previous: 1000, strong: false };
+  assert.deepEqual(scan(state, item).vendors[catalog.vendor].pending, {});
+  const strong = scan(state, { ...item, original: 3000 }).vendors[catalog.vendor].pending.SKU01;
+  assert.equal(strong.strong, true);
+  assert.equal(strong.drop, null);
+  assert.equal(strong.previous, null);
+  assert.doesNotMatch(formatAlert(strong, catalog).caption, /الانخفاض منذ آخر رصد/);
+});
+
 test('discovers terminal categories and deduplicates complete pages across categories', async () => {
   const data = { props: { pageProps: {
     vendor: { externalId: catalog.vendor, isDarkstore: true },
@@ -320,11 +332,11 @@ test('does not stop a batch with 699 different products even when a SKU appears 
 
 test('recovers an incident alert once and skips a changed price and an already-sent product', () => {
   const products = new Map([['SKU01', product(200)], ['CHANGED', { ...product(900), sku: 'CHANGED' }],
-    ['SENT', { ...product(200), sku: 'SENT' }]]);
+    ['SENT', { ...product(200), sku: 'SENT' }], ['BELOW', { ...product(600), sku: 'BELOW' }]]);
   const state = reconcile(empty, othaimCatalog, products);
   state.vendors[catalog.vendor].pending = {};
   const recovery = { vendor: catalog.vendor, products: Object.fromEntries(
-    [...products.keys()].map(sku => [sku, { price: 200, previous: 1000 }]),
+    [...products.keys()].map(sku => [sku, { price: sku === 'BELOW' ? 600 : 200, previous: 1000 }]),
   ) };
   const sent = new Map([['SENT', null]]);
   assert.deepEqual(recoverOthaimAlerts(state, othaimCatalog, products, sent, recovery), ['SKU01']);

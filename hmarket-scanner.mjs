@@ -207,7 +207,8 @@ export function reconcile(state, catalog, products, {
     const alreadySent = sent?.has(sku);
     const isDrop = !alreadySent && product.price * 100 <= referencePrice * (100 - priceDropThreshold);
     const isNewStrong = !alreadySent && strong && (!previous?.strong || product.price < previous.price);
-    const keepQueued = !alreadySent && queued?.product.price === product.price && (queued.drop !== null || strong);
+    const queuedDrop = queued?.drop >= priceDropThreshold ? queued.drop : null;
+    const keepQueued = !alreadySent && queued?.product.price === product.price && (queuedDrop !== null || strong);
     const quantityAlert = quantitySignature && quantitySignature !== sent?.get(sku) &&
       (quantitySignature !== previous?.quantitySignature || quantitySignature === queued?.quantitySignature);
     const released = block ?? (queued?.released && product.price * 100 <= queued.released.price * 95 ? queued.released : null);
@@ -216,8 +217,8 @@ export function reconcile(state, catalog, products, {
       pending[sku] = {
         product,
         strong: strong && (!alreadySent || Boolean(block)),
-        drop: isDrop ? discount(product.price, referencePrice) : (keepQueued ? queued.drop : null),
-        previous: isDrop ? referencePrice : (keepQueued ? queued.previous : null),
+        drop: isDrop ? discount(product.price, referencePrice) : (keepQueued ? queuedDrop : null),
+        previous: isDrop ? referencePrice : (keepQueued && queuedDrop !== null ? queued.previous : null),
         ...(released ? { released } : {}),
         ...(quantityAlert ? { quantitySignature, quantityOffers: offers } : {}),
         ...(photoRetryAt ? { photoRetryAt } : {}),
@@ -249,12 +250,13 @@ export function recoverOthaimAlerts(state, catalog, products, sent, recovery) {
     const product = products.get(sku);
     if (!product || product.price !== saved.price || sent.has(sku) || vendor.pending[sku] || Object.hasOwn(blocks, sku)) continue;
     const strong = Boolean(saved.strong && vendor.prices[sku]?.strong);
-    const drop = saved.previous ? discount(product.price, saved.previous) : null;
+    const drop = product.price * 100 <= saved.previous * (100 - priceDropThreshold)
+      ? discount(product.price, saved.previous) : null;
     const quantityOffers = product.quantityOffers ?? [];
     const quantitySignature = saved.quantitySignature === JSON.stringify(quantityOffers) ? saved.quantitySignature : null;
     if (!strong && drop === null && !quantitySignature) continue;
     vendor.pending[sku] = {
-      product, strong, drop, previous: saved.previous ?? null,
+      product, strong, drop, previous: drop === null ? null : saved.previous,
       ...(quantitySignature ? { quantitySignature, quantityOffers } : {}),
     };
     restored.push(sku);
