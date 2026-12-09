@@ -2701,6 +2701,74 @@ jobs:
                           save_progress()
                           print(f"- Ribbon category {category}: tab opened; products visible={row['products_visible']}.", flush=True)
 
+                      def arabic_ribbon_segments(rail):
+                          from PIL import ImageOps
+                          gray = rail.convert("L")
+                          w, h = gray.size
+                          top, bottom = h * 11 // 43, h * 33 // 43
+                          band = gray.crop((0, top, w, bottom))
+                          active = [x for x in range(w) if any(band.getpixel((x, y)) < 170
+                                                               for y in range(1, band.height-1))]
+                          groups = []
+                          for x in active:
+                              if groups and x-groups[-1][1] <= max(7, w * 10 // 320):
+                                  groups[-1][1] = x
+                              else:
+                                  groups.append([x, x])
+                          pieces = []
+                          for left, right in groups:
+                              if right-left < w * 10 // 320:
+                                  continue
+                              image = band.crop((max(0,left-2), 0, min(w,right+3), band.height))
+                              padded = ImageOps.expand(image, border=max(3, w*5//320), fill=255)
+                              enlarged = padded.resize((padded.width*5, padded.height*5), Image.Resampling.LANCZOS)
+                              pieces.append(((left+right)//2, enlarged, left == 0 or right >= w-2))
+                          return pieces
+
+                      def match_ribbon_label(raw):
+                          label = " ".join(re.sub(r"[\u200e\u200f\u2066-\u2069]", "", raw).split())
+                          exact = category_for_tab(label)
+                          if exact:
+                              return exact
+                          from difflib import SequenceMatcher
+                          key = arabic_tab_key(label)
+                          if len(key) < 8:
+                              return None
+                          scores = sorted(
+                              (max(SequenceMatcher(None, key, arabic_tab_key(sample)).ratio()
+                                   for sample in aliases.split("|")), name)
+                              for name, aliases in arabic_category_aliases.items()
+                          )
+                          score, name = scores[-1]
+                          return name if score >= 0.76 and score - scores[-2][0] >= 0.11 else None
+
+                      def read_arabic_ribbon_labels(rail, screen_height):
+                          from concurrent.futures import ThreadPoolExecutor
+
+                          def read(piece):
+                              x, tile, clipped = piece
+                              buf = io.BytesIO()
+                              tile.save(buf, format="PNG")
+                              try:
+                                  result = subprocess.run(
+                                      ["tesseract", "stdin", "stdout", "--psm", "7", "-l", "ara"],
+                                      input=buf.getvalue(), capture_output=True, timeout=5, check=True,
+                                      env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+                                  )
+                              except subprocess.SubprocessError:
+                                  return x, None, "", clipped
+                              label = " ".join(result.stdout.decode(errors="replace").split())
+                              return x, match_ribbon_label(label), label, clipped
+
+                          tabs = {}
+                          visible_segments = arabic_ribbon_segments(rail)
+                          with ThreadPoolExecutor(max_workers=4) as pool:
+                              for x, name, label, clipped in pool.map(read, visible_segments):
+                                  if name:
+                                      remember_category_name(name, label, "arabic_ribbon_crop")
+                                      tabs[name] = (x, screen_height * 104 // 640)
+                          return tabs
+
                       def next_tab(previous_category):
                           seen = set()
                           tried = set()
@@ -2722,7 +2790,7 @@ jobs:
                                   sw, sh = screen.size
                                   rail = screen.crop((0, sh * 83 // 640, sw, sh * 126 // 640))
                                   underline = selected_tab_underline(screen)
-                              tabs = visible_tabs(rail, sh, read_accessibility=False)
+                              tabs = read_arabic_ribbon_labels(rail, sh) if arabic_catalog else {}
                               if not tabs:
                                   tabs = visible_tabs(rail, sh, read_accessibility=True)
                               add_visible_new_labels(tabs, sw, sh)
