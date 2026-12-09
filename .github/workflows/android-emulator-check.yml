@@ -2905,6 +2905,8 @@ jobs:
                               "Vegetables": "Poultry",
                               "Poultry": "Beef&Lamb",
                           }.get(previous_category)
+                          if required_next in passed:
+                              required_next = None
                           # Arabic tabs appear to the left of the active tab; drag right to reveal the next ones.
                           for _ in range(14):
                               if time.monotonic() >= trial_stop or foreground_is_keeta() is False:
@@ -2988,11 +2990,24 @@ jobs:
                           record_issue("ribbon-first-fruits-tile-failed", category)
                       else:
                           coverage["status"] = "reading"
+                          recovered_ribbon = False
                           while category is not None and time.monotonic() < trial_stop:
-                              passed.append(category)
-                              appeared.add(category)
-                              check_product_cards_visible(category)
+                              if category not in passed:
+                                  passed.append(category)
+                                  appeared.add(category)
+                                  check_product_cards_visible(category)
                               category, state = next_tab(category)
+                              if (not category and not recovered_ribbon and time.monotonic() < trial_stop
+                                      and state in {"ribbon_unavailable", "ribbon_labels_unreadable", "ribbon_address_blocked"}):
+                                  recovered_ribbon = True
+                                  record_issue("ribbon-reopening-via-link")
+                                  print("- Reopening Keemart through the share link and keeping verified categories.", flush=True)
+                                  recovered_storefront = open_storefront([], sizes)
+                                  if storefront_has_arabic_ui(recovered_storefront) and open_first_tile(recovered_storefront):
+                                      attempted[:] = passed
+                                      category, state = "Fruits & Flowers", "ribbon_recovered"
+                                  else:
+                                      state = "ribbon_link_reentry_failed"
                               if not category:
                                   coverage["status"] = state
                                   coverage["ribbon_end_verified"] = state == "ribbon_scroll_stopped"
