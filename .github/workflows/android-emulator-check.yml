@@ -276,6 +276,7 @@ jobs:
           KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
           KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || (github.event_name == 'push' && github.event.head_commit.message == 'Verify the Arabic Keemart flower grid from Account language settings' && 'catalog-alerts') || ((github.event.head_commit.message == 'Start the timed full Keemart category scan' || github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || inputs.check_mode == 'full-catalog') && 'catalog-alerts') || (inputs.check_mode == 'arabic-flower-check' && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
           KEETA_SWIPE_PROBE: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify the Keemart top category strip' }}
+          KEETA_TAB_THEME_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' }}
           KEETA_NAVIGATION_CHECK: ${{ inputs.check_mode == 'category-navigation-check' || (github.event_name == 'push' && github.event.head_commit.message == 'Verify all Keemart category tabs without OCR') }}
           KEETA_ONBOARDING_STEPS: ${{ inputs.check_mode == 'onboarding-steps' || (github.event_name == 'push' && github.event.head_commit.message == 'Capture Keeta onboarding and Arabic verification') }}
           KEETA_FLOWER_CHECK: ${{ (github.event_name == 'push' && github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader') || inputs.check_mode == 'arabic-flower-check' }}
@@ -582,7 +583,8 @@ jobs:
           flower_check = category_swipe_probe or os.environ['KEETA_FLOWER_CHECK'] == 'true'
           mode = 'catalog-alerts' if flower_check else os.environ["KEETA_CHECK_MODE"]
           speed_check = os.environ["KEETA_SPEED_CHECK"] == "true"
-          navigation_check = os.environ["KEETA_NAVIGATION_CHECK"] == "true"
+          tab_theme_check = os.environ["KEETA_TAB_THEME_CHECK"] == "true"
+          navigation_check = tab_theme_check or os.environ["KEETA_NAVIGATION_CHECK"] == "true"
           full_scan = speed_check or navigation_check or os.environ["KEETA_FULL_SCAN"] == "true"
           onboarding_steps = os.environ["KEETA_ONBOARDING_STEPS"] == "true"
           if onboarding_steps:
@@ -1599,9 +1601,9 @@ jobs:
                       "Pet Treat": "مكافآت الحيوانات الأليفة|مكافآت الحيوانات",
                       "Pet Supplies": "مستلزمات الحيوانات الأليفة|مستلزمات الحيوانات",
                       "Mobile & Computer Accessories": "إكسسوارات الجوال والكمبيوتر|ملحقات الجوال والكمبيوتر",
-                      "Headphones & Speakers": "سماعات الرأس ومكبرات الصوت",
-                      "Kitchen Appliances": "أجهزة المطبخ",
-                      "Home Appliances": "الأجهزة المنزلية",
+                      "Headphones & Speakers": "سماعات الرأس ومكبرات الصوت|السماعات",
+                      "Kitchen Appliances": "أجهزة المطبخ|اجهزة المطبخ",
+                      "Home Appliances": "الأجهزة المنزلية|أجهزة المنزل|اجهزة المنزل",
                   }
                   category_patterns = {
                       name: re.escape(name) + "|" + aliases for name, aliases in arabic_category_aliases.items()
@@ -1634,26 +1636,39 @@ jobs:
                   if full_scan or flower_check:
                       save_progress()
 
+                  def selected_tab_underline(image):
+                      width, height = image.size
+                      longest = ()
+                      # Both themes show a contiguous underline at the bottom of the top tab strip.
+                      for y in range(height * 118 // 640, height * 125 // 640):
+                          start = None
+                          for x in range(width + 1):
+                              red, green, blue = image.getpixel((x, y)) if x < width else (0, 0, 0)
+                              green_ink = green >= 145 and green - red >= 70 and green - blue >= 55
+                              pink_ink = red >= 224 and 170 <= green <= 236 and red - green >= 18 and blue - green >= 12
+                              if green_ink or pink_ink:
+                                  if start is None:
+                                      start = x
+                              elif start is not None:
+                                  if not longest or x - start > longest[1] - longest[0]:
+                                      longest = (start, x)
+                                  start = None
+                      return longest if longest and width * 0.035 <= longest[1]-longest[0] <= width * 0.60 else ()
+
                   def selected_category_tab(capture=None):
                       try:
                           if capture is None:
                               capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
                           with Image.open(io.BytesIO(capture)) as full:
                               w, h = full.size
-                              header = full.crop((0, h * 81 // 640, w, h * 134 // 640)).convert("RGB")
-                              # The selected category has a green underline below its label.
-                              underline = []
-                              for y in range(header.height * 2 // 3, header.height):
-                                  xs = [x for x in range(header.width)
-                                        if (color := header.getpixel((x, y)))[1] > 140
-                                        and color[1] > color[0] + 70 and color[1] > color[2] + 55]
-                                  if len(xs) > len(underline):
-                                      underline = xs
-                              if len(underline) < w * 4 // 100:
+                              screen = full.convert("RGB")
+                              bounds = selected_tab_underline(screen)
+                              if not bounds:
                                   return ""
-                              tile = header.crop((max(0, min(underline) - 12), 0,
-                                                  min(w, max(underline) + 13), header.height * 2 // 3))
-                              tile = tile.convert("L").resize((tile.width * 4, tile.height * 4), Image.Resampling.LANCZOS)
+                              left, right = bounds
+                              tile = screen.crop((max(0, left - w * 3 // 100), h * 88 // 640,
+                                                  min(w, right + w * 3 // 100), h * 118 // 640)).convert("L")
+                              tile = tile.resize((tile.width * 4, tile.height * 4), Image.Resampling.LANCZOS)
                               buffer = io.BytesIO()
                               tile.save(buffer, format="PNG")
                           result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7", "-l", "ara+eng"],
@@ -1670,6 +1685,16 @@ jobs:
 
                   english_categories = {category_key(name): name for name in category_patterns}
                   english_categories["waterandice"] = "Water & lce"
+                  arabic_letters = str.maketrans("أإآٱى", "ااااي")
+
+                  def arabic_tab_key(value):
+                      return category_key(value.translate(arabic_letters).replace("ـ", ""))
+
+                  arabic_labels = {}
+                  for name, alternatives in arabic_category_aliases.items():
+                      for label in alternatives.split("|"):
+                          if re.fullmatch(r"[\w\s]+", label):
+                              arabic_labels.setdefault(arabic_tab_key(label), set()).add(name)
 
                   def category_for_tab(label, *, tolerate_ocr=False):
                       key = category_key(label)
@@ -1677,8 +1702,13 @@ jobs:
                           (name for name, pattern in category_patterns.items()
                            if re.fullmatch(pattern, label, re.I)), None
                       )
-                      if exact or not tolerate_ocr or len(key) < 8:
+                      arabic_matches = arabic_labels.get(arabic_tab_key(label), ())
+                      if exact:
                           return exact
+                      if len(arabic_matches) == 1:
+                          return next(iter(arabic_matches))
+                      if not tolerate_ocr or len(key) < 8:
+                          return None
                       from difflib import SequenceMatcher
                       ranked = sorted(
                           (max(SequenceMatcher(None, key, category_key(alias)).ratio()
@@ -2233,7 +2263,10 @@ jobs:
                             f"{time.monotonic() - started:.1f}s.", flush=True)
                       return rows, frame, buttons, natural_flowers, capture, possible_high_discount
 
-                  if speed_check:
+                  if tab_theme_check:
+                      targets = ("Fruits & Flowers", "Vegetables", "Poultry", "Cake&Bread",
+                                 "Home Appliances", "Kitchen Appliances")
+                  elif speed_check:
                       targets = ("Fruits & Flowers", "Milk", "Frozen Food", "Frozen Poultry & Meat",
                                  "Pasta, Rice & Grains", "Cooking Needs")
                   else:
@@ -2329,13 +2362,18 @@ jobs:
                               save_progress()
                               continue
                           choice = []
-                          hunt_stop = min(deadline, time.monotonic() + 42) if full_scan else deadline
-                          duplicate_views = 0
-                          directions = (False, True) if full_scan else (False,)
+                          labels = visible_labels(nodes)
+                          visible_categories = {category_for_tab(label) for label in labels}
+                          near_bottom = bool(visible_categories.intersection(list(arabic_category_aliases)[-8:])) or any(
+                              re.search(r"تحسين خدمات كيمارت|أكمل الاستبيان|عروض عشانك|improve keemart|offers for you", label, re.I)
+                              for label in labels
+                          )
+                          directions = ((True, False) if near_bottom or retry else (False, True)) if full_scan else (False,)
                           for searching_up in directions:
                               duplicate_views = 0
                               previous_view = []
-                              for seek in range(16 if full_scan else 7):
+                              hunt_stop = min(deadline, time.monotonic() + 26) if full_scan else deadline
+                              for seek in range(14 if full_scan else 7):
                                   if time.monotonic() >= hunt_stop:
                                       break
                                   choice = [node for node in nodes if category_for_tab(caption(node)) == category]
@@ -2401,7 +2439,7 @@ jobs:
                                   status="tab_opened", entered_via="category_strip" if entered_from_strip else "storefront",
                                   seconds=round(time.monotonic() - category_started, 1),
                               )
-                              if category in {"Fruits & Flowers", "Poultry", "Deodorants", "Home Appliances"}:
+                              if tab_theme_check or category in {"Fruits & Flowers", "Poultry", "Deodorants", "Home Appliances"}:
                                   record_issue("verified-tab", category)
                               print(f"- Opened and verified category tab: {category}", flush=True)
                               save_progress()
@@ -2826,7 +2864,7 @@ jobs:
           retention-days: 2
 
       - name: Save full catalog timing and coverage
-        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check') }}
+        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check' || github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: keeta-full-scan
