@@ -1142,10 +1142,56 @@ jobs:
                          re.search(r"candy plum cherry tomato|طماطم الكرز", caption(node), re.I)
                          for node in current)
 
+          def confirm_address_over_product(current, used):
+              app_nodes = [node for node in current if node.get("package") == app]
+              if address_selector_is_visible(app_nodes):
+                  record_issue("confirm-address-over-product")
+                  return True, complete_keeta_address(app_nodes, used)
+              if not product_is_visible(current):
+                  return False, False
+              try:
+                  import io
+                  from PIL import Image
+                  png = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=5)
+                  with Image.open(io.BytesIO(png)) as screen:
+                      screen = screen.convert("RGB")
+                      w, h = screen.size
+                      band = screen.crop((w * 24 // 100, h * 531 // 640, w * 76 // 100, h * 570 // 640))
+                      yellow = sum(1 for x in range(band.width)
+                                   if (pixel := band.getpixel((x, band.height // 2)))[0] > 210
+                                   and pixel[1] > 150 and pixel[2] < 120)
+                      if yellow < band.width * 0.6:
+                          return False, False
+                      tile = band.convert("L").resize((band.width * 4, band.height * 4), Image.Resampling.LANCZOS)
+                      buf = io.BytesIO()
+                      tile.save(buf, format="PNG")
+                  result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7", "-l", "ara+eng"],
+                                          input=buf.getvalue(), capture_output=True, timeout=5, check=True,
+                                          env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+                  label = " ".join(result.stdout.decode(errors="replace").split())
+                  if not re.search(r"\bconfirm address\b|ت[أا]كيد العنوان", label, re.I):
+                      return False, False
+                  record_issue("confirm-address-over-product", capture=png)
+                  if "visual confirm address" not in used and try_android_input("tap", str(w // 2), str(h * 550 // 640)):
+                      used.add("visual confirm address")
+                      print("- Pressed Confirm address over the shared product.", flush=True)
+                      time.sleep(4)
+                      return True, True
+                  return True, False
+              except (ImportError, OSError, subprocess.SubprocessError):
+                  return False, False
+
           def wait_for_shared_item(current):
+              address_attempts = set()
               for attempt in range(9):
                   if recover_keeta_dialog(current, actions, "share link", link):
                       current = snapshot()
+                  address_visible, tapped_address = confirm_address_over_product(current, address_attempts)
+                  if address_visible:
+                      if not tapped_address:
+                          time.sleep(2)
+                      current = snapshot()
+                      continue
                   if product_is_visible(current):
                       return current
                   app_nodes = [node for node in current if node.get("package") == app]
@@ -1276,6 +1322,14 @@ jobs:
               storefront = []
               address_controls = set()
               for entry_attempt in range(1, 4):
+                  address_visible, tapped_address = confirm_address_over_product(current, address_controls)
+                  if address_visible:
+                      if tapped_address:
+                          current = snapshot()
+                          address_visible, _ = confirm_address_over_product(current, address_controls)
+                      if address_visible:
+                          print("- Address confirmation is still covering the shared product.", flush=True)
+                          current = []
                   if product_is_visible(current) and sizes:
                       width, height = map(int, sizes[-1])
                       arabic_product = any("طماطم الكرز" in caption(node) for node in current)
