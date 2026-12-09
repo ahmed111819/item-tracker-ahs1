@@ -1308,8 +1308,13 @@ jobs:
               print(f"- {label}: " + (" | ".join(text[:120] for text in labels[:limit]) or "no visible labels"), flush=True)
               return labels
 
+          def cart_screen_is_visible(nodes):
+              labels = visible_labels(nodes)
+              return any(re.fullmatch(r"(?:your )?cart is empty|empty cart|السلة فارغة|سلة التسوق فارغة|review order|مراجعة الطلب",
+                                      label, re.I) for label in labels)
+
           def storefront_is_visible(current):
-              if address_selector_is_visible(current):
+              if address_selector_is_visible(current) or cart_screen_is_visible(current):
                   return False
               labels = visible_labels(current)
               storefront_text = " ".join(labels)
@@ -1388,6 +1393,10 @@ jobs:
                   return nodes
               for attempt in range(3):
                   labels = " ".join(visible_labels(nodes))
+                  if cart_screen_is_visible(nodes):
+                      record_issue("unexpected-cart")
+                      print("- Returned from the cart through the Keemart share link.", flush=True)
+                      return open_storefront([], sizes)
                   if re.search(r"network (?:connection )?error|(?:check|verify).{0,18}network|خطأ في اتصال الشبكة|خطأ في الشبكة", labels, re.I):
                       record_issue("keeta-home-network-error")
                       print("- Bypassing the Keeta home error by opening the Keemart share link.", flush=True)
@@ -2272,6 +2281,17 @@ jobs:
                   else:
                       targets = tuple(arabic_category_aliases) if full_scan else ("Fruits & Flowers",)
                   coverage["planned_categories"] = list(targets)
+                  def safe_storefront_category_link(node, category):
+                      if category_for_tab(caption(node)) != category:
+                          return False
+                      bounds = [int(part) for part in re.findall(r"\d+", node.get("bounds", ""))]
+                      if len(bounds) != 4:
+                          return False
+                      x0, y0, x1, y1 = bounds
+                      center_y = (y0 + y1) // 2
+                      return (0 <= x0 < x1 <= width and height * 86 // 640 <= center_y <= height * 528 // 640
+                              and x1 - x0 <= width * 0.68 and y0 < y1 <= height)
+
                   retryable_categories = {
                       "category_link_not_found", "category_input_failed", "category_header_not_verified",
                       "storefront_recovery_failed", "unreadable_screen", "keeta_ui_unavailable",
@@ -2376,7 +2396,7 @@ jobs:
                               for seek in range(14 if full_scan else 7):
                                   if time.monotonic() >= hunt_stop:
                                       break
-                                  choice = [node for node in nodes if category_for_tab(caption(node)) == category]
+                                  choice = [node for node in nodes if safe_storefront_category_link(node, category)]
                                   if choice:
                                       break
                                   labels = visible_labels(nodes)
