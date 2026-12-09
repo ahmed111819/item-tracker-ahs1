@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { appendFileSync, readFileSync } from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 
 const mode = process.env.SCANNER_RATE_TEST;
 const exerciseButtons = mode === 'short';
@@ -14,6 +15,14 @@ const firstEdit = new Promise(resolve => { allowCatalog = resolve; });
 const firstPhoto = new Promise(resolve => { allowEdit = resolve; });
 let edits = 0;
 let photos = 0;
+let warningSent = false;
+if (mode === 'bulk') {
+  const timers = createRequire(import.meta.url)('node:timers/promises');
+  const wait = timers.setTimeout;
+  timers.setTimeout = (delay, ...args) => wait(delay === 8000 ? (warningSent ? 10 : 3500) :
+    delay === 4500 && warningSent ? 10 : delay, ...args);
+  syncBuiltinESMExports();
+}
 const success = result => Response.json({ ok: true, result });
 const limited = delay => Response.json({ ok: false, parameters: { retry_after: delay } }, { status: 429 });
 
@@ -57,7 +66,7 @@ globalThis.fetch = async (url, options) => {
         skus = ['AFTER'];
       }
       const items = skus.map(sku => ({
-        sku, name: sku, price: 2, originalPrice: market ? 2 : 10,
+        sku, name: sku, price: sku === 'THRESHOLD' ? 1 : 2, originalPrice: market ? 2 : 10,
         images: [{ url: 'https://hungerstation.dhmedia.io/photo.png' }],
       }));
       return Response.json({ items, meta: { totalCount, isLastPage: page * 100 >= totalCount } });
@@ -106,7 +115,6 @@ globalThis.fetch = async (url, options) => {
     const copy = JSON.parse(options.body.get('reply_markup')).inline_keyboard[1][0];
     assert.deepEqual(copy.copy_text, { text: title });
     if (exerciseBulk) {
-      assert.ok(title === 'EARLY' || title === 'PANDA01', `Unexpected alert during bulk hold: ${title}`);
       log(`send-${title}`);
       allowEdit();
       return mode === 'bulk-below' ? limited(120) : success({ message_id: photos });
@@ -168,6 +176,7 @@ globalThis.fetch = async (url, options) => {
       assert.match(payload.text, /700 منتج/);
       assert.equal(payload.reply_markup, undefined);
       log('send-bulk-warning');
+      warningSent = true;
       return success({ message_id: 30 });
     }
     assert.ok(exerciseFallback);

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { applyProductButton, formatAlert, productFrom, productKeyboard, readCatalog, reconcile, scanCatalog } from '../hmarket-scanner.mjs';
+import { applyProductButton, formatAlert, productFrom, productKeyboard, readCatalog, reconcile, recoverOthaimAlerts, scanCatalog } from '../hmarket-scanner.mjs';
 
 const catalog = { vendor: 'store-1', district: 'الربوة', city: 'الرياض', darkstore: 'true', sections: ['a', 'b'] };
 const product = (price, original = 800) => ({
@@ -221,7 +221,7 @@ function runRateLimitTest(mode) {
     const fixture = new URL('fixtures/hmarket-rate-limit.mjs', import.meta.url).href;
     const scanner = fileURLToPath(new URL('../hmarket-scanner.mjs', import.meta.url));
     const result = spawnSync(process.execPath, ['--import', fixture, scanner, '--send'], {
-      timeout: 20000,
+      timeout: 35000,
       encoding: 'utf8',
       env: {
         ...process.env,
@@ -294,11 +294,14 @@ test('starts Telegram delivery during scanning and takes the biggest available d
   assert.deepEqual(state.vendors.market.pending, {});
 });
 
-test('stops a store at 700 distinct new alerts and sends one warning after prior deliveries', () => {
+test('warns at 700 distinct new alerts and sends the largest discounts within a capped batch', () => {
   const { state, events } = runRateLimitTest('bulk');
-  assert.deepEqual(events.filter(event => event.startsWith('send-')), ['send-EARLY', 'send-bulk-warning', 'send-PANDA01']);
+  const deliveries = events.filter(event => event.startsWith('send-'));
+  assert.deepEqual(deliveries.slice(0, 3), ['send-EARLY', 'send-bulk-warning', 'send-THRESHOLD']);
+  assert.equal(deliveries.length, 42);
+  assert.ok(deliveries.includes('send-PANDA01'));
   assert.ok(events.indexOf('send-EARLY') < events.indexOf('threshold-section-read'));
-  assert.deepEqual(state.vendors.othaim.pending, {});
+  assert.equal(Object.keys(state.vendors.othaim.pending).length, 661);
   assert.equal(state.vendors.othaim.prices.AFTER.price, 200);
   assert.equal(state.bulkAlertWarnings, undefined);
 });
@@ -308,6 +311,20 @@ test('does not stop a batch with 699 different products even when a SKU appears 
   assert.deepEqual(events.filter(event => event.startsWith('send-')), ['send-EARLY']);
   assert.equal(Object.keys(state.vendors.othaim.pending).length, 699);
   assert.equal(state.bulkAlertWarnings, undefined);
+});
+
+test('recovers an incident alert once and skips a changed price and an already-sent product', () => {
+  const products = new Map([['SKU01', product(200)], ['CHANGED', { ...product(900), sku: 'CHANGED' }],
+    ['SENT', { ...product(200), sku: 'SENT' }]]);
+  const state = reconcile(empty, othaimCatalog, products);
+  state.vendors[catalog.vendor].pending = {};
+  const recovery = { vendor: catalog.vendor, products: Object.fromEntries(
+    [...products.keys()].map(sku => [sku, { price: 200, previous: 1000 }]),
+  ) };
+  const sent = new Map([['SENT', null]]);
+  assert.deepEqual(recoverOthaimAlerts(state, othaimCatalog, products, sent, recovery), ['SKU01']);
+  assert.equal(state.vendors[catalog.vendor].pending.SKU01.drop, 80);
+  assert.deepEqual(recoverOthaimAlerts(state, othaimCatalog, products, sent, recovery), []);
 });
 
 test('scans Panda with the existing bot and uses its own caption, link, and block button', () => {
