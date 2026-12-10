@@ -2674,9 +2674,20 @@ jobs:
 
                       results = [{"method": "column_ocr_with_controls", "seconds": round(baseline_seconds, 4),
                                   "rows": len(baseline), "matching_baseline": len(baseline)}]
-                      for scale in (2, 3):
+                      for scale, stacked in ((2, False), (3, False), (3, True)):
                           started = time.monotonic()
-                          tile = grid.resize((grid.width * scale, grid.height * scale), Image.Resampling.LANCZOS)
+                          block_height = (grid.height + 18) * scale
+                          if stacked:
+                              tile = Image.new("L", (((grid.width + 2) // 3) * scale, block_height * 3), "white")
+                              for column in range(3):
+                                  cropped = grid.crop((column * grid.width // 3, 0,
+                                                       (column + 1) * grid.width // 3, grid.height))
+                                  enlarged = cropped.resize((cropped.width * scale, cropped.height * scale),
+                                                            Image.Resampling.LANCZOS)
+                                  tile.paste(enlarged, (0, column * block_height))
+                          else:
+                              tile = grid.resize((grid.width * scale, grid.height * scale), Image.Resampling.LANCZOS)
+                          method = "stacked_ocr_3x" if stacked else f"single_ocr_{scale}x"
                           buffer = io.BytesIO()
                           tile.save(buffer, format="PNG")
                           words_by_column = [[], [], []]
@@ -2690,14 +2701,18 @@ jobs:
                               for word in csv.DictReader(io.StringIO(output.stdout.decode(errors="replace")), delimiter="\t"):
                                   if word["level"] != "5" or not word["text"]:
                                       continue
-                                  x = int(word["left"]) + int(word["width"]) // 2
-                                  column = min(2, x * 3 // tile.width)
-                                  word["top"] = str(int(word["top"]) * 3 // scale)
+                                  top = int(word["top"])
+                                  if stacked:
+                                      column, top = divmod(top, block_height)
+                                  else:
+                                      x = int(word["left"]) + int(word["width"]) // 2
+                                      column = min(2, x * 3 // tile.width)
+                                  word["top"] = str(top * 3 // scale)
                                   words_by_column[column].append(word)
                               rows = set().union(*(grid_rows_from_words(words) for words in words_by_column))
-                              results.append(measure(f"single_ocr_{scale}x", rows, started))
+                              results.append(measure(method, rows, started))
                           except subprocess.SubprocessError:
-                              results.append(measure(f"single_ocr_{scale}x", set(), started, failed=True))
+                              results.append(measure(method, set(), started, failed=True))
 
                       started = time.monotonic()
                       xml_rows = [[], [], []]
@@ -2789,7 +2804,8 @@ jobs:
                                   continue
                           else:
                               grid_address_taps.clear()
-                          if reader_benchmark and page % 4 == 0 and len(benchmark_samples) < 16:
+                          if (reader_benchmark and rows - category_cards and len(benchmark_samples) < 16
+                                  and (not benchmark_samples or page + 1 - benchmark_samples[-1]["viewport"] >= 3)):
                               sample = benchmark_grid_readers(capture, rows, read_seconds)
                               benchmark_samples.append({"viewport": page + 1, "more_detected": len(more_buttons), "methods": sample})
                               print("- Reader benchmark sample: " + json.dumps(benchmark_samples[-1], separators=(",", ":")), flush=True)
