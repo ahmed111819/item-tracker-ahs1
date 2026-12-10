@@ -179,7 +179,7 @@ jobs:
           fi
 
       - name: Start Telegram alert worker
-        if: ${{ github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' || (github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts))) }}
+        if: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' || (github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts))) || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with queued reading')) }}
         shell: bash
         env:
           KEEMART_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
@@ -412,6 +412,7 @@ jobs:
           KEETA_TAB_THEME_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' }}
           KEETA_SEQUENTIAL_RIBBON_CHECK: ${{ inputs.check_mode == 'sequential-ribbon-check' || (github.event_name == 'push' && contains(fromJSON('["Test sequential Keemart ribbon browsing","Verify Keemart mobile accessories tab","Capture the complete Keemart category strip","Run ten Keemart categories with Telegram alerts","Benchmark Keemart product readers","Benchmark queued Keemart readers","Run full Keemart scan with queued reading","Resume Keemart full scan first half","Resume Keemart first half from poultry"]'), github.event.head_commit.message)) }}
           KEETA_FULL_QUEUE_SCAN: ${{ github.event_name == 'push' && (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) }}
+          KEEMART_CHECKPOINT_TOKEN: ${{ github.event_name == 'push' && (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry') && secrets.GITHUB_TOKEN || '' }}
           KEETA_RIBBON_PART: ${{ matrix.ribbon_part }}
           KEETA_RIBBON_RESUME_OFFSET: ${{ github.event.head_commit.message == 'Resume Keemart first half from poultry' && '2' || '0' }}
           KEETA_QUEUE_BENCHMARK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Benchmark queued Keemart readers' }}
@@ -424,7 +425,7 @@ jobs:
           KEETA_FLOWER_CHECK: ${{ (github.event_name == 'push' && github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader') || inputs.check_mode == 'arabic-flower-check' }}
           KEETA_SPEED_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Measure Keemart category navigation recovery' }}
           KEETA_FULL_SCAN: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' }}
-          KEETA_FULL_ALERTS: ${{ github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) }}
+          KEETA_FULL_ALERTS: ${{ (github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with queued reading')) }}
           KEETA_SCREEN_PUBLIC_KEY: MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9WuqhkadqSumbrJHZpxY+0LgrsjsmaZdQjS2eJENkHnZqP5ZOdcOGfJddUkwK075J5b2TvpWdskORoJbyF3gb46F9pSGfUlhL2HIleB4sxFscjbOXOm+J7wYjm4iqKMdV9xbCZe9RKltwfRb/M+M7BKBhKPEJmaaE0dteWNwwskjA52onnxuMZdgKdNrCaTo7iiynJNoIcJwCBMcEo2wcHiwk2jmzbcPgBUs+HgixFMY+/f103kz80GCjoAxlTda0JCROvcFnlgyTlsRQf6RmR2P/Y4zuOq6YpplloAkcq2137iHvjOe/XWN50mQuIwSLg+yL2TVKvrP59qQMwylLOa4n3kpEldW5W6V6jSb11k9aCjdB5XXy38LgifXVJLe+g+tnRdmv5beui2PBTAZbxDMhGfI1A8K68YkBOEQaUBLWKaUShYCIraVADKaupvTknyWAkq6yhi5bKFTv5eLilIsQ/qlKmyFeDtMKUNIPKBY1t/xxHUUE4e42KU0E25XAgMBAAE=
         run: |
           export ANDROID_SERIAL=emulator-5554
@@ -1972,7 +1973,7 @@ jobs:
                       "Baby Food": "أغذية الأطفال|طعام الأطفال|أطعمة الأطفال",
                       "Diapers & Wipes": "الحفاضات والمناديل|الحفاظات والمناديل",
                       "Toiletries & Accessories": "مستلزمات العناية والإكسسوارات|أدوات العناية والإكسسوارات|العناية بالأطفال",
-                      "Laundry": "الغسيل",
+                      "Laundry": "الغسيل|غسيل|غسل الملابس",
                       "Cleaning": "التنظيف|المنظفات",
                       "Tissues & Rolls": "المناديل واللفائف|المناديل|المتاديل",
                       "Disposables": "مستلزمات الاستخدام الواحد|المستلزمات أحادية الاستخدام|المنتجات الاستهلاكية",
@@ -2425,8 +2426,9 @@ jobs:
                               return True
                       return False
 
-                  def read_colored_card_offers(capture, *, card_bounds=None):
+                  def read_colored_card_offers(capture, *, card_bounds=None, followup=None, rejections=None):
                       import csv
+                      from collections import Counter
                       from concurrent.futures import ThreadPoolExecutor
 
                       def recognize(tile, scale, page_mode, *, numeric=None):
@@ -2454,14 +2456,65 @@ jobs:
                           return sorted((y, " ".join(words).strip("\u200e\u200f\u2066\u2067\u2068\u2069"))
                                         for y, words in pairs.values())
 
+                      def choose_visible_price_pair(observations):
+                          votes = Counter(pair for pair in observations if pair)
+                          if len(votes) == 1:
+                              pair, votes_for = next(iter(votes.items()))
+                              if votes_for >= 2:
+                                  return pair
+                          return None
+
+                      def numeric_prices(tile, scale, count):
+                          text = "".join(line for _, line in recognize(tile, scale, 7, numeric="price"))
+                          values = re.findall(r"\d{1,4}\.\d{2}", text)
+                          return [Decimal(value) for value in values] if len(values) == count else []
+
+                      def separated_current_price(band):
+                          from PIL import ImageOps
+
+                          groups = []
+                          for y in range(band.height):
+                              red = [x for x in range(band.width)
+                                     if (pixel := band.getpixel((x, y)))[0] >= 170
+                                     and pixel[0] >= pixel[1] + 50 and pixel[0] >= pixel[2] + 55]
+                              if len(red) < max(5, band.width // 18):
+                                  continue
+                              if not groups or y > groups[-1][-1][0] + 1:
+                                  groups.append([])
+                              groups[-1].append((y, min(red), max(red)))
+                          if not groups:
+                              return None
+                          group = max(groups, key=len)
+                          left = max(0, min(row[1] for row in group) - 2)
+                          right = min(band.width, max(row[2] for row in group) + 3)
+                          top = max(0, group[0][0] - 3)
+                          bottom = min(band.height, group[-1][0] + 4)
+                          tile = ImageOps.expand(band.crop((left, top, right, bottom)).convert("L"), border=4, fill=255)
+                          first, second = (numeric_prices(tile, scale, 1) for scale in (3, 6))
+                          return first[0] if first and first == second else None
+
+                      def same_item_in_followup(screen, bounds):
+                          if not followup:
+                              return None
+                          try:
+                              with Image.open(io.BytesIO(followup)) as image:
+                                  repeated = image.convert("RGB")
+                              if repeated.size == screen.size and repeated.crop(bounds).tobytes() == screen.crop(bounds).tobytes():
+                                  return repeated
+                          except OSError:
+                              pass
+                          return None
+
                       def inspect_column(column):
                           with Image.open(io.BytesIO(capture)) as original:
                               screen = original.convert("RGB")
                           (left, right), badges = colored_discount_badges(screen, column)
                           span = right - left
                           checked = {}
+                          rejected = Counter()
                           for x0, y0, x1, y1 in badges:
                               if visible_first_order_chip(screen, left, right, y0):
+                                  rejected["first_order_or_special_chip"] += 1
                                   continue
                               percent = None
                               for lower in ((False, True) if arabic_catalog else (False,)):
@@ -2478,6 +2531,7 @@ jobs:
                                       percent = discounts[0]
                                       break
                               if percent is None:
+                                  rejected["badge_below_threshold_or_unreadable"] += 1
                                   continue
                               stop_y = next((badge[1] for badge in badges if badge[1] > y0 + span * 1.25),
                                             screen.height * 557 // 640)
@@ -2486,35 +2540,97 @@ jobs:
                               if text_bottom - text_top < span * 0.35:
                                   continue
                               region = screen.crop((left, text_top, right, text_bottom)).convert("L")
-                              price_band = screen.crop((left, y0 + int(span * .91),
-                                                        right, y0 + int(span * 1.16))).convert("L")
-                              price_reads = []
-                              for scale in (3, 6):
-                                  text = "".join(line for _, line in recognize(price_band, scale, 7, numeric="price"))
-                                  prices = re.findall(r"\d{1,4}\.\d{2}", text)
-                                  price_reads.append(text_price_pair([Decimal(value) for value in prices], percent)
-                                                     if len(prices) == 2 else None)
-                              first_pair, second_pair = price_reads
-                              displayed_pair = first_pair if first_pair == second_pair else None
+                              price_box = (left, y0 + int(span * .91), right, y0 + int(span * 1.16))
+                              price_band = screen.crop(price_box)
+                              body_cache = {}
+                              def body_lines(scale):
+                                  if scale not in body_cache:
+                                      body_cache[scale] = recognize(region, scale, 11)
+                                  return body_cache[scale]
+
+                              price_reads = [text_price_pair(numeric_prices(price_band.convert("L"), scale, 2), percent)
+                                             for scale in (3, 6)]
+                              displayed_pair = choose_visible_price_pair(price_reads)
+                              if displayed_pair is None:
+                                  price_reads.extend(text_price_pair(numeric_prices(price_band.convert("L"), scale, 2), percent)
+                                                     for scale in (4, 5))
+                                  displayed_pair = choose_visible_price_pair(price_reads)
+                              if displayed_pair is None:
+                                  current = separated_current_price(price_band)
+                                  if current:
+                                      original_votes = Counter()
+                                      for scale in (3, 4, 5, 6):
+                                          possible = set()
+                                          for y, label in body_lines(scale):
+                                              if not span * .10 <= y <= span * .44:
+                                                  continue
+                                              for word in re.findall(r"\d{1,4}\.\d{2}", label):
+                                                  previous = Decimal(word)
+                                                  if previous > current:
+                                                      pair = text_price_pair([current, previous], percent)
+                                                      if pair in price_reads:
+                                                          possible.add(pair)
+                                          if len(possible) == 1:
+                                              original_votes.update(possible)
+                                      if len(original_votes) == 1:
+                                          pair, votes = next(iter(original_votes.items()))
+                                          if votes >= 2:
+                                              displayed_pair = pair
+                              if displayed_pair is None:
+                                  identity_box = (left + span // 6, y0 + span // 7,
+                                                  right - span // 4, y0 + span * 2 // 3)
+                                  second_frame = same_item_in_followup(screen, identity_box)
+                                  if second_frame is not None:
+                                      if visible_first_order_chip(second_frame, left, right, y0):
+                                          rejected["first_order_or_special_chip"] += 1
+                                          continue
+                                      repeated_price = second_frame.crop(price_box).convert("L")
+                                      repeated_reads = [text_price_pair(numeric_prices(repeated_price, scale, 2), percent)
+                                                        for scale in (3, 6)]
+                                      repeated_pair = choose_visible_price_pair(repeated_reads)
+                                      if repeated_pair in price_reads:
+                                          displayed_pair = repeated_pair
                               if displayed_pair is None or not displayed_pair[1]:
+                                  rejected["displayed_prices_unconfirmed"] += 1
                                   continue
-                              readings = [parse_badge_card_lines(recognize(region, scale, 11), span, percent,
+
+                              readings = [parse_badge_card_lines(body_lines(scale), span, percent,
                                                                  displayed_pair=displayed_pair) for scale in (3, 4)]
-                              first, second = readings
-                              if (first and second and first[1:4] == second[1:4] and not first[4] and not second[4]
-                                      and category_key(first[0]) == category_key(second[0])):
-                                  checked[first] = (left, y0, right, min(text_bottom, y0 + int(span * 1.6)))
-                          return checked
+                              if any(offer and offer[4] for offer in readings):
+                                  rejected["first_order_label"] += 1
+                                  continue
+                              names = Counter(category_key(offer[0]) for offer in readings if offer)
+                              if max(names.values(), default=0) < 2:
+                                  for scale in (5, 6):
+                                      offer = parse_badge_card_lines(body_lines(scale), span, percent, displayed_pair=displayed_pair)
+                                      if offer:
+                                          readings.append(offer)
+                                          names[category_key(offer[0])] += 1
+                              matching = names.most_common(2)
+                              if any(offer and offer[4] for offer in readings):
+                                  rejected["first_order_label"] += 1
+                              elif (matching and matching[0][1] >= 2
+                                    and (len(matching) == 1 or matching[0][1] > matching[1][1])):
+                                  offer = next(offer for offer in readings if offer and category_key(offer[0]) == matching[0][0])
+                                  checked[offer] = (left, y0, right, min(text_bottom, y0 + int(span * 1.6)))
+                              else:
+                                  rejected["product_name_unconfirmed"] += 1
+                          return checked, rejected
 
                       try:
                           checked = {}
                           with ThreadPoolExecutor(max_workers=3) as workers:
-                              for column_offers in workers.map(inspect_column, range(3)):
+                              for column_offers, reasons in workers.map(inspect_column, range(3)):
                                   checked.update(column_offers)
+                                  if rejections is not None:
+                                      for reason, count in reasons.items():
+                                          rejections[reason] = rejections.get(reason, 0) + count
                           if card_bounds is not None:
                               card_bounds.update(checked)
                           return set(checked)
                       except (OSError, subprocess.SubprocessError, ValueError):
+                          if rejections is not None:
+                              rejections["ocr_error"] = rejections.get("ocr_error", 0) + 1
                           return set()
 
                   def confirm_visible_ocr_offers(capture, *, card_bounds=None):
@@ -2597,10 +2713,11 @@ jobs:
                       except (OSError, subprocess.SubprocessError, ValueError):
                           return set()
 
-                  def collect_visible_alerts(capture, eligible, card_bounds):
+                  def collect_visible_alerts(capture, eligible, card_bounds, *, followup=None, rejections=None):
                       eligible.clear()
                       card_bounds.clear()
-                      eligible.update(read_colored_card_offers(capture, card_bounds=card_bounds))
+                      eligible.update(read_colored_card_offers(capture, card_bounds=card_bounds,
+                                                               followup=followup, rejections=rejections))
                       new_offers = eligible - verified_alerts
                       if new_offers:
                           save_alert_photos(capture, new_offers, card_bounds)
@@ -3292,6 +3409,7 @@ jobs:
                       grid_address_taps = set()
                       high_discount_views = 0
                       verified_category_alerts = set()
+                      alert_rejections = {}
                       stop_reason = "viewport_limit"
                       pending_capture = None
                       read_cache = {"hits": 0} if optimize_grid else None
@@ -3310,12 +3428,13 @@ jobs:
                       queue_metrics = {"frames": 0, "duplicate_frames_skipped": 0, "wait_events": 0,
                                        "wait_seconds": 0.0, "reader_seconds": 0.0, "max_pending": 0, "errors": 0}
 
-                      def recognize_queued_frame(capture, high_discount_hint, native_results, card_bounds):
+                      def recognize_queued_frame(capture, high_discount_hint, native_results, card_bounds, followup):
                           began = time.monotonic()
                           rows = read_queued_price_rows(capture)
                           observed, eligible, skipped = native_results
                           if full_alerts and high_discount_hint:
-                              collect_visible_alerts(capture, eligible, card_bounds)
+                              collect_visible_alerts(capture, eligible, card_bounds, followup=followup,
+                                                     rejections=alert_rejections)
                           return rows, observed, eligible, skipped, time.monotonic() - began
 
                       def collect_queued_frame(*, measure_wait=False):
@@ -3420,13 +3539,18 @@ jobs:
                                           collect_queued_frame(measure_wait=True)
                                       native = (set(), set(), 0)
                                       native_boxes = {}
+                                      followup = None
                                       if full_alerts and high_discount_hint:
                                           high_discount_views += 1
-                                          native = verify_cards(keeta_ui(compressed_only=True, dump_timeout=6),
-                                                                card_bounds=native_boxes)
+                                          try:
+                                              repeated = capture_scan_screen(timeout=5)
+                                              if address_button_tile(repeated) is None:
+                                                  followup = repeated
+                                          except (OSError, subprocess.SubprocessError):
+                                              pass
                                       after_more = rows_before_first_more is not None and more_result_pages < 4
                                       future = price_reader.submit(recognize_queued_frame, capture, high_discount_hint,
-                                                                   native, native_boxes)
+                                                                   native, native_boxes, followup)
                                       queue.append((future, capture, page + 1, after_more, high_discount_hint))
                                       queue_metrics["frames"] += 1
                                       queue_metrics["max_pending"] = max(queue_metrics["max_pending"], len(queue))
@@ -3516,8 +3640,17 @@ jobs:
                               )
                               if optimize_grid and unchanged == 1:
                                   swipe_end = 260
-                              if not try_android_input("swipe", str(width * 155 // 320), str(height * 505 // 640),
-                                                       str(width * 155 // 320), str(height * swipe_end // 640), "490"):
+                              gesture = ("swipe", str(width * 155 // 320), str(height * 505 // 640),
+                                         str(width * 155 // 320), str(height * swipe_end // 640), "490")
+                              moved = try_android_input(*gesture)
+                              if not moved and full_queue_scan:
+                                  try:
+                                      after_failure = capture_scan_screen()
+                                      moved = (not same_grid_content(frame, grid_fingerprint(after_failure))
+                                               or try_android_input(*gesture))
+                                  except (OSError, subprocess.SubprocessError):
+                                      pass
+                              if not moved:
                                   stop_reason = "swipe_failed"
                                   record_issue("grid-swipe-failed", category, capture)
                                   break
@@ -3550,6 +3683,7 @@ jobs:
                               "unreadable_tab_frames": unreadable_tab_frames,
                               "possible_high_discount_viewports": high_discount_views,
                               "verified_alert_count": len(verified_category_alerts),
+                              "alert_rejections": alert_rejections,
                               "scroll_settle": {
                                   "swipes": len(settle_times), "seconds": round(sum(t for t, _ in settle_times), 2),
                                   "settled_early": sum(early for _, early in settle_times),
@@ -3564,10 +3698,89 @@ jobs:
                           print("- Grid settling: " + json.dumps(coverage["categories"][category]["scroll_settle"]), flush=True)
                       if full_queue_scan:
                           print(f"- Reader queue {category}: " + json.dumps(queue_metrics), flush=True)
+                          if alert_rejections:
+                              print(f"- Alert rejections {category}: " + json.dumps(alert_rejections), flush=True)
                       print(f"- Timing: {category} grid took {time.monotonic() - category_started:.1f}s; "
                             f"observed price cards: {len(category_cards)}", flush=True)
                       print(f"- {category} timing split: {grid_started-category_started:.1f}s navigation, "
                             f"{time.monotonic()-grid_started:.1f}s reading.", flush=True)
+
+                  class ScanCheckpoint:
+                      def __init__(self, part):
+                          from urllib.request import Request, urlopen
+                          from urllib.error import HTTPError
+                          from base64 import b64decode, b64encode
+
+                          repo = os.environ["GITHUB_REPOSITORY"]
+                          run = os.environ["GITHUB_RUN_ID"]
+                          if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not run.isdecimal() or part not in (0, 1):
+                              raise RuntimeError("Invalid checkpoint identifier")
+                          self.request, self.urlopen, self.http_error = Request, urlopen, HTTPError
+                          self.b64decode, self.b64encode = b64decode, b64encode
+                          self.url = f"https://api.github.com/repos/{repo}/contents/scans/{run}/part-{part}.json"
+                          self.branch = "keemart-alert-history"
+                          self.headers = {
+                              "Authorization": "Bearer " + os.environ["KEEMART_CHECKPOINT_TOKEN"],
+                              "Accept": "application/vnd.github+json",
+                              "Content-Type": "application/json",
+                          }
+                          self.completed, self.sha = self.read()
+                          self.dirty = False
+
+                      def read(self):
+                          try:
+                              req = self.request(self.url + "?ref=" + self.branch, headers=self.headers)
+                              with self.urlopen(req, timeout=10) as response:
+                                  envelope = json.load(response)
+                                  state = json.loads(self.b64decode(envelope["content"]))
+                                  return state["completed"], envelope["sha"]
+                          except self.http_error as error:
+                              if error.code == 404:
+                                  return {}, None
+                              raise
+
+                      def mark_complete(self, category, row):
+                          self.completed[category] = {
+                              "status": "no_screen_movement",
+                              "products_visible": bool(row.get("products_visible")),
+                              "card_reads": len(row.get("cards", [])),
+                              "more_presses": row.get("more_presses", 0),
+                              "verified_alert_count": row.get("verified_alert_count", 0),
+                          }
+                          self.dirty = True
+                          self.flush()
+
+                      def flush(self):
+                          if not self.dirty:
+                              return True
+                          for attempt in range(3):
+                              blob = self.b64encode(json.dumps({"completed": self.completed}, ensure_ascii=False,
+                                                               separators=(",", ":")).encode()).decode()
+                              payload = {"message": "Save Keemart scan checkpoint", "branch": self.branch, "content": blob}
+                              if self.sha:
+                                  payload["sha"] = self.sha
+                              try:
+                                  req = self.request(self.url, method="PUT", headers=self.headers,
+                                                     data=json.dumps(payload).encode())
+                                  with self.urlopen(req, timeout=10) as response:
+                                      self.sha = json.load(response)["content"]["sha"]
+                                  self.dirty = False
+                                  return True
+                              except self.http_error as error:
+                                  if error.code in (409, 422):
+                                      try:
+                                          remote, self.sha = self.read()
+                                          self.completed = {**remote, **self.completed}
+                                      except (OSError, ValueError, KeyError):
+                                          pass
+                                  elif error.code in (401, 403):
+                                      break
+                              except (OSError, ValueError, KeyError):
+                                  pass
+                              if attempt < 2:
+                                  time.sleep(attempt + 1)
+                          print("- GitHub checkpoint write will retry after the next completed category.", flush=True)
+                          return False
 
                   def sequential_ribbon_trial(storefront_nodes):
                       trial_started = time.monotonic()
@@ -3606,9 +3819,18 @@ jobs:
                           print(f"- Full scan part {ribbon_part + 1}: {len(coverage['planned_categories'])} planned tabs.", flush=True)
                       elif ten_category_pilot:
                           coverage["planned_categories"] = list(pilot_targets)
+                      checkpoint = ScanCheckpoint(ribbon_part) if full_queue_scan else None
                       passed = []
-                      attempted = []
-                      appeared = set()
+                      if checkpoint:
+                          for name in coverage["planned_categories"]:
+                              row = checkpoint.completed.get(name)
+                              if isinstance(row, dict) and row.get("status") == "no_screen_movement":
+                                  passed.append(name)
+                                  coverage["categories"][name] = dict(row, restored_from_checkpoint=True)
+                          coverage["restored_completed_categories"] = list(passed)
+                          print(f"- Restored {len(passed)} completed Keemart categories from this run.", flush=True)
+                      attempted = list(passed)
+                      appeared = set(passed)
                       coverage["mode"] = "sequential_ribbon"
                       coverage["opened_in_order"] = passed
                       coverage["tabs_attempted"] = attempted
@@ -4042,8 +4264,11 @@ jobs:
                           return None, "ribbon_next_tab_not_found"
 
                       category = "Fruits & Flowers"
-                      attempted.append(category)
-                      opened_initial_tile = open_first_tile(storefront_nodes)
+                      if category not in attempted:
+                          attempted.append(category)
+                      opened_initial_tile = bool(checkpoint and len(passed) == len(coverage["planned_categories"]))
+                      if not opened_initial_tile:
+                          opened_initial_tile = open_first_tile(storefront_nodes)
                       if not opened_initial_tile and time.monotonic() < trial_stop:
                           record_issue("ribbon-first-fruits-tile-retrying", category)
                           print("- Returning through the Keemart link and retrying the same Fruits & Flowers tile once.", flush=True)
@@ -4116,6 +4341,7 @@ jobs:
                           coverage["status"] = "reading"
                           screen_recoveries = 0
                           retried_missing_tabs = False
+                          retry_missing_target = False
                           while category is not None and time.monotonic() < trial_stop:
                               lost_grid = False
                               if category not in passed and (not full_queue_scan or category in coverage["planned_categories"]):
@@ -4124,8 +4350,16 @@ jobs:
                                   if ten_category_pilot or full_queue_scan:
                                       scan_product_grid(category, time.monotonic(), entered_from_strip=category != "Fruits & Flowers",
                                                         grid_deadline=trial_stop)
-                                      lost_grid = coverage["categories"][category]["status"] == "returned_to_storefront"
-                                      if lost_grid:
+                                      row = coverage["categories"][category]
+                                      lost_grid = row["status"] in {"returned_to_storefront", "swipe_failed", "unreadable_screen",
+                                                                      "address_popup_blocked"}
+                                      if checkpoint:
+                                          finished = row["status"] == "no_screen_movement" and not row["reader_queue"]["errors"]
+                                          if finished:
+                                              checkpoint.mark_complete(category, row)
+                                          else:
+                                              passed.pop()
+                                      elif lost_grid:
                                           passed.pop()
                                   else:
                                       check_product_cards_visible(category)
@@ -4136,6 +4370,9 @@ jobs:
                                   coverage["status"] = "part_categories_visited"
                                   break
                               next_target = pilot_targets[len(passed)] if ten_category_pilot else None
+                              if retry_missing_target:
+                                  next_target = next((name for name in coverage["planned_categories"] if name not in passed), None)
+                                  retry_missing_target = False
                               if lost_grid:
                                   category, state = None, "ribbon_returned_to_storefront"
                               else:
@@ -4146,13 +4383,14 @@ jobs:
                               recoverable = {"ribbon_unavailable", "ribbon_labels_unreadable", "ribbon_address_blocked"}
                               if full_queue_scan:
                                   recoverable.update(("ribbon_returned_to_storefront", "required_next_tab_not_verified",
-                                                      "ribbon_next_tab_not_found"))
+                                                      "ribbon_next_tab_not_found", "ribbon_swipe_failed"))
                               recover_screen = screen_recoveries < (12 if full_queue_scan else 1) and state in recoverable
                               if not category and time.monotonic() < trial_stop and (recover_screen or retry_missing):
                                   screen_recoveries += int(recover_screen)
                                   retried_missing_tabs |= retry_missing
                                   if retry_missing:
                                       coverage["ribbon_end_verified"] = True
+                                      retry_missing_target = True
                                       print("- Revisiting the ribbon for the remaining categories.", flush=True)
                                   record_issue("ribbon-reopening-via-link")
                                   reopened = False
@@ -4163,12 +4401,17 @@ jobs:
                                           reopened = open_first_tile(current)
                                   if not reopened:
                                       print("- Reopening Keemart through the share link and keeping verified categories.", flush=True)
-                                      recovered_storefront = open_storefront([], sizes)
-                                      recovered_language_matches = (
-                                          storefront_has_arabic_ui(recovered_storefront) == arabic_catalog
-                                          if ten_category_pilot or full_queue_scan else storefront_has_arabic_ui(recovered_storefront)
-                                      )
-                                      reopened = recovered_language_matches and open_first_tile(recovered_storefront)
+                                      for reentry in range(2 if full_queue_scan else 1):
+                                          recovered_storefront = open_storefront([], sizes)
+                                          recovered_language_matches = (
+                                              storefront_has_arabic_ui(recovered_storefront) == arabic_catalog
+                                              if ten_category_pilot or full_queue_scan else storefront_has_arabic_ui(recovered_storefront)
+                                          )
+                                          reopened = recovered_language_matches and open_first_tile(recovered_storefront)
+                                          if reopened or not full_queue_scan:
+                                              break
+                                          if reentry == 0:
+                                              time.sleep(2)
                                   if reopened:
                                       attempted[:] = passed
                                       category, state = "Fruits & Flowers", "ribbon_recovered"
@@ -4185,6 +4428,7 @@ jobs:
                       ]
                       coverage["navigation_seconds"] = round(time.monotonic() - trial_started, 1)
                       if full_queue_scan:
+                          coverage["checkpoint_saved"] = checkpoint.flush()
                           coverage["categories_with_incomplete_reads"] = [
                               name for name in coverage["planned_categories"]
                               if coverage["categories"].get(name, {}).get("status") != "no_screen_movement"
@@ -4484,7 +4728,9 @@ jobs:
                   }
                   if sequential_ribbon_check:
                       sequential_ribbon_trial(storefront)
-                      raise SystemExit(1 if coverage.get("status") == "ribbon_device_unavailable" else 0)
+                      incomplete = full_queue_scan and (coverage.get("categories_with_incomplete_reads")
+                                                        or not coverage.get("checkpoint_saved", False))
+                      raise SystemExit(1 if incomplete or coverage.get("status") == "ribbon_device_unavailable" else 0)
                   if navigation_check and not tab_theme_check:
                       walk_category_inventory(storefront)
                       if not coverage.get("tabs_not_opened"):
@@ -4929,7 +5175,7 @@ jobs:
           exit "$scan_status"
 
       - name: Drain and report Telegram alerts
-        if: ${{ always() && github.run_attempt == '1' && ((github.event_name == 'push' && (github.event.head_commit.message == 'Run one verified Keemart deal scan' || ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts'))) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) }}
+        if: ${{ always() && (github.run_attempt == '1' && ((github.event_name == 'push' && (github.event.head_commit.message == 'Run one verified Keemart deal scan' || ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts'))) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with queued reading')) }}
         shell: bash
         run: |
           touch "$RUNNER_TEMP/keeta-alerts-done"
