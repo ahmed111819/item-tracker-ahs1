@@ -1689,10 +1689,10 @@ jobs:
                   discount_title_exclusions = re.compile(
                       r"out of stock|free delivery|only \d|day low|add to cart|options|select|sold out|per unit|"
                       r"first.order|voucher|combo deals|buy\s+\d+|متبق|نفد|غير متوفر|خيارات|أضف إلى السلة|"
-                      r"توصيل مجاني|الطلب الأول|قسيمة|اشتر\s+\d+", re.I,
+                      r"توصيل مجاني|الطلب الأول|قسيمة|اشتر\s+\d+|[أا]قل\s+سعر|سعر\s+\d+\s+يوم|lowest price", re.I,
                   )
 
-                  first_order_pattern = re.compile(r"first[\s-]*order|الطلب الأول|أول طلب", re.I)
+                  first_order_pattern = re.compile(r"first[\s-]*order|الطلب الأول|أول طلب|ل[أا]ول", re.I)
 
                   def text_price_pair(prices, percent):
                       positive = sorted({price for price in prices if price > 0})
@@ -2161,37 +2161,45 @@ jobs:
                       span = right - left
                       pixels = image.load()
                       blocks = []
-                      active = []
-                      # A discount badge is a filled orange/red patch on the left of a card.
-                      for y in range(height * 178 // 640, height * 548 // 640):
-                          colored = [
-                              x for x in range(left, left + span * 46 // 100)
-                              if (p := pixels[x, y])[0] >= 175 and p[0] >= p[1] + 66 and p[0] >= p[2] + 72 and p[1] < 155
-                          ]
-                          if len(colored) >= max(8, span * 11 // 100):
-                              active.append((y, min(colored), max(colored)))
-                          elif active:
-                              if span * 14 // 100 <= len(active) <= span * 44 // 100:
-                                  blocks.append((min(a[1] for a in active), active[0][0],
-                                                 max(a[2] for a in active) + 1, active[-1][0] + 1))
-                              active = []
-                      return (left, right), blocks
+                      reach = span * 36 // 100
+                      for edge in (left, right - reach):
+                          active = []
+                          for y in range(height * 170 // 640, height * 548 // 640 + 1):
+                              colored = [
+                                  x for x in range(edge, edge + reach)
+                                  if y < height * 548 // 640
+                                  and (p := pixels[x, y])[0] >= 175
+                                  and p[0] >= p[1] + 66 and p[0] >= p[2] + 72 and p[1] < 155
+                              ]
+                              if len(colored) >= max(8, span * 11 // 100):
+                                  active.append((y, min(colored), max(colored)))
+                              elif active and (y - active[-1][0] > 2 or y == height * 548 // 640):
+                                  badge_height = active[-1][0] - active[0][0] + 1
+                                  if span * 14 // 100 <= badge_height <= span * 44 // 100:
+                                      blocks.append((min(item[1] for item in active), active[0][0],
+                                                     max(item[2] for item in active) + 1, active[-1][0] + 1))
+                                  active = []
+                      return (left, right), sorted(blocks, key=lambda bounds: bounds[1])
 
-                  def parse_badge_card_lines(lines, span, percent):
+                  def parse_badge_card_lines(lines, span, percent, *, displayed_pair=None):
                       price = re.compile(r"(?<![\d.])\d{1,4}\.\d{2}(?![\d.])")
                       pairs = [(y, text, price.findall(text)) for y, text in lines if 0 <= y <= span * 0.55]
                       anchor = next((i for i, (_, _, values) in enumerate(pairs) if values), None)
-                      if anchor is None:
-                          return None
-                      price_y, _, values = pairs[anchor]
-                      values = list(values)
-                      for y, _, row_values in pairs[anchor + 1:]:
-                          if y - price_y > span * 0.063:
-                              break
-                          values.extend(row_values)
-                      pair = text_price_pair([Decimal(value) for value in values], percent)
-                      if not pair:
-                          return None
+                      if displayed_pair is not None:
+                          pair = displayed_pair
+                          price_y = pairs[anchor][0] if anchor is not None else span * 0.20
+                      else:
+                          if anchor is None:
+                              return None
+                          price_y, _, values = pairs[anchor]
+                          values = list(values)
+                          for y, _, row_values in pairs[anchor + 1:]:
+                              if y - price_y > span * 0.063:
+                                  break
+                              values.extend(row_values)
+                          pair = text_price_pair([Decimal(value) for value in values], percent)
+                          if not pair:
+                              return None
                       names = []
                       first_order = False
                       for y, label in lines:
@@ -2228,13 +2236,15 @@ jobs:
                       import csv
                       from concurrent.futures import ThreadPoolExecutor
 
-                      def recognize(tile, scale, page_mode, *, digits_only=False):
+                      def recognize(tile, scale, page_mode, *, numeric=None):
                           enlarged = tile.resize((tile.width * scale, tile.height * scale), Image.Resampling.LANCZOS)
                           source = io.BytesIO()
                           enlarged.save(source, format="PNG")
-                          cmd = ["tesseract", "stdin", "stdout", "--psm", str(page_mode), "-l", "ara+eng" if arabic_catalog else "eng", "tsv"]
-                          if digits_only:
-                              cmd[-1:-1] = ["-c", "tessedit_char_whitelist=0123456789٠١٢٣٤٥٦٧٨٩%٪"]
+                          lang = "eng" if numeric or not arabic_catalog else "ara+eng"
+                          cmd = ["tesseract", "stdin", "stdout", "--psm", str(page_mode), "-l", lang, "tsv"]
+                          if numeric:
+                              whitelist = "0123456789%" if numeric == "badge" else "0123456789."
+                              cmd[-1:-1] = ["-c", f"tessedit_char_whitelist={whitelist}"]
                           result = subprocess.run(cmd, input=source.getvalue(), capture_output=True, timeout=5, check=True,
                                                   env={**os.environ, "OMP_THREAD_LIMIT": "1"})
                           pairs = {}
@@ -2242,7 +2252,7 @@ jobs:
                               token = word["text"].translate(normalized_digits)
                               if word["level"] != "5" or not token:
                                   continue
-                              if float(word["conf"]) < 44 and (digits_only or not re.fullmatch(r"[#﷼⃁]+\d{1,4}\.\d{2}", token)):
+                              if not numeric and float(word["conf"]) < 44 and not re.fullmatch(r"[#﷼⃁]+\d{1,4}\.\d{2}", token):
                                   continue
                               key = tuple(word[part] for part in ("block_num", "par_num", "line_num"))
                               row = pairs.setdefault(key, [int(word["top"]) / scale, []])
@@ -2257,13 +2267,13 @@ jobs:
                           (left, right), badges = colored_discount_badges(screen, column)
                           span = right - left
                           checked = set()
-                          for i, (x0, y0, x1, y1) in enumerate(badges):
+                          for x0, y0, x1, y1 in badges:
                               percent = None
                               for lower in ((False, True) if arabic_catalog else (False,)):
                                   badge = discount_badge_tile(screen, (x0, y0, x1, y1), lower=lower)
                                   discounts = []
                                   for scale in (4, 5):
-                                      words = " ".join(line for _, line in recognize(badge, scale, 7, digits_only=True))
+                                      words = " ".join(line for _, line in recognize(badge, scale, 7, numeric="badge"))
                                       match = re.search(rf"(?<!\d)({high_discount_number})\s*[%٪]|[%٪]\s*({high_discount_number})(?!\d)", words)
                                       if match:
                                           observed_percent = int(next(value for value in match.groups() if value))
@@ -2274,13 +2284,25 @@ jobs:
                                       break
                               if percent is None:
                                   continue
-                              stop_y = badges[i + 1][1] if i + 1 < len(badges) else screen.height * 557 // 640
+                              stop_y = next((badge[1] for badge in badges if badge[1] > y0 + span * 1.25),
+                                            screen.height * 557 // 640)
                               text_top = y0 + int(span * 0.78)
                               text_bottom = min(stop_y, y0 + int(span * 2.05))
                               if text_bottom - text_top < span * 0.35:
                                   continue
                               region = screen.crop((left, text_top, right, text_bottom)).convert("L")
-                              readings = [parse_badge_card_lines(recognize(region, scale, 11), span, percent) for scale in (3, 4)]
+                              price_band = screen.crop((left, y0 + int(span * .91),
+                                                        right, y0 + int(span * 1.16))).convert("L")
+                              price_reads = []
+                              for scale in (3, 6):
+                                  text = "".join(line for _, line in recognize(price_band, scale, 7, numeric="price"))
+                                  prices = re.findall(r"\d{1,4}\.\d{2}", text)
+                                  price_reads.append(text_price_pair([Decimal(value) for value in prices], percent)
+                                                     if len(prices) == 2 else None)
+                              first_pair, second_pair = price_reads
+                              displayed_pair = first_pair if first_pair == second_pair else None
+                              readings = [parse_badge_card_lines(recognize(region, scale, 11), span, percent,
+                                                                 displayed_pair=displayed_pair) for scale in (3, 4)]
                               first, second = readings
                               if first and second and first[1:4] == second[1:4]:
                                   if category_key(first[0])[:12] == category_key(second[0])[:12]:
