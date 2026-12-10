@@ -1,5 +1,5 @@
 name: Android emulator check
-run-name: ${{ github.event.head_commit.message == 'Run full Keemart scan with queued reading' && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
+run-name: ${{ contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
 
 on:
   push:
@@ -143,7 +143,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Run full Keemart scan with queued reading' && '[0,1]' || '[0]') }}
+        ribbon_part: ${{ fromJSON(contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
     steps:
       - name: Install the Google Play Android 35 image
         shell: bash
@@ -179,7 +179,7 @@ jobs:
           fi
 
       - name: Start Telegram alert worker
-        if: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' || (github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts))) || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with queued reading')) }}
+        if: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' || (github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts))) || (github.event_name == 'push' && contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint"]'), github.event.head_commit.message))) }}
         shell: bash
         env:
           KEEMART_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
@@ -410,9 +410,10 @@ jobs:
           KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || (github.event_name == 'push' && github.event.head_commit.message == 'Verify the Arabic Keemart flower grid from Account language settings' && 'catalog-alerts') || ((github.event.head_commit.message == 'Start the timed full Keemart category scan' || github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || inputs.check_mode == 'full-catalog') && 'catalog-alerts') || (inputs.check_mode == 'arabic-flower-check' && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
           KEETA_SWIPE_PROBE: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify the Keemart top category strip' }}
           KEETA_TAB_THEME_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' }}
-          KEETA_SEQUENTIAL_RIBBON_CHECK: ${{ inputs.check_mode == 'sequential-ribbon-check' || (github.event_name == 'push' && contains(fromJSON('["Test sequential Keemart ribbon browsing","Verify Keemart mobile accessories tab","Capture the complete Keemart category strip","Run ten Keemart categories with Telegram alerts","Benchmark Keemart product readers","Benchmark queued Keemart readers","Run full Keemart scan with queued reading","Resume Keemart full scan first half","Resume Keemart first half from poultry"]'), github.event.head_commit.message)) }}
-          KEETA_FULL_QUEUE_SCAN: ${{ github.event_name == 'push' && (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) }}
-          KEEMART_CHECKPOINT_TOKEN: ${{ github.event_name == 'push' && (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry') && secrets.GITHUB_TOKEN || '' }}
+          KEETA_SEQUENTIAL_RIBBON_CHECK: ${{ inputs.check_mode == 'sequential-ribbon-check' || (github.event_name == 'push' && contains(fromJSON('["Test sequential Keemart ribbon browsing","Verify Keemart mobile accessories tab","Capture the complete Keemart category strip","Run ten Keemart categories with Telegram alerts","Benchmark Keemart product readers","Benchmark queued Keemart readers","Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint","Resume Keemart full scan first half","Resume Keemart first half from poultry"]'), github.event.head_commit.message)) }}
+          KEETA_FULL_QUEUE_SCAN: ${{ github.event_name == 'push' && (contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) }}
+          KEEMART_CHECKPOINT_TOKEN: ${{ github.event_name == 'push' && (contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry') && secrets.GITHUB_TOKEN || '' }}
+          KEEMART_RESUME_RUN: ${{ github.event.head_commit.message == 'Resume both Keemart scan parts from checkpoint' && '48554902529' || '' }}
           KEETA_RIBBON_PART: ${{ matrix.ribbon_part }}
           KEETA_RIBBON_RESUME_OFFSET: ${{ github.event.head_commit.message == 'Resume Keemart first half from poultry' && '2' || '0' }}
           KEETA_QUEUE_BENCHMARK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Benchmark queued Keemart readers' }}
@@ -425,7 +426,7 @@ jobs:
           KEETA_FLOWER_CHECK: ${{ (github.event_name == 'push' && github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader') || inputs.check_mode == 'arabic-flower-check' }}
           KEETA_SPEED_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Measure Keemart category navigation recovery' }}
           KEETA_FULL_SCAN: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' }}
-          KEETA_FULL_ALERTS: ${{ (github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with queued reading')) }}
+          KEETA_FULL_ALERTS: ${{ (github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) || (github.event_name == 'push' && contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint"]'), github.event.head_commit.message))) }}
           KEETA_SCREEN_PUBLIC_KEY: MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9WuqhkadqSumbrJHZpxY+0LgrsjsmaZdQjS2eJENkHnZqP5ZOdcOGfJddUkwK075J5b2TvpWdskORoJbyF3gb46F9pSGfUlhL2HIleB4sxFscjbOXOm+J7wYjm4iqKMdV9xbCZe9RKltwfRb/M+M7BKBhKPEJmaaE0dteWNwwskjA52onnxuMZdgKdNrCaTo7iiynJNoIcJwCBMcEo2wcHiwk2jmzbcPgBUs+HgixFMY+/f103kz80GCjoAxlTda0JCROvcFnlgyTlsRQf6RmR2P/Y4zuOq6YpplloAkcq2137iHvjOe/XWN50mQuIwSLg+yL2TVKvrP59qQMwylLOa4n3kpEldW5W6V6jSb11k9aCjdB5XXy38LgifXVJLe+g+tnRdmv5beui2PBTAZbxDMhGfI1A8K68YkBOEQaUBLWKaUShYCIraVADKaupvTknyWAkq6yhi5bKFTv5eLilIsQ/qlKmyFeDtMKUNIPKBY1t/xxHUUE4e42KU0E25XAgMBAAE=
         run: |
           export ANDROID_SERIAL=emulator-5554
@@ -1417,7 +1418,7 @@ jobs:
               except (ImportError, OSError, subprocess.SubprocessError):
                   return False, False
 
-          def wait_for_shared_item(current):
+          def wait_for_shared_item(current, *, allow_storefront=False):
               address_attempts = set()
               for attempt in range(9):
                   if recover_keeta_dialog(current, actions, "share link", link):
@@ -1428,7 +1429,7 @@ jobs:
                           time.sleep(2)
                       current = snapshot()
                       continue
-                  if product_is_visible(current):
+                  if product_is_visible(current) or (allow_storefront and storefront_is_visible(current)):
                       return current
                   app_nodes = [node for node in current if node.get("package") == app]
                   app_text = " ".join(map(caption, app_nodes))
@@ -1595,6 +1596,8 @@ jobs:
                       if address_visible:
                           print("- Address confirmation is still covering the shared product.", flush=True)
                           current = []
+                  if storefront_is_visible(current):
+                      return current
                   if product_is_visible(current) and sizes:
                       width, height = map(int, sizes[-1])
                       arabic_product = any("طماطم الكرز" in caption(node) for node in current)
@@ -1625,14 +1628,19 @@ jobs:
                               break
                       summarize(f"Storefront recovery screen {entry_attempt}", storefront, limit=15)
                   if entry_attempt < 3:
-                      opened = subprocess.run(
-                          ["adb", "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
-                           "-c", "android.intent.category.BROWSABLE", "-d", link],
-                          capture_output=True, text=True, timeout=35,
-                      )
+                      try:
+                          opened = subprocess.run(
+                              ["adb", "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
+                               "-c", "android.intent.category.BROWSABLE", "-d", link],
+                              capture_output=True, text=True, timeout=35,
+                          )
+                      except subprocess.SubprocessError:
+                          print(f"- Storefront entry retry {entry_attempt}: Android did not respond.", flush=True)
+                          current = []
+                          continue
                       print(f"- Storefront entry retry {entry_attempt}: URL exit code {opened.returncode}", flush=True)
                       time.sleep(4)
-                      current = wait_for_shared_item(snapshot())
+                      current = wait_for_shared_item(snapshot(), allow_storefront=True)
               return storefront
 
           def foreground_is_keeta():
@@ -1963,7 +1971,7 @@ jobs:
                       "Supplements": "المكملات|المكملات الغذائية",
                       "Self Medications": "أدوية العناية الذاتية|الأدوية الذاتية",
                       "المستلزمات الطبية": "المستلزمات الطبية|المستلزمات الطب",
-                      "First Aid": "الإسعافات الأولية",
+                      "First Aid": "الإسعافات الأولية|اسعافات اولية|الإسعاف الأولي|الإسعافات الاوليه",
                       "Medical Devices": "الأجهزة الطبية",
                       "Family Care & Planning": "العناية بالأسرة وتنظيمها|رعاية الأسرة وتنظيمها|العناية العائلية|العتاية العائلية",
                       "Sports & Nutrition": "الرياضة والتغذية",
@@ -3428,11 +3436,11 @@ jobs:
                       queue_metrics = {"frames": 0, "duplicate_frames_skipped": 0, "wait_events": 0,
                                        "wait_seconds": 0.0, "reader_seconds": 0.0, "max_pending": 0, "errors": 0}
 
-                      def recognize_queued_frame(capture, high_discount_hint, native_results, card_bounds, followup):
+                      def recognize_queued_frame(capture, native_results, card_bounds, followup):
                           began = time.monotonic()
                           rows = read_queued_price_rows(capture)
                           observed, eligible, skipped = native_results
-                          if full_alerts and high_discount_hint:
+                          if full_alerts:
                               collect_visible_alerts(capture, eligible, card_bounds, followup=followup,
                                                      rejections=alert_rejections)
                           return rows, observed, eligible, skipped, time.monotonic() - began
@@ -3549,7 +3557,7 @@ jobs:
                                           except (OSError, subprocess.SubprocessError):
                                               pass
                                       after_more = rows_before_first_more is not None and more_result_pages < 4
-                                      future = price_reader.submit(recognize_queued_frame, capture, high_discount_hint,
+                                      future = price_reader.submit(recognize_queued_frame, capture,
                                                                    native, native_boxes, followup)
                                       queue.append((future, capture, page + 1, after_more, high_discount_hint))
                                       queue_metrics["frames"] += 1
@@ -3717,7 +3725,8 @@ jobs:
                               raise RuntimeError("Invalid checkpoint identifier")
                           self.request, self.urlopen, self.http_error = Request, urlopen, HTTPError
                           self.b64decode, self.b64encode = b64decode, b64encode
-                          self.url = f"https://api.github.com/repos/{repo}/contents/scans/{run}/part-{part}.json"
+                          checkpoint_base = f"https://api.github.com/repos/{repo}/contents/scans"
+                          self.url = f"{checkpoint_base}/{run}/part-{part}.json"
                           self.branch = "keemart-alert-history"
                           self.headers = {
                               "Authorization": "Bearer " + os.environ["KEEMART_CHECKPOINT_TOKEN"],
@@ -3727,9 +3736,19 @@ jobs:
                           self.completed, self.sha = self.read()
                           self.dirty = False
 
-                      def read(self):
+                          resume_run = os.environ.get("KEEMART_RESUME_RUN", "")
+                          if resume_run and resume_run != run and not self.sha:
+                              if not resume_run.isdecimal():
+                                  raise RuntimeError("Invalid source run for checkpoint")
+                              self.completed, source_sha = self.read(f"{checkpoint_base}/{resume_run}/part-{part}.json")
+                              if not source_sha:
+                                  raise RuntimeError(f"Checkpoint for source run {resume_run}, part {part} was not found")
+                              self.dirty = True
+                              self.flush()
+
+                      def read(self, url=None):
                           try:
-                              req = self.request(self.url + "?ref=" + self.branch, headers=self.headers)
+                              req = self.request((url or self.url) + "?ref=" + self.branch, headers=self.headers)
                               with self.urlopen(req, timeout=10) as response:
                                   envelope = json.load(response)
                                   state = json.loads(self.b64decode(envelope["content"]))
@@ -4229,6 +4248,18 @@ jobs:
                                       time.sleep(1.5)
                                       if verify_pressed_ribbon_tab(name, baseline=png):
                                           return name, "tab_opened"
+                                  if full_queue_scan:
+                                      try:
+                                          retry_frame = capture_scan_screen(timeout=5)
+                                      except (OSError, subprocess.SubprocessError):
+                                          return None, "ribbon_device_unavailable"
+                                      if not has_keemart_header(retry_frame) and address_button_tile(retry_frame) is None:
+                                          _, _, _, retry_tabs = current_ribbon(retry_frame, desired=name)
+                                          point = retry_tabs.get(name)
+                                          if point and try_android_input("tap", str(point[0]), str(point[1])):
+                                              time.sleep(1.5)
+                                              if verify_pressed_ribbon_tab(name, baseline=png):
+                                                  return name, "tab_opened"
                                   coverage["categories"][name] = {"status": "tab_not_verified", "products_visible": False}
                                   failure_frame = None
                                   if full_queue_scan:
@@ -4341,7 +4372,7 @@ jobs:
                           coverage["status"] = "reading"
                           screen_recoveries = 0
                           retried_missing_tabs = False
-                          retry_missing_target = False
+                          retry_missing_target = bool(checkpoint and passed)
                           while category is not None and time.monotonic() < trial_stop:
                               lost_grid = False
                               if category not in passed and (not full_queue_scan or category in coverage["planned_categories"]):
@@ -4373,17 +4404,27 @@ jobs:
                               if retry_missing_target:
                                   next_target = next((name for name in coverage["planned_categories"] if name not in passed), None)
                                   retry_missing_target = False
+                              previous_category = category
                               if lost_grid:
                                   category, state = None, "ribbon_returned_to_storefront"
                               else:
-                                  category, state = next_tab(category, target=next_target)
+                                  category, state = next_tab(previous_category, target=next_target)
+                                  if full_queue_scan and state in {"ribbon_swipe_failed", "ribbon_device_unavailable"}:
+                                      try:
+                                          capture_scan_screen(timeout=6)
+                                      except (OSError, subprocess.SubprocessError):
+                                          pass
+                                      else:
+                                          print("- Retrying category navigation after Android responded.", flush=True)
+                                          category, state = next_tab(previous_category, target=next_target)
                               retry_missing = bool(full_queue_scan and state == "ribbon_scroll_stopped"
                                                    and len(passed) < len(coverage["planned_categories"])
                                                    and not retried_missing_tabs)
                               recoverable = {"ribbon_unavailable", "ribbon_labels_unreadable", "ribbon_address_blocked"}
                               if full_queue_scan:
                                   recoverable.update(("ribbon_returned_to_storefront", "required_next_tab_not_verified",
-                                                      "ribbon_next_tab_not_found", "ribbon_swipe_failed"))
+                                                      "ribbon_next_tab_not_found", "ribbon_swipe_failed",
+                                                      "ribbon_device_unavailable", "ribbon_stopped_without_other_tabs"))
                               recover_screen = screen_recoveries < (12 if full_queue_scan else 1) and state in recoverable
                               if not category and time.monotonic() < trial_stop and (recover_screen or retry_missing):
                                   screen_recoveries += int(recover_screen)
@@ -4401,20 +4442,28 @@ jobs:
                                           reopened = open_first_tile(current)
                                   if not reopened:
                                       print("- Reopening Keemart through the share link and keeping verified categories.", flush=True)
-                                      for reentry in range(2 if full_queue_scan else 1):
-                                          recovered_storefront = open_storefront([], sizes)
-                                          recovered_language_matches = (
-                                              storefront_has_arabic_ui(recovered_storefront) == arabic_catalog
-                                              if ten_category_pilot or full_queue_scan else storefront_has_arabic_ui(recovered_storefront)
-                                          )
-                                          reopened = recovered_language_matches and open_first_tile(recovered_storefront)
+                                      for reentry in range(3 if full_queue_scan else 1):
+                                          try:
+                                              if full_queue_scan and reentry:
+                                                  capture_scan_screen(timeout=6)
+                                                  subprocess.run(["adb", "shell", "am", "force-stop", app],
+                                                                 timeout=8, check=True, capture_output=True)
+                                                  time.sleep(2)
+                                              recovered_storefront = open_storefront([], sizes)
+                                              recovered_language_matches = (
+                                                  storefront_has_arabic_ui(recovered_storefront) == arabic_catalog
+                                                  if ten_category_pilot or full_queue_scan else storefront_has_arabic_ui(recovered_storefront)
+                                              )
+                                              reopened = recovered_language_matches and open_first_tile(recovered_storefront)
+                                          except (OSError, subprocess.SubprocessError):
+                                              reopened = False
                                           if reopened or not full_queue_scan:
                                               break
-                                          if reentry == 0:
-                                              time.sleep(2)
+                                          time.sleep(2)
                                   if reopened:
                                       attempted[:] = passed
                                       category, state = "Fruits & Flowers", "ribbon_recovered"
+                                      retry_missing_target |= bool(checkpoint)
                                   else:
                                       state = "ribbon_link_reentry_failed"
                               if not category:
@@ -5175,7 +5224,7 @@ jobs:
           exit "$scan_status"
 
       - name: Drain and report Telegram alerts
-        if: ${{ always() && (github.run_attempt == '1' && ((github.event_name == 'push' && (github.event.head_commit.message == 'Run one verified Keemart deal scan' || ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts'))) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with queued reading')) }}
+        if: ${{ always() && (github.run_attempt == '1' && ((github.event_name == 'push' && (github.event.head_commit.message == 'Run one verified Keemart deal scan' || ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts'))) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) || (github.event_name == 'push' && contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint"]'), github.event.head_commit.message))) }}
         shell: bash
         run: |
           touch "$RUNNER_TEMP/keeta-alerts-done"
@@ -5213,10 +5262,10 @@ jobs:
           retention-days: 2
 
       - name: Save full catalog timing and coverage
-        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check' || github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' || github.event.head_commit.message == 'Test sequential Keemart ribbon browsing' || github.event.head_commit.message == 'Verify Keemart mobile accessories tab' || github.event.head_commit.message == 'Capture the complete Keemart category strip' || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts' || github.event.head_commit.message == 'Benchmark Keemart product readers' || github.event.head_commit.message == 'Benchmark queued Keemart readers' || (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) || inputs.check_mode == 'sequential-ribbon-check') }}
+        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check' || github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' || github.event.head_commit.message == 'Test sequential Keemart ribbon browsing' || github.event.head_commit.message == 'Verify Keemart mobile accessories tab' || github.event.head_commit.message == 'Capture the complete Keemart category strip' || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts' || github.event.head_commit.message == 'Benchmark Keemart product readers' || github.event.head_commit.message == 'Benchmark queued Keemart readers' || (contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) || inputs.check_mode == 'sequential-ribbon-check') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ${{ (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) && format('keeta-full-scan-{0}', matrix.ribbon_part) || 'keeta-full-scan' }}
+          name: ${{ (contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) && format('keeta-full-scan-{0}', matrix.ribbon_part) || 'keeta-full-scan' }}
           path: ${{ runner.temp }}/keeta-full-scan.json
           if-no-files-found: warn
           retention-days: 2
@@ -5244,7 +5293,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ${{ (github.event.head_commit.message == 'Run full Keemart scan with queued reading' || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) && format('keeta-screen-encrypted-{0}', matrix.ribbon_part) || 'keeta-screen-encrypted' }}
+          name: ${{ (contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) && format('keeta-screen-encrypted-{0}', matrix.ribbon_part) || 'keeta-screen-encrypted' }}
           path: |
             ${{ runner.temp }}/keeta-screen.encrypted.json
             ${{ runner.temp }}/keeta-encrypted-issues/*.encrypted.json
