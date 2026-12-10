@@ -169,7 +169,7 @@ jobs:
           fi
 
       - name: Start Telegram alert worker
-        if: ${{ github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' || (github.run_attempt == '1' && ((github.event_name == 'push' && (github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts))) }}
+        if: ${{ github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' || (github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || github.event.head_commit.message == 'Run full Keemart scan with queued reading') || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts))) }}
         shell: bash
         env:
           KEEMART_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
@@ -278,7 +278,8 @@ jobs:
           KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || (github.event_name == 'push' && github.event.head_commit.message == 'Verify the Arabic Keemart flower grid from Account language settings' && 'catalog-alerts') || ((github.event.head_commit.message == 'Start the timed full Keemart category scan' || github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || inputs.check_mode == 'full-catalog') && 'catalog-alerts') || (inputs.check_mode == 'arabic-flower-check' && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
           KEETA_SWIPE_PROBE: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify the Keemart top category strip' }}
           KEETA_TAB_THEME_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' }}
-          KEETA_SEQUENTIAL_RIBBON_CHECK: ${{ inputs.check_mode == 'sequential-ribbon-check' || (github.event_name == 'push' && contains(fromJSON('["Test sequential Keemart ribbon browsing","Verify Keemart mobile accessories tab","Capture the complete Keemart category strip","Run ten Keemart categories with Telegram alerts","Benchmark Keemart product readers","Benchmark queued Keemart readers"]'), github.event.head_commit.message)) }}
+          KEETA_SEQUENTIAL_RIBBON_CHECK: ${{ inputs.check_mode == 'sequential-ribbon-check' || (github.event_name == 'push' && contains(fromJSON('["Test sequential Keemart ribbon browsing","Verify Keemart mobile accessories tab","Capture the complete Keemart category strip","Run ten Keemart categories with Telegram alerts","Benchmark Keemart product readers","Benchmark queued Keemart readers","Run full Keemart scan with queued reading"]'), github.event.head_commit.message)) }}
+          KEETA_FULL_QUEUE_SCAN: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with queued reading' }}
           KEETA_QUEUE_BENCHMARK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Benchmark queued Keemart readers' }}
           KEETA_READER_BENCHMARK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Benchmark Keemart product readers' }}
           KEETA_TEN_CATEGORY_PILOT: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts' }}
@@ -289,7 +290,7 @@ jobs:
           KEETA_FLOWER_CHECK: ${{ (github.event_name == 'push' && github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader') || inputs.check_mode == 'arabic-flower-check' }}
           KEETA_SPEED_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Measure Keemart category navigation recovery' }}
           KEETA_FULL_SCAN: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' }}
-          KEETA_FULL_ALERTS: ${{ github.run_attempt == '1' && ((github.event_name == 'push' && (github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) }}
+          KEETA_FULL_ALERTS: ${{ github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || github.event.head_commit.message == 'Run full Keemart scan with queued reading') || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) }}
           KEETA_SCREEN_PUBLIC_KEY: MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9WuqhkadqSumbrJHZpxY+0LgrsjsmaZdQjS2eJENkHnZqP5ZOdcOGfJddUkwK075J5b2TvpWdskORoJbyF3gb46F9pSGfUlhL2HIleB4sxFscjbOXOm+J7wYjm4iqKMdV9xbCZe9RKltwfRb/M+M7BKBhKPEJmaaE0dteWNwwskjA52onnxuMZdgKdNrCaTo7iiynJNoIcJwCBMcEo2wcHiwk2jmzbcPgBUs+HgixFMY+/f103kz80GCjoAxlTda0JCROvcFnlgyTlsRQf6RmR2P/Y4zuOq6YpplloAkcq2137iHvjOe/XWN50mQuIwSLg+yL2TVKvrP59qQMwylLOa4n3kpEldW5W6V6jSb11k9aCjdB5XXy38LgifXVJLe+g+tnRdmv5beui2PBTAZbxDMhGfI1A8K68YkBOEQaUBLWKaUShYCIraVADKaupvTknyWAkq6yhi5bKFTv5eLilIsQ/qlKmyFeDtMKUNIPKBY1t/xxHUUE4e42KU0E25XAgMBAAE=
         run: |
           export ANDROID_SERIAL=emulator-5554
@@ -613,7 +614,8 @@ jobs:
           ten_category_pilot = os.environ.get("KEETA_TEN_CATEGORY_PILOT") == "true"
           reader_benchmark = os.environ.get("KEETA_READER_BENCHMARK") == "true"
           queue_benchmark = os.environ.get("KEETA_QUEUE_BENCHMARK") == "true"
-          optimize_grid = ten_category_pilot or reader_benchmark or queue_benchmark
+          full_queue_scan = os.environ.get("KEETA_FULL_QUEUE_SCAN") == "true"
+          optimize_grid = ten_category_pilot or reader_benchmark or queue_benchmark or full_queue_scan
           onboarding_steps = os.environ["KEETA_ONBOARDING_STEPS"] == "true"
           if onboarding_steps:
               mode = "locale-probe"
@@ -1734,12 +1736,12 @@ jobs:
                       "Seafood": "المأكولات البحرية|الأسماك والمأكولات البحرية|بحريات",
                       "Imports": "المستوردات|المنتجات المستوردة|منتجات مستوردة",
                       "Frozen Food": "الأطعمة المجمدة|المجمدات",
-                      "Frozen Poultry & Meat": "الدواجن واللحوم المجمدة|لحوم ودواجن مجمدة",
+                      "Frozen Poultry & Meat": "الدواجن واللحوم المجمدة|لحوم ودواجن مجمدة|لحوم مجمدة",
                       "Pasta, Rice & Grains": "المعكرونة والأرز والحبوب|المكرونة والأرز والحبوب|المكرونة والرز والحبوب",
                       "Cooking Needs": "مستلزمات الطبخ|احتياجات الطبخ|أساسيات الطبخ",
                       "Sauces & Dressings": "الصلصات والتتبيلات|الصلصات",
                       "Spices & Seasoning": "البهارات والتوابل|التوابل والبهارات",
-                      "Spread, Honey & Jam": "العسل والمربى|الأطعمة القابلة للدهن والعسل والمربى",
+                      "Spread, Honey & Jam": "العسل والمربى|الأطعمة القابلة للدهن والعسل والمربى|منتجات قابلة للدهن",
                       "Flour & Baking Needs": "الدقيق ومستلزمات الخبز",
                       "Canned Food": "المعلبات|الأطعمة المعلبة",
                       "Instant Foods": "الأطعمة سريعة التحضير|وجبات سريعة التحضير",
@@ -1781,22 +1783,23 @@ jobs:
                       "Family Care & Planning": "العناية بالأسرة وتنظيمها|رعاية الأسرة وتنظيمها|العناية العائلية|العتاية العائلية",
                       "Sports & Nutrition": "الرياضة والتغذية",
                       "Elderly Care": "العناية بكبار السن|رعاية كبار السن",
-                      "Pain Relief": "مسكنات الألم",
+                      "Pain Relief": "مسكنات الألم|مسكنات",
                       "Formula": "حليب الأطفال|الحليب الصناعي",
                       "Baby Food": "أغذية الأطفال|طعام الأطفال|أطعمة الأطفال",
                       "Diapers & Wipes": "الحفاضات والمناديل|الحفاظات والمناديل",
-                      "Toiletries & Accessories": "مستلزمات العناية والإكسسوارات|أدوات العناية والإكسسوارات",
+                      "Toiletries & Accessories": "مستلزمات العناية والإكسسوارات|أدوات العناية والإكسسوارات|العناية بالأطفال",
                       "Laundry": "الغسيل",
                       "Cleaning": "التنظيف|المنظفات",
                       "Tissues & Rolls": "المناديل واللفائف|المناديل|المتاديل",
                       "Disposables": "مستلزمات الاستخدام الواحد|المستلزمات أحادية الاستخدام|المنتجات الاستهلاكية",
+                      "Household Care": "العناية بالمنزل",
                       "Kitchen Tools": "أدوات المطبخ",
                       "Outdoor": "الأماكن الخارجية|المستلزمات الخارجية|مستلزمات خارجية|الأنشطة الخارجية",
                       "Stationery": "القرطاسية",
                       "Pet Food": "طعام الحيوانات الأليفة|طعام الحيوانات",
                       "Pet Treat": "مكافآت الحيوانات الأليفة|مكافآت الحيوانات",
                       "Pet Supplies": "مستلزمات الحيوانات الأليفة|مستلزمات الحيوانات",
-                      "Mobile & Computer Accessories": "إكسسوارات الجوال والكمبيوتر|ملحقات الجوال والكمبيوتر|مستلزمات الجوال",
+                      "Mobile & Computer Accessories": "إكسسوارات الجوال والكمبيوتر|ملحقات الجوال والكمبيوتر|مستلزمات الجوال|مستلزمات الجوال واللابتوب",
                       "Headphones & Speakers": "سماعات الرأس ومكبرات الصوت|السماعات|سماعات الرأس",
                       "Kitchen Appliances": "أجهزة المطبخ|اجهزة المطبخ",
                       "Home Appliances": "الأجهزة المنزلية|أجهزة المنزل|اجهزة المنزل",
@@ -2380,6 +2383,31 @@ jobs:
                               rows.add((" ".join(title), prices))
                       return rows
 
+                  def read_grid_price_column(tile):
+                      import csv
+                      tile = tile.convert("L").resize((tile.width * 3, tile.height * 3), Image.Resampling.LANCZOS)
+                      buffer = io.BytesIO()
+                      tile.save(buffer, format="PNG")
+                      try:
+                          result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "-l",
+                                                   "ara+eng" if arabic_catalog else "eng", "tsv"],
+                                                  input=buffer.getvalue(), capture_output=True, timeout=9, check=True,
+                                                  env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+                      except subprocess.SubprocessError:
+                          return set()
+                      return grid_rows_from_words(csv.DictReader(io.StringIO(result.stdout.decode(errors="replace")), delimiter="\t"))
+
+                  def read_queued_price_rows(capture):
+                      from concurrent.futures import ThreadPoolExecutor
+
+                      with Image.open(io.BytesIO(capture)) as image:
+                          w, h = image.size
+                          tiles = [image.crop((i * w // 3, h * 230 // 640,
+                                               (i + 1) * w // 3, h * 560 // 640))
+                                   for i in range(3)]
+                      with ThreadPoolExecutor(max_workers=3) as columns:
+                          return set().union(*columns.map(read_grid_price_column, tiles))
+
                   def read_category_image(category, *, near_flowers=False, capture=None, read_cache=None, read_products=True):
                       from concurrent.futures import ThreadPoolExecutor
                       import csv
@@ -2405,19 +2433,6 @@ jobs:
                       except (subprocess.SubprocessError, OSError):
                           print(f"- Grid {category}: screenshot unavailable.", flush=True)
                           return set(), None, [], False, None, False
-
-                      def read_column(tile):
-                          tile = tile.convert("L").resize((tile.width * 3, tile.height * 3), Image.Resampling.LANCZOS)
-                          buffer = io.BytesIO()
-                          tile.save(buffer, format="PNG")
-                          try:
-                              result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "-l",
-                                                       "ara+eng" if arabic_catalog else "eng", "tsv"],
-                                                      input=buffer.getvalue(), capture_output=True, timeout=9, check=True,
-                                                      env={**os.environ, "OMP_THREAD_LIMIT": "1"})
-                          except subprocess.SubprocessError:
-                              return set()
-                          return grid_rows_from_words(csv.DictReader(io.StringIO(result.stdout.decode(errors="replace")), delimiter="\t"))
 
                       def find_more_buttons():
                           top = screen_h * 190 // 640
@@ -2508,7 +2523,7 @@ jobs:
                       if read_products:
                           with ThreadPoolExecutor(max_workers=4) as workers:
                               control_scan = workers.submit(find_more_buttons)
-                              rows = set().union(*workers.map(read_column, tiles))
+                              rows = set().union(*workers.map(read_grid_price_column, tiles))
                               frame, buttons, natural_flowers, possible_high_discount = control_scan.result()
                       else:
                           rows = set()
@@ -3000,163 +3015,242 @@ jobs:
                           pages = count()
                       else:
                           pages = range(4 if speed_check else 70 if full_scan else 28)
-                      for page in pages:
-                          if time.monotonic() >= grid_deadline:
-                              stop_reason = "job_time_budget"
-                              break
-                          near_flowers = category == "Fruits & Flowers" and page - last_flowers <= 5
-                          read_started = time.monotonic()
-                          rows, frame, more_buttons, natural_flowers, capture, high_discount_hint = read_category_image(
-                              category, near_flowers=near_flowers, capture=pending_capture, read_cache=read_cache
-                          )
-                          read_seconds = time.monotonic() - read_started
-                          pending_capture = None
-                          if frame is None:
-                              stop_reason = "unreadable_screen"
-                              record_issue("unreadable-grid", category)
-                              print(f"- Grid {category}: scan stopped at an unreadable screen.", flush=True)
-                              break
-                          if address_button_tile(capture) is not None:
-                              prompt_nodes = keeta_ui(compressed_only=True, dump_timeout=5)
-                              address_visible, tapped_address = confirm_address_prompt(
-                                  prompt_nodes, grid_address_taps, capture=capture
-                              )
-                              if address_visible:
-                                  if not tapped_address:
-                                      stop_reason = "address_popup_blocked"
-                                      record_issue("address-popup-blocked", category, capture)
-                                      break
-                                  if optimize_grid:
-                                      previous_frame = None
-                                      unchanged = 0
-                                  continue
-                          else:
-                              grid_address_taps.clear()
-                          if (reader_benchmark and rows - category_cards and len(benchmark_samples) < 16
-                                  and (not benchmark_samples or page + 1 - benchmark_samples[-1]["viewport"] >= 3)):
-                              sample = benchmark_grid_readers(capture, rows, read_seconds)
-                              benchmark_samples.append({"viewport": page + 1, "more_detected": len(more_buttons), "methods": sample})
-                              print("- Reader benchmark sample: " + json.dumps(benchmark_samples[-1], separators=(",", ":")), flush=True)
-                          if strict_arabic and page > 0 and not optimize_grid:
-                              active_category = category_for_tab(selected_category_tab(capture), tolerate_ocr=True)
-                              if active_category and active_category != category:
-                                  if active_category == different_category:
-                                      stop_reason = "active_category_changed"
-                                      print(f"- Grid {category}: moved into {active_category}.", flush=True)
-                                      break
-                                  different_category = active_category
-                                  time.sleep(1)
-                                  continue
-                              different_category = None
-                              if not active_category:
-                                  unreadable_tab_frames += 1
-                                  if page % 5 == 0 and not keeta_ui(compressed_only=True, dump_timeout=5):
-                                      stop_reason = "keeta_ui_unavailable"
-                                      record_issue("keeta-ui-unavailable", category, capture)
-                                      break
+                      from collections import deque
+                      from concurrent.futures import ThreadPoolExecutor
+                      from contextlib import nullcontext
+
+                      queue = deque()
+                      queue_metrics = {"frames": 0, "duplicate_frames_skipped": 0, "wait_events": 0,
+                                       "wait_seconds": 0.0, "reader_seconds": 0.0, "max_pending": 0, "errors": 0}
+
+                      def recognize_queued_frame(capture, high_discount_hint, native_results):
+                          began = time.monotonic()
+                          rows = read_queued_price_rows(capture)
+                          observed, eligible, skipped = native_results
                           if full_alerts and high_discount_hint:
-                              high_discount_views += 1
-                              observed, eligible, skipped = verify_cards(keeta_ui(compressed_only=True, dump_timeout=6))
-                              visual_offers = {item for item in read_colored_card_offers(capture) if not item[4]}
-                              if visual_offers:
-                                  eligible.update(visual_offers)
-                                  print(f"- Verified {len(visual_offers)} discounts and prices on visual product cards.", flush=True)
+                              eligible.update(item for item in read_colored_card_offers(capture) if not item[4])
                               if not eligible:
                                   eligible = {item for item in confirm_visible_ocr_offers(capture) if not item[4]}
-                              if not eligible:
-                                  record_issue("unconfirmed-discount", category, capture)
-                              listing_names.update(observed)
-                              qualifying.update(eligible)
                               if eligible - verified_alerts:
                                   verified_alerts.update(eligible)
                                   publish_verified_alerts()
-                              verified_category_alerts.update(eligible)
-                              skipped_badges += skipped
-                              print(f"- Grid {category}: {len(eligible)} offers verified on cards in a high-discount viewport.", flush=True)
-                          expanded_previous_view = prior_capture is not None
-                          flower_card = any(re.search(r"\brose\b|\bcarnation\b|\bbouquet\b|باقة\s+ورد|ورد\s+(?:طبيعي|أبيض|أحمر)",
-                                                      name, re.I) for name, _ in rows)
-                          if natural_flowers or flower_card:
-                              last_flowers = page
-                              print(f"- Grid {category}: flower section detected on page {page + 1}.", flush=True)
-                              if expansions == 0:
-                                  diagnostic.write_bytes(capture)
-                          if prior_capture is not None:
-                              with Image.open(io.BytesIO(prior_capture)) as before, Image.open(io.BytesIO(capture)) as after:
-                                  proof = Image.new("RGB", (before.width + after.width, max(before.height, after.height)), "white")
-                                  proof.paste(before, (0, 0))
-                                  proof.paste(after, (before.width, 0))
-                                  proof.save(diagnostic)
-                              prior_capture = None
-                              print(f"- Grid {category}: {len(rows - pre_expansion)} additional card reads after waiting four seconds on the same page.", flush=True)
+                          return rows, observed, eligible, skipped, time.monotonic() - began
+
+                      def collect_queued_frame(*, measure_wait=False):
+                          global skipped_badges
+                          nonlocal more_result_rows
+                          future, capture, page_number, after_more, high_discount_hint = queue.popleft()
+                          waiting = measure_wait and not future.done()
+                          began = time.monotonic()
+                          try:
+                              rows, observed, eligible, skipped, reading_seconds = future.result()
+                          except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
+                              queue_metrics["errors"] += 1
+                              record_issue("queued-reader-failed", category, capture)
+                              print(f"- Grid {category}: queued reader failed: {type(error).__name__}.", flush=True)
+                              return
+                          finally:
+                              if waiting:
+                                  queue_metrics["wait_events"] += 1
+                                  queue_metrics["wait_seconds"] += time.monotonic() - began
+                          queue_metrics["reader_seconds"] += reading_seconds
+                          listing_names.update(observed)
+                          qualifying.update(eligible)
+                          verified_category_alerts.update(eligible)
+                          skipped_badges += skipped
+                          if full_alerts and high_discount_hint and not eligible:
+                              record_issue("unconfirmed-discount", category, capture)
                           new_rows = rows - category_cards
-                          if rows_before_first_more is not None and more_result_pages < 4:
-                              more_result_pages += 1
-                              more_result_rows += len(new_rows - rows_before_first_more)
+                          if after_more:
+                              more_result_rows += len(new_rows)
                           category_cards.update(rows)
-                          print(f"- Grid {category} page {page + 1}: {len(new_rows)} new price cards.", flush=True)
-                          for name, prices in sorted(new_rows):
-                              print(f"- Grid card {category}: {name} | SAR {', '.join(prices)}", flush=True)
-                          if optimize_grid and previous_frame is not None:
-                              same_content = same_grid_content(previous_frame, frame)
+                          print(f"- Grid {category} page {page_number}: {len(new_rows)} new price cards.", flush=True)
+
+                      with (ThreadPoolExecutor(max_workers=1) if full_queue_scan else nullcontext()) as price_reader:
+                          for page in pages:
+                              if time.monotonic() >= grid_deadline:
+                                  stop_reason = "job_time_budget"
+                                  break
+                              near_flowers = category == "Fruits & Flowers" and page - last_flowers <= 5
+                              read_started = time.monotonic()
+                              cache_hits = read_cache["hits"] if read_cache is not None else 0
+                              rows, frame, more_buttons, natural_flowers, capture, high_discount_hint = read_category_image(
+                                  category, near_flowers=near_flowers, capture=pending_capture, read_cache=read_cache,
+                                  read_products=not full_queue_scan
+                              )
+                              read_seconds = time.monotonic() - read_started
+                              pending_capture = None
+                              if frame is None:
+                                  stop_reason = "unreadable_screen"
+                                  record_issue("unreadable-grid", category)
+                                  print(f"- Grid {category}: scan stopped at an unreadable screen.", flush=True)
+                                  break
+                              if address_button_tile(capture) is not None:
+                                  prompt_nodes = keeta_ui(compressed_only=True, dump_timeout=5)
+                                  address_visible, tapped_address = confirm_address_prompt(
+                                      prompt_nodes, grid_address_taps, capture=capture
+                                  )
+                                  if address_visible:
+                                      if not tapped_address:
+                                          stop_reason = "address_popup_blocked"
+                                          record_issue("address-popup-blocked", category, capture)
+                                          break
+                                      if optimize_grid:
+                                          previous_frame = None
+                                          unchanged = 0
+                                      continue
+                              else:
+                                  grid_address_taps.clear()
+                              if (reader_benchmark and rows - category_cards and len(benchmark_samples) < 16
+                                      and (not benchmark_samples or page + 1 - benchmark_samples[-1]["viewport"] >= 3)):
+                                  sample = benchmark_grid_readers(capture, rows, read_seconds)
+                                  benchmark_samples.append({"viewport": page + 1, "more_detected": len(more_buttons), "methods": sample})
+                                  print("- Reader benchmark sample: " + json.dumps(benchmark_samples[-1], separators=(",", ":")), flush=True)
+                              if strict_arabic and page > 0 and not optimize_grid:
+                                  active_category = category_for_tab(selected_category_tab(capture), tolerate_ocr=True)
+                                  if active_category and active_category != category:
+                                      if active_category == different_category:
+                                          stop_reason = "active_category_changed"
+                                          print(f"- Grid {category}: moved into {active_category}.", flush=True)
+                                          break
+                                      different_category = active_category
+                                      time.sleep(1)
+                                      continue
+                                  different_category = None
+                                  if not active_category:
+                                      unreadable_tab_frames += 1
+                                      if page % 5 == 0 and not keeta_ui(compressed_only=True, dump_timeout=5):
+                                          stop_reason = "keeta_ui_unavailable"
+                                          record_issue("keeta-ui-unavailable", category, capture)
+                                          break
+                              if full_queue_scan:
+                                  while queue and queue[0][0].done():
+                                      collect_queued_frame()
+                                  duplicate = read_cache["hits"] > cache_hits
+                                  if duplicate:
+                                      queue_metrics["duplicate_frames_skipped"] += 1
+                                  else:
+                                      if len(queue) >= 4:
+                                          collect_queued_frame(measure_wait=True)
+                                      native = (set(), set(), 0)
+                                      if full_alerts and high_discount_hint:
+                                          high_discount_views += 1
+                                          native = verify_cards(keeta_ui(compressed_only=True, dump_timeout=6))
+                                      after_more = rows_before_first_more is not None and more_result_pages < 4
+                                      future = price_reader.submit(recognize_queued_frame, capture, high_discount_hint, native)
+                                      queue.append((future, capture, page + 1, after_more, high_discount_hint))
+                                      queue_metrics["frames"] += 1
+                                      queue_metrics["max_pending"] = max(queue_metrics["max_pending"], len(queue))
+                              elif full_alerts and high_discount_hint:
+                                  high_discount_views += 1
+                                  observed, eligible, skipped = verify_cards(keeta_ui(compressed_only=True, dump_timeout=6))
+                                  visual_offers = {item for item in read_colored_card_offers(capture) if not item[4]}
+                                  if visual_offers:
+                                      eligible.update(visual_offers)
+                                      print(f"- Verified {len(visual_offers)} discounts and prices on visual product cards.", flush=True)
+                                  if not eligible:
+                                      eligible = {item for item in confirm_visible_ocr_offers(capture) if not item[4]}
+                                  if not eligible:
+                                      record_issue("unconfirmed-discount", category, capture)
+                                  listing_names.update(observed)
+                                  qualifying.update(eligible)
+                                  if eligible - verified_alerts:
+                                      verified_alerts.update(eligible)
+                                      publish_verified_alerts()
+                                  verified_category_alerts.update(eligible)
+                                  skipped_badges += skipped
+                                  print(f"- Grid {category}: {len(eligible)} offers verified on cards in a high-discount viewport.", flush=True)
+                              expanded_previous_view = prior_capture is not None
+                              flower_card = any(re.search(r"\brose\b|\bcarnation\b|\bbouquet\b|باقة\s+ورد|ورد\s+(?:طبيعي|أبيض|أحمر)",
+                                                          name, re.I) for name, _ in rows)
+                              if natural_flowers or flower_card:
+                                  last_flowers = page
+                                  print(f"- Grid {category}: flower section detected on page {page + 1}.", flush=True)
+                                  if expansions == 0:
+                                      diagnostic.write_bytes(capture)
+                              if prior_capture is not None:
+                                  with Image.open(io.BytesIO(prior_capture)) as before, Image.open(io.BytesIO(capture)) as after:
+                                      proof = Image.new("RGB", (before.width + after.width, max(before.height, after.height)), "white")
+                                      proof.paste(before, (0, 0))
+                                      proof.paste(after, (before.width, 0))
+                                      proof.save(diagnostic)
+                                  prior_capture = None
+                                  print(f"- Grid {category}: {len(rows - pre_expansion)} additional card reads after waiting four seconds on the same page.", flush=True)
+                              after_expansion = rows_before_first_more is not None and more_result_pages < 4
+                              if after_expansion:
+                                  more_result_pages += 1
+                              if not full_queue_scan:
+                                  new_rows = rows - category_cards
+                                  if after_expansion:
+                                      more_result_rows += len(new_rows - rows_before_first_more)
+                                  category_cards.update(rows)
+                                  print(f"- Grid {category} page {page + 1}: {len(new_rows)} new price cards.", flush=True)
+                                  for name, prices in sorted(new_rows):
+                                      print(f"- Grid card {category}: {name} | SAR {', '.join(prices)}", flush=True)
+                              if optimize_grid and previous_frame is not None:
+                                  same_content = same_grid_content(previous_frame, frame)
+                              else:
+                                  same_content = frame == previous_frame
+                              unchanged = unchanged + 1 if same_content else 0
+                              previous_frame = frame
+                              if more_buttons:
+                                  print(f"- Grid {category}: {len(more_buttons)} More controls on page {page + 1}.", flush=True)
+                              if not more_buttons and not footer_tapped and 0 <= page - last_flowers <= 2:
+                                  with Image.open(io.BytesIO(capture)) as full:
+                                      footer = full.convert("L")
+                                      pixels = [footer.getpixel((width * x // 320, height * 600 // 640))
+                                                for x in range(108, 213)]
+                                      sides = [footer.getpixel((width * x // 320, height * 600 // 640))
+                                               for x in (80, 90, 230, 240)]
+                                      light_fill = sum(215 <= level <= 248 for level in pixels) >= 77
+                                      dark_label = any(level < 125 for level in pixels[24:83])
+                                      if light_fill and dark_label and min(sides) > 247:
+                                          more_buttons = [(width // 2, height * 606 // 640)]
+                                          footer_tapped = True
+                                          print("- Located the flower More footer below the delivery banner.", flush=True)
+                              if more_buttons and frame != previous_expansion:
+                                  x, y = more_buttons[0]
+                                  previous_expansion = frame
+                                  if try_android_input("tap", str(x), str(y)):
+                                      expansions += 1
+                                      prior_capture = capture
+                                      pre_expansion = rows
+                                      if rows_before_first_more is None:
+                                          rows_before_first_more = set(category_cards)
+                                      print(f"- Grid {category}: selected Show more ({expansions}).", flush=True)
+                                      if ten_category_pilot:
+                                          previous_frame = None
+                                          unchanged = 0
+                                      time.sleep(4)
+                                      continue
+                              if unchanged >= 2:
+                                  stop_reason = "no_screen_movement"
+                                  print(f"- Grid {category}: no screen movement after two scrolls.", flush=True)
+                                  break
+                              reading_expansion = rows_before_first_more is not None and more_result_pages < 4
+                              swipe_end = 449 if expanded_previous_view or (full_scan and reading_expansion) else (
+                                  449 if near_flowers else 407 if page - last_flowers <= 4 else 260
+                              )
+                              if optimize_grid and unchanged == 1:
+                                  swipe_end = 260
+                              if not try_android_input("swipe", str(width * 155 // 320), str(height * 505 // 640),
+                                                       str(width * 155 // 320), str(height * swipe_end // 640), "490"):
+                                  stop_reason = "swipe_failed"
+                                  record_issue("grid-swipe-failed", category, capture)
+                                  break
+                              if optimize_grid:
+                                  pending_capture, seconds, early = wait_for_grid_to_settle(frame)
+                                  settle_times.append((round(seconds, 4), early))
+                              else:
+                                  time.sleep(1.2)
                           else:
-                              same_content = frame == previous_frame
-                          unchanged = unchanged + 1 if same_content else 0
-                          previous_frame = frame
-                          if more_buttons:
-                              print(f"- Grid {category}: {len(more_buttons)} More controls on page {page + 1}.", flush=True)
-                          if not more_buttons and not footer_tapped and 0 <= page - last_flowers <= 2:
-                              with Image.open(io.BytesIO(capture)) as full:
-                                  footer = full.convert("L")
-                                  pixels = [footer.getpixel((width * x // 320, height * 600 // 640))
-                                            for x in range(108, 213)]
-                                  sides = [footer.getpixel((width * x // 320, height * 600 // 640))
-                                           for x in (80, 90, 230, 240)]
-                                  light_fill = sum(215 <= level <= 248 for level in pixels) >= 77
-                                  dark_label = any(level < 125 for level in pixels[24:83])
-                                  if light_fill and dark_label and min(sides) > 247:
-                                      more_buttons = [(width // 2, height * 606 // 640)]
-                                      footer_tapped = True
-                                      print("- Located the flower More footer below the delivery banner.", flush=True)
-                          if more_buttons and frame != previous_expansion:
-                              x, y = more_buttons[0]
-                              previous_expansion = frame
-                              if try_android_input("tap", str(x), str(y)):
-                                  expansions += 1
-                                  prior_capture = capture
-                                  pre_expansion = rows
-                                  if rows_before_first_more is None:
-                                      rows_before_first_more = set(category_cards)
-                                  print(f"- Grid {category}: selected Show more ({expansions}).", flush=True)
-                                  if ten_category_pilot:
-                                      previous_frame = None
-                                      unchanged = 0
-                                  time.sleep(4)
-                                  continue
-                          if unchanged >= 2:
-                              stop_reason = "no_screen_movement"
-                              print(f"- Grid {category}: no screen movement after two scrolls.", flush=True)
-                              break
-                          reading_expansion = rows_before_first_more is not None and more_result_pages < 4
-                          swipe_end = 449 if expanded_previous_view or (full_scan and reading_expansion) else (
-                              449 if near_flowers else 407 if page - last_flowers <= 4 else 260
-                          )
-                          if optimize_grid and unchanged == 1:
-                              swipe_end = 260
-                          if not try_android_input("swipe", str(width * 155 // 320), str(height * 505 // 640),
-                                                   str(width * 155 // 320), str(height * swipe_end // 640), "490"):
-                              stop_reason = "swipe_failed"
-                              record_issue("grid-swipe-failed", category, capture)
-                              break
-                          if optimize_grid:
-                              pending_capture, seconds, early = wait_for_grid_to_settle(frame)
-                              settle_times.append((round(seconds, 4), early))
-                          else:
-                              time.sleep(1.2)
-                      else:
-                          if not speed_check:
-                              record_issue("viewport-limit", category, capture)
-                          print(f"- Grid {category}: reached the viewport limit.", flush=True)
+                              if not speed_check:
+                                  record_issue("viewport-limit", category, capture)
+                              print(f"- Grid {category}: reached the viewport limit.", flush=True)
+                          drain_started = time.monotonic()
+                          while queue:
+                              collect_queued_frame()
+                          queue_metrics["final_drain_seconds"] = round(time.monotonic() - drain_started, 3)
                       if category == "Fruits & Flowers" and last_flowers >= 0 and not expansions and not speed_check:
                           record_issue("more-not-found", category)
                       print(f"- Grid {category}: {expansions} Show more buttons selected.", flush=True)
@@ -3179,11 +3273,14 @@ jobs:
                                   "identical_reads_reused": read_cache["hits"] if read_cache is not None else 0,
                               },
                               "reader_benchmark_samples": benchmark_samples,
+                              "reader_queue": queue_metrics if full_queue_scan else None,
                               "cards": [{"name": name, "prices_as_read": list(prices)} for name, prices in sorted(category_cards)],
                           }
                           save_progress()
                       if optimize_grid:
                           print("- Grid settling: " + json.dumps(coverage["categories"][category]["scroll_settle"]), flush=True)
+                      if full_queue_scan:
+                          print(f"- Reader queue {category}: " + json.dumps(queue_metrics), flush=True)
                       print(f"- Timing: {category} grid took {time.monotonic() - category_started:.1f}s; "
                             f"observed price cards: {len(category_cards)}", flush=True)
                       print(f"- {category} timing split: {grid_started-category_started:.1f}s navigation, "
@@ -3191,11 +3288,34 @@ jobs:
 
                   def sequential_ribbon_trial(storefront_nodes):
                       trial_started = time.monotonic()
-                      trial_stop = deadline if ten_category_pilot else min(deadline, trial_started + 24 * 60)
+                      trial_stop = deadline if ten_category_pilot or full_queue_scan else min(deadline, trial_started + 24 * 60)
                       pilot_targets = ("Fruits & Flowers", "Vegetables", "Poultry", "Beef&Lamb", "Milk",
                                        "Dairy & Eggs", "Cheese & Butter", "Bread & Bakery",
                                        "Deli delights", "Ready to Eat")
-                      if ten_category_pilot:
+                      if full_queue_scan:
+                          coverage["planned_categories"] = [
+                              "Fruits & Flowers", "Vegetables", "Poultry", "Beef&Lamb",
+                              "Milk", "Dairy & Eggs", "Cheese & Butter", "Bread & Bakery",
+                              "Deli delights", "Ready to Eat", "Seafood", "Imports",
+                              "Frozen Food", "Frozen Poultry & Meat", "Pasta, Rice & Grains", "Cooking Needs",
+                              "Sauces & Dressings", "Spices & Seasoning", "Spread, Honey & Jam", "Flour & Baking Needs",
+                              "Canned Food", "Instant Foods", "Breakfast", "Organic & Healthy Food",
+                              "Water & lce", "Juices", "Soft Drinks", "Energy Drinks & Malt",
+                              "Specialty Coffee", "Coffee", "Tea", "Healthy Drinks",
+                              "Chocolate", "Biscuits & Cookies", "Cake&Bread", "Candies & Gums",
+                              "Sweets", "Ice Cream", "Salty Snacks", "Nuts & Dried Fruits",
+                              "Korean Beauty", "Makeup", "Lenses", "Makeup Tools & Accessories",
+                              "Skin & Face Care", "Perfumes", "Hair Care", "Body & Shower",
+                              "Deodorants", "Oral Care", "Shaving Care", "Feminine Care",
+                              "Supplements", "المستلزمات الطبية", "First Aid", "Medical Devices",
+                              "Family Care & Planning", "Sports & Nutrition", "Elderly Care", "Pain Relief",
+                              "Formula", "Baby Food", "Diapers & Wipes", "Toiletries & Accessories",
+                              "Laundry", "Cleaning", "Tissues & Rolls", "Disposables",
+                              "Household Care", "Kitchen Tools", "Outdoor", "Stationery",
+                              "Pet Food", "Pet Treat", "Pet Supplies", "Mobile & Computer Accessories",
+                              "Headphones & Speakers", "Kitchen Appliances", "Home Appliances",
+                          ]
+                      elif ten_category_pilot:
                           coverage["planned_categories"] = list(pilot_targets)
                       passed = []
                       attempted = []
@@ -3479,6 +3599,10 @@ jobs:
                           if not tabs or desired and desired not in tabs:
                               alternate = visible_tabs(rail, sh, read_accessibility=True)
                               tabs.update({name: point for name, point in alternate.items() if name not in tabs})
+                          if (full_queue_scan and arabic_catalog and "Milk" in tabs
+                                  and any(name in tabs for name in ("Pain Relief", "Baby Food", "Diapers & Wipes"))):
+                              tabs["Formula"] = tabs.pop("Milk")
+                              remember_category_name("Formula", "الحليب", "baby_category_ribbon")
                           return sw, sh, rail, tabs
 
                       def category_content_thumbnail(capture):
@@ -3573,6 +3697,7 @@ jobs:
                                   selected_center = sw if arabic_catalog else 0
                               eligible = [(name, point) for name, point in tabs.items()
                                           if name not in attempted and name not in tried
+                                          and (not full_queue_scan or name in coverage["planned_categories"])
                                           and (point[0] < selected_center if arabic_catalog else point[0] > selected_center)]
                               if required_next:
                                   eligible = [(name, point) for name, point in eligible if name == required_next]
@@ -3684,11 +3809,12 @@ jobs:
                       else:
                           coverage["status"] = "reading"
                           recovered_ribbon = False
+                          retried_missing_tabs = False
                           while category is not None and time.monotonic() < trial_stop:
                               if category not in passed:
                                   passed.append(category)
                                   appeared.add(category)
-                                  if ten_category_pilot:
+                                  if ten_category_pilot or full_queue_scan:
                                       scan_product_grid(category, time.monotonic(), entered_from_strip=category != "Fruits & Flowers",
                                                         grid_deadline=trial_stop)
                                   else:
@@ -3698,15 +3824,24 @@ jobs:
                                   break
                               next_target = pilot_targets[len(passed)] if ten_category_pilot else None
                               category, state = next_tab(category, target=next_target)
-                              if (not category and not recovered_ribbon and time.monotonic() < trial_stop
-                                      and state in {"ribbon_unavailable", "ribbon_labels_unreadable", "ribbon_address_blocked"}):
-                                  recovered_ribbon = True
+                              retry_missing = bool(full_queue_scan and state == "ribbon_scroll_stopped"
+                                                   and len(passed) < len(coverage["planned_categories"])
+                                                   and not retried_missing_tabs)
+                              recover_screen = (not recovered_ribbon and state in {
+                                  "ribbon_unavailable", "ribbon_labels_unreadable", "ribbon_address_blocked"
+                              })
+                              if not category and time.monotonic() < trial_stop and (recover_screen or retry_missing):
+                                  recovered_ribbon |= recover_screen
+                                  retried_missing_tabs |= retry_missing
+                                  if retry_missing:
+                                      coverage["ribbon_end_verified"] = True
+                                      print("- Revisiting the ribbon for the remaining categories.", flush=True)
                                   record_issue("ribbon-reopening-via-link")
                                   print("- Reopening Keemart through the share link and keeping verified categories.", flush=True)
                                   recovered_storefront = open_storefront([], sizes)
                                   recovered_language_matches = (
                                       storefront_has_arabic_ui(recovered_storefront) == arabic_catalog
-                                      if ten_category_pilot else storefront_has_arabic_ui(recovered_storefront)
+                                      if ten_category_pilot or full_queue_scan else storefront_has_arabic_ui(recovered_storefront)
                                   )
                                   if recovered_language_matches and open_first_tile(recovered_storefront):
                                       attempted[:] = passed
@@ -3715,7 +3850,7 @@ jobs:
                                       state = "ribbon_link_reentry_failed"
                               if not category:
                                   coverage["status"] = state
-                                  coverage["ribbon_end_verified"] = state == "ribbon_scroll_stopped"
+                                  coverage["ribbon_end_verified"] |= state == "ribbon_scroll_stopped"
                       if coverage["status"] == "reading":
                           coverage["status"] = "time_budget_reached"
                       coverage["ribbon_names_seen"] = sorted(appeared)
@@ -3723,6 +3858,24 @@ jobs:
                           name for name in passed if coverage["categories"].get(name, {}).get("products_visible")
                       ]
                       coverage["navigation_seconds"] = round(time.monotonic() - trial_started, 1)
+                      if full_queue_scan:
+                          coverage["categories_with_incomplete_reads"] = [
+                              name for name in coverage["planned_categories"]
+                              if coverage["categories"].get(name, {}).get("status") != "no_screen_movement"
+                                 or coverage["categories"].get(name, {}).get("reader_queue", {}).get("errors")
+                          ]
+                          totals = {}
+                          for name in passed:
+                              for key, value in (coverage["categories"].get(name, {}).get("reader_queue") or {}).items():
+                                  if key == "max_pending":
+                                      totals[key] = max(totals.get(key, 0), value)
+                                  else:
+                                      totals[key] = totals.get(key, 0) + value
+                          coverage["reader_queue_totals"] = totals
+                          print("- Full reader queue: " + json.dumps(totals), flush=True)
+                          finished = len(coverage["planned_categories"]) - len(coverage["categories_with_incomplete_reads"])
+                          print(f"- Full queued scan: {len(passed)} opened, {finished} reached the end, "
+                                f"{len(verified_alerts)} verified offers.", flush=True)
                       coverage["issue_images"] = [{"issue": kind, "category": name,
                                                    "file": filename.removesuffix(".png") + ".encrypted.json"}
                                                   for (kind, name), filename in issue_paths.items()]
@@ -4447,7 +4600,7 @@ jobs:
           exit "$scan_status"
 
       - name: Drain and report Telegram alerts
-        if: ${{ always() && github.run_attempt == '1' && ((github.event_name == 'push' && (github.event.head_commit.message == 'Run one verified Keemart deal scan' || (github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts'))) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) }}
+        if: ${{ always() && github.run_attempt == '1' && ((github.event_name == 'push' && (github.event.head_commit.message == 'Run one verified Keemart deal scan' || ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || github.event.head_commit.message == 'Run full Keemart scan with queued reading') || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts'))) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) }}
         shell: bash
         run: |
           touch "$RUNNER_TEMP/keeta-alerts-done"
@@ -4484,7 +4637,7 @@ jobs:
           retention-days: 2
 
       - name: Save full catalog timing and coverage
-        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check' || github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' || github.event.head_commit.message == 'Test sequential Keemart ribbon browsing' || github.event.head_commit.message == 'Verify Keemart mobile accessories tab' || github.event.head_commit.message == 'Capture the complete Keemart category strip' || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts' || github.event.head_commit.message == 'Benchmark Keemart product readers' || github.event.head_commit.message == 'Benchmark queued Keemart readers' || inputs.check_mode == 'sequential-ribbon-check') }}
+        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check' || github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' || github.event.head_commit.message == 'Test sequential Keemart ribbon browsing' || github.event.head_commit.message == 'Verify Keemart mobile accessories tab' || github.event.head_commit.message == 'Capture the complete Keemart category strip' || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts' || github.event.head_commit.message == 'Benchmark Keemart product readers' || github.event.head_commit.message == 'Benchmark queued Keemart readers' || github.event.head_commit.message == 'Run full Keemart scan with queued reading' || inputs.check_mode == 'sequential-ribbon-check') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: keeta-full-scan
