@@ -201,25 +201,57 @@ jobs:
           const delivered = new Set();
           const attempted = new Set();
           let failed = 0;
+          const deliveryTypes = { photo: 0, text: 0 };
 
-          async function send(text) {
-            for (let attempt = 0; attempt < 2; attempt++) {
-              const response = await fetch("https://api.telegram.org/bot" + token + "/sendMessage", {
-                method: "POST",
-                headers: { "content-type": "application/json", connection: "close" },
-                body: JSON.stringify({ chat_id: chatId, message_thread_id: topic, text }),
-                signal: AbortSignal.timeout(12_000),
-              });
-              const result = await response.json();
-              const retry = result.parameters?.retry_after;
-              if (response.status === 429 && attempt === 0 && Number.isInteger(retry) && retry > 0 && retry <= 20) {
-                await sleep(retry * 1000);
-                continue;
+          async function send(caption, photo) {
+            const method = photo ? "sendPhoto" : "sendMessage";
+            const attempts = photo ? 3 : 2;
+            for (let attempt = 1; attempt <= attempts; attempt++) {
+              let body;
+              const headers = { connection: "close" };
+              if (photo) {
+                body = new FormData();
+                body.set("chat_id", chatId);
+                body.set("message_thread_id", String(topic));
+                body.set("photo", new Blob([photo], { type: "image/jpeg" }), "keemart-card.jpg");
+                body.set("caption", caption);
+              } else {
+                headers["content-type"] = "application/json";
+                body = JSON.stringify({ chat_id: chatId, message_thread_id: topic, text: caption });
               }
-              if (!response.ok || result.ok !== true || result.result?.message_thread_id !== topic ||
-                  String(result.result?.chat?.id) !== chatId) throw new Error("Delivery not confirmed");
-              return result.result.message_id;
+              try {
+                const response = await fetch("https://api.telegram.org/bot" + token + "/" + method, {
+                  method: "POST", headers, body, signal: AbortSignal.timeout(12_000),
+                });
+                const result = await response.json();
+                const retry = result.parameters?.retry_after;
+                if (response.status === 429 && attempt < attempts && Number.isInteger(retry) && retry > 0 && retry <= 20) {
+                  await sleep(retry * 1000);
+                  continue;
+                }
+                if (!response.ok || result.ok !== true || result.result?.message_thread_id !== topic ||
+                    String(result.result?.chat?.id) !== chatId || !Number.isSafeInteger(result.result?.message_id) ||
+                    (photo && !result.result?.photo?.length)) throw new Error("Delivery not confirmed");
+                return result.result.message_id;
+              } catch (error) {
+                if (attempt === attempts) throw error;
+                await sleep(attempt * 500);
+              }
             }
+          }
+
+          async function deliver(caption, photoName) {
+            if (typeof photoName === "string" && /^[a-f0-9]{64}\.jpg$/.test(photoName)) {
+              const photo = await readFile(file("keeta-alert-images/" + photoName)).catch(() => null);
+              if (photo?.length) {
+                try {
+                  return { messageId: await send(caption, photo), mode: "photo" };
+                } catch {
+                  console.log("Keemart photo delivery failed after three attempts; using text.");
+                }
+              }
+            }
+            return { messageId: await send(caption), mode: "text" };
           }
 
           async function poll() {
@@ -244,18 +276,18 @@ jobs:
                 const key = [row.name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase(), current, row.percent].join("|");
                 if (attempted.has(key)) continue;
                 attempted.add(key);
-                const discount = row.percent;
-                const text = [
-                  "🔥 عرض كيتا مارت | خصم " + discount + "٪",
-                  row.name,
-                  "السعر الحالي: " + row.current + " ريال",
-                  ...(row.original ? ["السعر السابق: " + row.original + " ريال"] : []),
-                  "الأسعار حسب موقع التوصيل في التطبيق.",
+                const caption = [
+                  "🔥 خصم " + row.percent + "٪ | كيتا مارت",
+                  "",
+                  "🛒 " + row.name.trim().slice(0, 400),
+                  "💰 الآن " + (current / 100).toFixed(2) + " ريال",
+                  ...(original !== null ? ["🏷️ قبل " + (original / 100).toFixed(2) + " ريال"] : []),
                 ].join("\n");
                 try {
-                  const messageId = await send(text);
+                  const { messageId, mode } = await deliver(caption, row.photo);
                   delivered.add(key);
-                  console.log("Keemart alert delivered. Topic: " + topic + ". Message: " + messageId + ".");
+                  deliveryTypes[mode]++;
+                  console.log("Keemart alert delivered (" + mode + "). Topic: " + topic + ". Message: " + messageId + ".");
                 } catch {
                   failed++;
                   console.error("Keemart alert delivery could not be confirmed.");
@@ -272,7 +304,7 @@ jobs:
               failed++;
               console.error("Keemart alert worker stopped before delivery could be confirmed.");
             } finally {
-              await writeFile(status + ".tmp", JSON.stringify({sent: delivered.size, failed}));
+              await writeFile(status + ".tmp", JSON.stringify({sent: delivered.size, failed, ...deliveryTypes}));
               await rename(status + ".tmp", status);
             }
           })();
@@ -1734,12 +1766,40 @@ jobs:
                   listing_names = set()
                   qualifying = set()
                   verified_alerts = set()
+                  verified_alert_photos = {}
                   alert_report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-verified-alerts.json"
+
+                  def save_alert_photos(capture, offers, card_bounds):
+                      import hashlib
+
+                      with Image.open(io.BytesIO(capture)) as source:
+                          w, h = source.size
+                          for item in sorted(offers):
+                              if item in verified_alert_photos or item[4] or item not in card_bounds:
+                                  continue
+                              x0, y0, x1, y1 = card_bounds[item]
+                              y1 = min(y1, h * 541 // 640)
+                              if not (0 <= x0 < x1 <= w and h * 145 // 640 <= y0 < y1
+                                      and w * .16 <= x1 - x0 <= w * .43 and h * .10 <= y1 - y0 <= h * .43):
+                                  continue
+                              try:
+                                  card = source.crop((x0, y0, x1, y1)).convert("RGB")
+                                  card = card.resize((card.width * 3, card.height * 3), Image.Resampling.LANCZOS)
+                                  jpeg = io.BytesIO()
+                                  card.save(jpeg, format="JPEG", quality=91)
+                                  data = jpeg.getvalue()
+                                  name = hashlib.sha256(data).hexdigest() + ".jpg"
+                                  directory = alert_report.parent / "keeta-alert-images"
+                                  directory.mkdir(mode=0o700, exist_ok=True)
+                                  (directory / name).write_bytes(data)
+                                  verified_alert_photos[item] = name
+                              except OSError:
+                                  print("- Could not save the product card photo; the alert can use text.", flush=True)
 
                   def publish_verified_alerts():
                       pending = alert_report.with_suffix(".tmp")
                       rows = [{"name": item[0], "current": item[1], "original": item[2] or None,
-                               "percent": item[3], "first_order": item[4]}
+                               "percent": item[3], "first_order": item[4], "photo": verified_alert_photos.get(item)}
                               for item in sorted(verified_alerts, key=lambda item: (not item[4], item))]
                       pending.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
                       pending.replace(alert_report)
@@ -2132,7 +2192,7 @@ jobs:
                       print(f"- Category opened from the newly revealed tabs: {result['opened']}", flush=True)
                       raise SystemExit(0 if result["opened"] else 1)
 
-                  def verify_cards(listing_nodes):
+                  def verify_cards(listing_nodes, *, card_bounds=None):
                       page_candidates = set()
                       category_seen = set()
                       skipped_badges = 0
@@ -2167,6 +2227,10 @@ jobs:
                               category_seen.add(item)
                               if minimum_discount <= percent <= 99 and not item[4]:
                                   page_candidates.add(item)
+                                  if card_bounds is not None:
+                                      box = [int(value) for value in re.findall(r"\d+", ancestor.get("bounds", ""))]
+                                      if len(box) == 4:
+                                          card_bounds[item] = tuple(box)
                               paired = True
                               break
                           if minimum_discount <= percent <= 99 and not paired:
@@ -2250,7 +2314,7 @@ jobs:
                       tile = screen.crop((x0 + 1, top, x1, bottom)).convert("L")
                       return ImageOps.expand(tile.point(lambda value: 0 if value > 208 else 255), border=4, fill=255)
 
-                  def read_colored_card_offers(capture):
+                  def read_colored_card_offers(capture, *, card_bounds=None):
                       import csv
                       from concurrent.futures import ThreadPoolExecutor
 
@@ -2284,7 +2348,7 @@ jobs:
                               screen = original.convert("RGB")
                           (left, right), badges = colored_discount_badges(screen, column)
                           span = right - left
-                          checked = set()
+                          checked = {}
                           for x0, y0, x1, y1 in badges:
                               percent = None
                               for lower in ((False, True) if arabic_catalog else (False,)):
@@ -2324,24 +2388,31 @@ jobs:
                               first, second = readings
                               if first and second and first[1:4] == second[1:4]:
                                   if category_key(first[0])[:12] == category_key(second[0])[:12]:
-                                      checked.add((first[0], first[1], first[2], first[3], first[4] or second[4]))
+                                      offer = (first[0], first[1], first[2], first[3], first[4] or second[4])
+                                      checked[offer] = (left, y0, right, min(text_bottom, y0 + int(span * 1.6)))
                           return checked
 
                       try:
+                          checked = {}
                           with ThreadPoolExecutor(max_workers=3) as workers:
-                              return set().union(*workers.map(inspect_column, range(3)))
+                              for column_offers in workers.map(inspect_column, range(3)):
+                                  checked.update(column_offers)
+                          if card_bounds is not None:
+                              card_bounds.update(checked)
+                          return set(checked)
                       except (OSError, subprocess.SubprocessError, ValueError):
                           return set()
 
-                  def confirm_visible_ocr_offers(capture):
+                  def confirm_visible_ocr_offers(capture, *, card_bounds=None):
                       import csv
                       from concurrent.futures import ThreadPoolExecutor
 
                       def inspect_column(column):
                           with Image.open(io.BytesIO(capture)) as image:
                               width, height = image.size
-                              tile = image.crop((column * width // 3, height * 174 // 640,
-                                                 (column + 1) * width // 3, height * 586 // 640)).convert("L")
+                              left, right = column * width // 3, (column + 1) * width // 3
+                              top, bottom = height * 174 // 640, height * 586 // 640
+                              tile = image.crop((left, top, right, bottom)).convert("L")
                           transcripts = []
                           for scale in (3, 4):
                               enlarged = tile.resize((tile.width * scale, tile.height * scale), Image.Resampling.LANCZOS)
@@ -2361,7 +2432,7 @@ jobs:
                                   labels.append(word["text"].translate(normalized_digits))
                               labels = sorted((top, " ".join(words).strip("\u200e\u200f\u2066\u2067\u2068\u2069"))
                                               for top, words in lines.values())
-                              offers = set()
+                              offers = {}
                               for index, (y, label) in enumerate(labels):
                                   price_strings = re.findall(r"(?<![\d.])\d{1,4}\.\d{2}(?![\d.])", label)
                                   if not price_strings:
@@ -2394,16 +2465,34 @@ jobs:
                                           break
                                       if not discount_title_exclusions.search(name) and re.search(r"[A-Za-z\u0621-\u064a]{4}", name):
                                           prefix = " ".join(line for _, line in labels[index:index + 4])
-                                          offers.add((name.strip(" .…|"), *pair, matches[0], bool(first_order_pattern.search(prefix))))
+                                          offer = (name.strip(" .…|"), *pair, matches[0], bool(first_order_pattern.search(prefix)))
+                                          offers[offer] = (left, max(top, top + y - (right-left)),
+                                                           right, min(bottom, top + yy + (right-left) // 5))
                                           break
                               transcripts.append(offers)
-                          return transcripts[0] & transcripts[1]
+                          return {offer: transcripts[0][offer] for offer in transcripts[0].keys() & transcripts[1].keys()}
 
                       try:
+                          checked = {}
                           with ThreadPoolExecutor(max_workers=3) as workers:
-                              return set().union(*workers.map(inspect_column, range(3)))
+                              for column_offers in workers.map(inspect_column, range(3)):
+                                  checked.update(column_offers)
+                          if card_bounds is not None:
+                              card_bounds.update(checked)
+                          return set(checked)
                       except (OSError, subprocess.SubprocessError, ValueError):
                           return set()
+
+                  def collect_visible_alerts(capture, eligible, card_bounds):
+                      eligible.update(item for item in read_colored_card_offers(capture, card_bounds=card_bounds) if not item[4])
+                      if not eligible or any(item not in card_bounds for item in eligible):
+                          eligible.update(item for item in confirm_visible_ocr_offers(capture, card_bounds=card_bounds)
+                                          if not item[4])
+                      if eligible - verified_alerts:
+                          save_alert_photos(capture, eligible - verified_alerts, card_bounds)
+                          verified_alerts.update(eligible)
+                          publish_verified_alerts()
+                      return eligible
 
                   def grid_rows_from_words(words):
                       lines = {}
@@ -3079,17 +3168,12 @@ jobs:
                       queue_metrics = {"frames": 0, "duplicate_frames_skipped": 0, "wait_events": 0,
                                        "wait_seconds": 0.0, "reader_seconds": 0.0, "max_pending": 0, "errors": 0}
 
-                      def recognize_queued_frame(capture, high_discount_hint, native_results):
+                      def recognize_queued_frame(capture, high_discount_hint, native_results, card_bounds):
                           began = time.monotonic()
                           rows = read_queued_price_rows(capture)
                           observed, eligible, skipped = native_results
                           if full_alerts and high_discount_hint:
-                              eligible.update(item for item in read_colored_card_offers(capture) if not item[4])
-                              if not eligible:
-                                  eligible = {item for item in confirm_visible_ocr_offers(capture) if not item[4]}
-                              if eligible - verified_alerts:
-                                  verified_alerts.update(eligible)
-                                  publish_verified_alerts()
+                              collect_visible_alerts(capture, eligible, card_bounds)
                           return rows, observed, eligible, skipped, time.monotonic() - began
 
                       def collect_queued_frame(*, measure_wait=False):
@@ -3193,30 +3277,27 @@ jobs:
                                       if len(queue) >= 4:
                                           collect_queued_frame(measure_wait=True)
                                       native = (set(), set(), 0)
+                                      native_boxes = {}
                                       if full_alerts and high_discount_hint:
                                           high_discount_views += 1
-                                          native = verify_cards(keeta_ui(compressed_only=True, dump_timeout=6))
+                                          native = verify_cards(keeta_ui(compressed_only=True, dump_timeout=6),
+                                                                card_bounds=native_boxes)
                                       after_more = rows_before_first_more is not None and more_result_pages < 4
-                                      future = price_reader.submit(recognize_queued_frame, capture, high_discount_hint, native)
+                                      future = price_reader.submit(recognize_queued_frame, capture, high_discount_hint,
+                                                                   native, native_boxes)
                                       queue.append((future, capture, page + 1, after_more, high_discount_hint))
                                       queue_metrics["frames"] += 1
                                       queue_metrics["max_pending"] = max(queue_metrics["max_pending"], len(queue))
                               elif full_alerts and high_discount_hint:
                                   high_discount_views += 1
-                                  observed, eligible, skipped = verify_cards(keeta_ui(compressed_only=True, dump_timeout=6))
-                                  visual_offers = {item for item in read_colored_card_offers(capture) if not item[4]}
-                                  if visual_offers:
-                                      eligible.update(visual_offers)
-                                      print(f"- Verified {len(visual_offers)} discounts and prices on visual product cards.", flush=True)
-                                  if not eligible:
-                                      eligible = {item for item in confirm_visible_ocr_offers(capture) if not item[4]}
+                                  native_boxes = {}
+                                  observed, eligible, skipped = verify_cards(keeta_ui(compressed_only=True, dump_timeout=6),
+                                                                             card_bounds=native_boxes)
+                                  collect_visible_alerts(capture, eligible, native_boxes)
                                   if not eligible:
                                       record_issue("unconfirmed-discount", category, capture)
                                   listing_names.update(observed)
                                   qualifying.update(eligible)
-                                  if eligible - verified_alerts:
-                                      verified_alerts.update(eligible)
-                                      publish_verified_alerts()
                                   verified_category_alerts.update(eligible)
                                   skipped_badges += skipped
                                   print(f"- Grid {category}: {len(eligible)} offers verified on cards in a high-discount viewport.", flush=True)
@@ -4478,12 +4559,19 @@ jobs:
                           if page > 0 and labels == previous:
                               break
                           previous = labels
-                          observed, page_candidates, skipped = verify_cards(listing_nodes)
+                          listing_boxes = {} if mode == "catalog-alerts" else None
+                          observed, page_candidates, skipped = verify_cards(listing_nodes, card_bounds=listing_boxes)
                           category_seen.update(observed)
                           listing_names.update(observed)
                           qualifying.update(page_candidates)
                           skipped_badges += skipped
                           if mode == "catalog-alerts" and page_candidates - verified_alerts:
+                              if listing_boxes:
+                                  try:
+                                      capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=5)
+                                      save_alert_photos(capture, page_candidates - verified_alerts, listing_boxes)
+                                  except (OSError, subprocess.SubprocessError):
+                                      print("- Product card capture unavailable; preparing text alerts.", flush=True)
                               verified_alerts.update(page_candidates)
                               if full_alerts:
                                   publish_verified_alerts()
@@ -4714,6 +4802,7 @@ jobs:
             const fs = require("node:fs");
             const status = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
             console.log("Verified Telegram alerts delivered:", status.sent);
+            console.log("Telegram alerts with photos:", status.photo, "| Text fallback:", status.text);
             if (status.failed) process.exitCode = 1;
           ' "$RUNNER_TEMP/keeta-alert-status.json"
 
