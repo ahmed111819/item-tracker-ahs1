@@ -23,11 +23,14 @@ on:
           - category-navigation-check
           - sequential-ribbon-check
       send_full_alerts:
-        description: "Send verified 70% or higher deals during the full scan"
+        description: "Send verified 50% or higher deals during the full scan"
         type: boolean
         default: false
 
 permissions: {}
+
+env:
+  KEEMART_MIN_DISCOUNT: "50"
 
 jobs:
   check-telegram-destination:
@@ -134,6 +137,10 @@ jobs:
     if: ${{ !(github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Send one Keemart Telegram delivery test') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Run full Keemart scan with queued reading' && '[0,1]' || '[0]') }}
     steps:
       - name: Install the Google Play Android 35 image
         shell: bash
@@ -190,6 +197,7 @@ jobs:
           const chatId = process.env.KEEMART_TELEGRAM_CHAT_ID;
           const token = process.env.KEEMART_TELEGRAM_BOT_TOKEN;
           const topic = Number(process.env.KEEMART_TELEGRAM_TOPIC_ID);
+          const minimumDiscount = Number(process.env.KEEMART_MIN_DISCOUNT);
           const delivered = new Set();
           const attempted = new Set();
           let failed = 0;
@@ -230,7 +238,7 @@ jobs:
                 const current = Math.round(Number(row.current) * 100);
                 const original = row.original ? Math.round(Number(row.original) * 100) : null;
                 if (row.first_order || typeof row.name !== "string" || !row.name.trim() || !Number.isSafeInteger(current) ||
-                    current <= 0 || !Number.isInteger(row.percent) || row.percent < 70 || row.percent > 99) continue;
+                    current <= 0 || !Number.isInteger(row.percent) || row.percent < minimumDiscount || row.percent > 99) continue;
                 if (original !== null && (!Number.isSafeInteger(original) || original <= current ||
                     Math.abs((original - current) * 100 / original - row.percent) > 1)) continue;
                 const key = [row.name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase(), current, row.percent].join("|");
@@ -280,6 +288,7 @@ jobs:
           KEETA_TAB_THEME_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' }}
           KEETA_SEQUENTIAL_RIBBON_CHECK: ${{ inputs.check_mode == 'sequential-ribbon-check' || (github.event_name == 'push' && contains(fromJSON('["Test sequential Keemart ribbon browsing","Verify Keemart mobile accessories tab","Capture the complete Keemart category strip","Run ten Keemart categories with Telegram alerts","Benchmark Keemart product readers","Benchmark queued Keemart readers","Run full Keemart scan with queued reading"]'), github.event.head_commit.message)) }}
           KEETA_FULL_QUEUE_SCAN: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with queued reading' }}
+          KEETA_RIBBON_PART: ${{ matrix.ribbon_part }}
           KEETA_QUEUE_BENCHMARK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Benchmark queued Keemart readers' }}
           KEETA_READER_BENCHMARK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Benchmark Keemart product readers' }}
           KEETA_TEN_CATEGORY_PILOT: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts' }}
@@ -615,6 +624,9 @@ jobs:
           reader_benchmark = os.environ.get("KEETA_READER_BENCHMARK") == "true"
           queue_benchmark = os.environ.get("KEETA_QUEUE_BENCHMARK") == "true"
           full_queue_scan = os.environ.get("KEETA_FULL_QUEUE_SCAN") == "true"
+          ribbon_part = int(os.environ.get("KEETA_RIBBON_PART", "0"))
+          minimum_discount = int(os.environ["KEEMART_MIN_DISCOUNT"])
+          high_discount_number = rf"[{minimum_discount // 10}-9]\d"
           optimize_grid = ten_category_pilot or reader_benchmark or queue_benchmark or full_queue_scan
           onboarding_steps = os.environ["KEETA_ONBOARDING_STEPS"] == "true"
           if onboarding_steps:
@@ -2135,11 +2147,11 @@ jobs:
                                   continue
                               item = (names[0], *pair, percent, any(first_order_pattern.search(label) for label in cluster))
                               category_seen.add(item)
-                              if 70 <= percent <= 99 and not item[4]:
+                              if minimum_discount <= percent <= 99 and not item[4]:
                                   page_candidates.add(item)
                               paired = True
                               break
-                          if 70 <= percent <= 99 and not paired:
+                          if minimum_discount <= percent <= 99 and not paired:
                               skipped_badges += 1
                       return category_seen, page_candidates, skipped_badges
 
@@ -2252,9 +2264,11 @@ jobs:
                                   discounts = []
                                   for scale in (4, 5):
                                       words = " ".join(line for _, line in recognize(badge, scale, 7, digits_only=True))
-                                      match = re.search(r"(?<!\d)([7-9]\d)\s*[%٪]|[%٪]\s*([7-9]\d)(?!\d)", words)
+                                      match = re.search(rf"(?<!\d)({high_discount_number})\s*[%٪]|[%٪]\s*({high_discount_number})(?!\d)", words)
                                       if match:
-                                          discounts.append(int(next(value for value in match.groups() if value)))
+                                          observed_percent = int(next(value for value in match.groups() if value))
+                                          if observed_percent >= minimum_discount:
+                                              discounts.append(observed_percent)
                                   if len(discounts) == 2 and discounts[0] == discounts[1]:
                                       percent = discounts[0]
                                       break
@@ -2322,12 +2336,14 @@ jobs:
                                   matches = []
                                   for yy, line in region:
                                       discount = re.search(
-                                          r"(?:(?<!\d)([7-9]\d)\s*[%٪]\s*(?:off\b|خصم)|"
-                                          r"(?:خصم\s*[%٪]?|[-−])\s*([7-9]\d)\s*[%٪])",
+                                          rf"(?:(?<!\d)({high_discount_number})\s*[%٪]\s*(?:off\b|خصم)|"
+                                          rf"(?:خصم\s*[%٪]?|[-−])\s*({high_discount_number})\s*[%٪])",
                                           line, re.I,
                                       )
                                       if discount and not discount_title_exclusions.search(line):
-                                          matches.append(int(next(group for group in discount.groups() if group)))
+                                          percent = int(next(group for group in discount.groups() if group))
+                                      if percent >= minimum_discount:
+                                          matches.append(percent)
                                   if len(matches) != 1:
                                       continue
                                   pair = text_price_pair([Decimal(price) for price in price_strings], matches[0])
@@ -2462,7 +2478,7 @@ jobs:
                               label = " ".join(word["text"] for word in line)
                               label = re.sub(r"[\u200e\u200f\u2066-\u2069]|[›»<>⌄▼]", "", label).strip()
                               screen_digits = label.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
-                              possible_high_discount |= bool(re.search(r"(?<!\d)[7-9]\d\s*[%٪]|[%٪]\s*[7-9]\d(?!\d)", screen_digits))
+                              possible_high_discount |= bool(re.search(rf"(?<!\d){high_discount_number}\s*[%٪]|[%٪]\s*{high_discount_number}(?!\d)", screen_digits))
                               natural_flowers |= bool(re.search(r"(?:ورد|ورود|زهور)\s+طبيعي(?:ة)?|natural flowers?|fresh flowers?", label, re.I))
                               if not re.fullmatch(r"(?:عرض |إظهار |اظهار )?المزيد|عرض منتجات أكثر|"
                                                   r"(?:show |view |see |load )?more", label, re.I):
@@ -3319,6 +3335,11 @@ jobs:
                               "Pet Food", "Pet Treat", "Pet Supplies", "Mobile & Computer Accessories",
                               "Headphones & Speakers", "Kitchen Appliances", "Home Appliances",
                           ]
+                          midpoint = (len(coverage["planned_categories"]) + 1) // 2
+                          start = ribbon_part * midpoint
+                          coverage["planned_categories"] = coverage["planned_categories"][start:start + midpoint]
+                          coverage["ribbon_part"] = ribbon_part
+                          print(f"- Full scan part {ribbon_part + 1}: {len(coverage['planned_categories'])} planned tabs.", flush=True)
                       elif ten_category_pilot:
                           coverage["planned_categories"] = list(pilot_targets)
                       passed = []
@@ -3667,10 +3688,10 @@ jobs:
                               "Vegetables": "Poultry",
                               "Poultry": "Beef&Lamb",
                           }.get(previous_category)
-                          if required_next in passed:
+                          if required_next in passed or (full_queue_scan and required_next not in coverage["planned_categories"]):
                               required_next = None
                           # Arabic tabs appear to the left of the active tab; drag right to reveal the next ones.
-                          for _ in range(100 if target else 14):
+                          for _ in range(100 if target or full_queue_scan else 14):
                               if time.monotonic() >= trial_stop or foreground_is_keeta() is False:
                                   return None, "ribbon_unavailable"
                               png = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=6)
@@ -3684,7 +3705,7 @@ jobs:
                               if full_queue_scan and has_keemart_header(png):
                                   return None, "ribbon_returned_to_storefront"
                               sw, sh, rail, tabs = current_ribbon(png, desired=None if target else required_next)
-                              if not target:
+                              if not target and not full_queue_scan:
                                   add_visible_new_labels(tabs, sw, sh)
                               appeared.update(tabs)
                               if not tabs:
@@ -3749,6 +3770,8 @@ jobs:
                                                        str(sw*to_percent//100), str(y), "430"):
                                   return None, "ribbon_swipe_failed"
                               time.sleep(0.65)
+                          if full_queue_scan:
+                              record_issue("ribbon-next-tab-not-found", previous_category)
                           return None, "ribbon_next_tab_not_found"
 
                       category = "Fruits & Flowers"
@@ -3828,7 +3851,7 @@ jobs:
                           retried_missing_tabs = False
                           while category is not None and time.monotonic() < trial_stop:
                               lost_grid = False
-                              if category not in passed:
+                              if category not in passed and (not full_queue_scan or category in coverage["planned_categories"]):
                                   passed.append(category)
                                   appeared.add(category)
                                   if ten_category_pilot or full_queue_scan:
@@ -3842,6 +3865,9 @@ jobs:
                               if ten_category_pilot and len(passed) == len(pilot_targets):
                                   coverage["status"] = "ten_categories_visited"
                                   break
+                              if full_queue_scan and len(passed) == len(coverage["planned_categories"]):
+                                  coverage["status"] = "part_categories_visited"
+                                  break
                               next_target = pilot_targets[len(passed)] if ten_category_pilot else None
                               if lost_grid:
                                   category, state = None, "ribbon_returned_to_storefront"
@@ -3852,7 +3878,8 @@ jobs:
                                                    and not retried_missing_tabs)
                               recoverable = {"ribbon_unavailable", "ribbon_labels_unreadable", "ribbon_address_blocked"}
                               if full_queue_scan:
-                                  recoverable.update(("ribbon_returned_to_storefront", "required_next_tab_not_verified"))
+                                  recoverable.update(("ribbon_returned_to_storefront", "required_next_tab_not_verified",
+                                                      "ribbon_next_tab_not_found"))
                               recover_screen = screen_recoveries < (12 if full_queue_scan else 1) and state in recoverable
                               if not category and time.monotonic() < trial_stop and (recover_screen or retry_missing):
                                   screen_recoveries += int(recover_screen)
@@ -4469,14 +4496,14 @@ jobs:
                       save_progress()
                   print(f"- Benchmark price pairs verified: {len(listing_names)}", flush=True)
                   print(f"- Benchmark category cards with OCR price text: {ocr_card_count}", flush=True)
-                  print(f"- Benchmark candidates with at least 70% discount: {len(qualifying)}", flush=True)
+                  print(f"- Benchmark candidates with at least {minimum_discount}% discount: {len(qualifying)}", flush=True)
                   print(f"- Benchmark unverified high-discount badge sightings: {skipped_badges}", flush=True)
                   for name, current, original, percent, first_order in sorted(qualifying):
                       print(f"- Dry run alert: {name} | SAR {current} / SAR {original} | {percent}% | topic 45295", flush=True)
                   print(f"- Timing: category benchmark took {time.monotonic() - scan_started:.1f}s", flush=True)
                   if mode == "catalog-alerts":
                       publish_verified_alerts()
-                      print(f"- Offers verified on product cards with discounts of 70% or more: {len(verified_alerts)}", flush=True)
+                      print(f"- Offers verified on product cards with discounts of {minimum_discount}% or more: {len(verified_alerts)}", flush=True)
               else:
                   if sequential_ribbon_check and not arabic_catalog:
                       record_issue("ribbon-storefront-not-arabic")
@@ -4672,7 +4699,7 @@ jobs:
         if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check' || github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' || github.event.head_commit.message == 'Test sequential Keemart ribbon browsing' || github.event.head_commit.message == 'Verify Keemart mobile accessories tab' || github.event.head_commit.message == 'Capture the complete Keemart category strip' || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts' || github.event.head_commit.message == 'Benchmark Keemart product readers' || github.event.head_commit.message == 'Benchmark queued Keemart readers' || github.event.head_commit.message == 'Run full Keemart scan with queued reading' || inputs.check_mode == 'sequential-ribbon-check') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: keeta-full-scan
+          name: ${{ github.event.head_commit.message == 'Run full Keemart scan with queued reading' && format('keeta-full-scan-{0}', matrix.ribbon_part) || 'keeta-full-scan' }}
           path: ${{ runner.temp }}/keeta-full-scan.json
           if-no-files-found: warn
           retention-days: 2
@@ -4700,7 +4727,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: keeta-screen-encrypted
+          name: ${{ github.event.head_commit.message == 'Run full Keemart scan with queued reading' && format('keeta-screen-encrypted-{0}', matrix.ribbon_part) || 'keeta-screen-encrypted' }}
           path: |
             ${{ runner.temp }}/keeta-screen.encrypted.json
             ${{ runner.temp }}/keeta-encrypted-issues/*.encrypted.json
