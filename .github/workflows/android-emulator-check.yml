@@ -3101,6 +3101,10 @@ jobs:
                                       continue
                               else:
                                   grid_address_taps.clear()
+                              if full_queue_scan and has_keemart_header(capture):
+                                  stop_reason = "returned_to_storefront"
+                                  record_issue("grid-returned-to-storefront", category, capture)
+                                  break
                               if (reader_benchmark and rows - category_cards and len(benchmark_samples) < 16
                                       and (not benchmark_samples or page + 1 - benchmark_samples[-1]["viewport"] >= 3)):
                                   sample = benchmark_grid_readers(capture, rows, read_seconds)
@@ -3630,6 +3634,8 @@ jobs:
                                       if tapped:
                                           continue
                                       return False
+                              if full_queue_scan and has_keemart_header(png):
+                                  return False
                               if fruit_loading_screen(png):
                                   time.sleep(1)
                                   continue
@@ -3675,6 +3681,8 @@ jobs:
                                       return None, "ribbon_address_blocked"
                                   if blocked:
                                       continue
+                              if full_queue_scan and has_keemart_header(png):
+                                  return None, "ribbon_returned_to_storefront"
                               sw, sh, rail, tabs = current_ribbon(png, desired=None if target else required_next)
                               if not target:
                                   add_visible_new_labels(tabs, sw, sh)
@@ -3712,8 +3720,16 @@ jobs:
                                       if verify_pressed_ribbon_tab(name, baseline=png):
                                           return name, "tab_opened"
                                   coverage["categories"][name] = {"status": "tab_not_verified", "products_visible": False}
-                                  record_issue("ribbon-tab-not-verified", name)
+                                  failure_frame = None
+                                  if full_queue_scan:
+                                      try:
+                                          failure_frame = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=5)
+                                      except subprocess.SubprocessError:
+                                          pass
+                                  record_issue("ribbon-tab-not-verified", name, failure_frame)
                                   save_progress()
+                                  if failure_frame and has_keemart_header(failure_frame):
+                                      return None, "ribbon_returned_to_storefront"
                                   if required_next == name:
                                       return None, "required_next_tab_not_verified"
                                   continue
@@ -3808,42 +3824,58 @@ jobs:
                               coverage["status"] = "target_tab_verified"
                       else:
                           coverage["status"] = "reading"
-                          recovered_ribbon = False
+                          screen_recoveries = 0
                           retried_missing_tabs = False
                           while category is not None and time.monotonic() < trial_stop:
+                              lost_grid = False
                               if category not in passed:
                                   passed.append(category)
                                   appeared.add(category)
                                   if ten_category_pilot or full_queue_scan:
                                       scan_product_grid(category, time.monotonic(), entered_from_strip=category != "Fruits & Flowers",
                                                         grid_deadline=trial_stop)
+                                      lost_grid = coverage["categories"][category]["status"] == "returned_to_storefront"
+                                      if lost_grid:
+                                          passed.pop()
                                   else:
                                       check_product_cards_visible(category)
                               if ten_category_pilot and len(passed) == len(pilot_targets):
                                   coverage["status"] = "ten_categories_visited"
                                   break
                               next_target = pilot_targets[len(passed)] if ten_category_pilot else None
-                              category, state = next_tab(category, target=next_target)
+                              if lost_grid:
+                                  category, state = None, "ribbon_returned_to_storefront"
+                              else:
+                                  category, state = next_tab(category, target=next_target)
                               retry_missing = bool(full_queue_scan and state == "ribbon_scroll_stopped"
                                                    and len(passed) < len(coverage["planned_categories"])
                                                    and not retried_missing_tabs)
-                              recover_screen = (not recovered_ribbon and state in {
-                                  "ribbon_unavailable", "ribbon_labels_unreadable", "ribbon_address_blocked"
-                              })
+                              recoverable = {"ribbon_unavailable", "ribbon_labels_unreadable", "ribbon_address_blocked"}
+                              if full_queue_scan:
+                                  recoverable.update(("ribbon_returned_to_storefront", "required_next_tab_not_verified"))
+                              recover_screen = screen_recoveries < (12 if full_queue_scan else 1) and state in recoverable
                               if not category and time.monotonic() < trial_stop and (recover_screen or retry_missing):
-                                  recovered_ribbon |= recover_screen
+                                  screen_recoveries += int(recover_screen)
                                   retried_missing_tabs |= retry_missing
                                   if retry_missing:
                                       coverage["ribbon_end_verified"] = True
                                       print("- Revisiting the ribbon for the remaining categories.", flush=True)
                                   record_issue("ribbon-reopening-via-link")
-                                  print("- Reopening Keemart through the share link and keeping verified categories.", flush=True)
-                                  recovered_storefront = open_storefront([], sizes)
-                                  recovered_language_matches = (
-                                      storefront_has_arabic_ui(recovered_storefront) == arabic_catalog
-                                      if ten_category_pilot or full_queue_scan else storefront_has_arabic_ui(recovered_storefront)
-                                  )
-                                  if recovered_language_matches and open_first_tile(recovered_storefront):
+                                  reopened = False
+                                  if full_queue_scan and state == "ribbon_returned_to_storefront":
+                                      current = keeta_ui(compressed_only=True, dump_timeout=7)
+                                      if storefront_has_arabic_ui(current) == arabic_catalog and storefront_is_visible(current):
+                                          print("- Returning to the category bar from the Keemart storefront.", flush=True)
+                                          reopened = open_first_tile(current)
+                                  if not reopened:
+                                      print("- Reopening Keemart through the share link and keeping verified categories.", flush=True)
+                                      recovered_storefront = open_storefront([], sizes)
+                                      recovered_language_matches = (
+                                          storefront_has_arabic_ui(recovered_storefront) == arabic_catalog
+                                          if ten_category_pilot or full_queue_scan else storefront_has_arabic_ui(recovered_storefront)
+                                      )
+                                      reopened = recovered_language_matches and open_first_tile(recovered_storefront)
+                                  if reopened:
                                       attempted[:] = passed
                                       category, state = "Fruits & Flowers", "ribbon_recovered"
                                   else:
