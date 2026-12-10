@@ -2751,6 +2751,7 @@ jobs:
                   def run_queue_reader_benchmark(category):
                       import csv
                       import ctypes as ct
+                      from contextlib import contextmanager
                       from ctypes.util import find_library
                       from concurrent.futures import ThreadPoolExecutor
                       from queue import Queue
@@ -2869,7 +2870,17 @@ jobs:
                               pending, _, _ = wait_for_grid_to_settle(frame)
                               acquisition["seconds"] += time.monotonic() - started
 
-                      def pipeline(source, workers, senders=1):
+                      @contextmanager
+                      def native_frame_reader():
+                          with PersistentReader() as reader:
+                              yield lambda capture: set().union(*(reader.read(tile) for tile in column_tiles(capture)))
+
+                      @contextmanager
+                      def cli_frame_reader():
+                          with ThreadPoolExecutor(max_workers=3) as columns:
+                              yield lambda capture: set().union(*columns.map(read_cli, column_tiles(capture)))
+
+                      def pipeline(source, workers, senders=1, *, open_reader=native_frame_reader):
                           inputs = Queue(maxsize=4)
                           outputs = Queue(maxsize=4)
                           rows_by_viewport = {}
@@ -2880,13 +2891,13 @@ jobs:
 
                           def read():
                               try:
-                                  with PersistentReader() as reader:
+                                  with open_reader() as read_frame:
                                       for job in iter(inputs.get, None):
                                           index, capture, queued = job
                                           began = time.monotonic()
                                           try:
-                                              rows = set().union(*(reader.read(tile) for tile in column_tiles(capture)))
-                                          except (RuntimeError, ValueError, OSError) as error:
+                                              rows = read_frame(capture)
+                                          except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
                                               failures.append(type(error).__name__)
                                               rows = set()
                                           outputs.put((index, rows, queued, began, time.monotonic()))
@@ -2929,7 +2940,7 @@ jobs:
                               "capture_blocked_seconds": round(blocked, 3), "errors": failures,
                           }
 
-                      live_rows, live = pipeline(capture_stream(), 1)
+                      live_rows, live = pipeline(capture_stream(), 1, open_reader=cli_frame_reader)
                       if not snapshots:
                           raise RuntimeError("No Keemart frames were captured for the queue benchmark")
                       started = time.monotonic()
@@ -2943,9 +2954,12 @@ jobs:
                           "cli_price_rows": sum(map(len, baseline.values())), "replays": [],
                       }
                       for label, answers, measures in (
-                          ("live_capture_one_reader", live_rows, live),
-                          *( (f"replay_{workers}_readers_{senders}_senders", *pipeline(snapshots, workers, senders))
-                             for workers, senders in ((1, 1), (2, 1), (2, 2)) ),
+                          ("live_cli_one_reader", live_rows, live),
+                          *((f"replay_cli_{workers}_readers_{senders}_senders",
+                             *pipeline(snapshots, workers, senders, open_reader=cli_frame_reader))
+                            for workers, senders in ((1, 1), (2, 1), (2, 2))),
+                          *((f"replay_native_{workers}_readers_1_senders", *pipeline(snapshots, workers))
+                            for workers in (1, 2)),
                       ):
                           measures["configuration"] = label
                           measures["price_rows"] = sum(map(len, answers.values()))
