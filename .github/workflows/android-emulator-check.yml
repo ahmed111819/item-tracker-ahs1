@@ -2364,8 +2364,8 @@ jobs:
                                       )
                                       if discount and not discount_title_exclusions.search(line):
                                           percent = int(next(group for group in discount.groups() if group))
-                                      if percent >= minimum_discount:
-                                          matches.append(percent)
+                                          if percent >= minimum_discount:
+                                              matches.append(percent)
                                   if len(matches) != 1:
                                       continue
                                   pair = text_price_pair([Decimal(price) for price in price_strings], matches[0])
