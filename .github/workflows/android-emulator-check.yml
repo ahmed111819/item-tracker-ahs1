@@ -346,30 +346,48 @@ jobs:
           PY
           unset KEETA_ORACLE_DOWNLOAD
           target="$(<"$transfer/target")"
-          if ! timeout 150 ssh -T -o BatchMode=yes -o ConnectTimeout=15 \
-            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$transfer/known_hosts" -i "$transfer/key" \
-            -- "$target" >"$transfer/splits.zip" 2>"$transfer/ssh-error"; then
-            rm -f -- "$transfer/key"
-            reason="unclassified SSH error"
-            if grep -qiE 'connection timed out|operation timed out|no route to host|network is unreachable' "$transfer/ssh-error"; then
+          expected_sha=8cab64bc211a22f21353a6bdc25b76cf42076464d14f6ab99b091582935ab65e
+          download_status=1
+          for download_attempt in 1 2 3; do
+            download_status=0
+            timeout 260 ssh -T -o BatchMode=yes -o ConnectTimeout=15 \
+              -o ServerAliveInterval=15 -o ServerAliveCountMax=2 \
+              -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$transfer/known_hosts" -i "$transfer/key" \
+              -- "$target" >"$transfer/splits.zip" 2>"$transfer/ssh-error" || download_status=$?
+            if [[ "$download_status" == 0 ]]; then
+              if printf '%s  %s\n' "$expected_sha" "$transfer/splits.zip" | sha256sum --strict --status -c -; then
+                break
+              fi
+              download_status=65
+            fi
+            if grep -qiE 'host key verification failed|remote host identification has changed|permission denied|bad permissions' "$transfer/ssh-error"; then
+              break
+            fi
+            if [[ "$download_attempt" != 3 ]]; then
+              echo "- Retrying the Keeta package download after attempt $download_attempt (status $download_status)." | tee -a "$GITHUB_STEP_SUMMARY"
+              sleep "$((download_attempt * 10))"
+            fi
+          done
+          rm -f -- "$transfer/key"
+          if [[ "$download_status" != 0 ]]; then
+            reason="SSH exited with status $download_status"
+            if [[ "$download_status" == 124 ]]; then
+              reason="Oracle package transfer timed out"
+            elif [[ "$download_status" == 65 ]]; then
+              reason="downloaded package did not match its SHA-256"
+            elif grep -qiE 'connection timed out|operation timed out|no route to host|network is unreachable' "$transfer/ssh-error"; then
               reason="Oracle SSH endpoint unreachable from GitHub"
             elif grep -qi 'connection refused' "$transfer/ssh-error"; then
               reason="Oracle refused the SSH connection"
-            elif grep -qiE 'permission denied|no supported authentication methods|too many authentication failures' "$transfer/ssh-error"; then
-              reason="Oracle rejected GitHub SSH authentication"
-            elif grep -qiE 'host key verification failed|host identification has changed' "$transfer/ssh-error"; then
+            elif grep -qiE 'permission denied|bad permissions' "$transfer/ssh-error"; then
+              reason="Oracle SSH authentication failed"
+            elif grep -qiE 'host key verification failed|remote host identification has changed' "$transfer/ssh-error"; then
               reason="Oracle SSH host key validation failed"
             elif grep -qiE 'connection reset|connection closed|kex_exchange' "$transfer/ssh-error"; then
-              reason="Oracle SSH closed the connection during setup"
+              reason="Oracle SSH closed the connection"
             fi
             echo "::error::The restricted Oracle SSH download failed ($reason)."
-            exit 1
-          fi
-          rm -f -- "$transfer/key"
-          expected_sha=8cab64bc211a22f21353a6bdc25b76cf42076464d14f6ab99b091582935ab65e
-          if ! printf '%s  %s\n' "$expected_sha" "$transfer/splits.zip" | sha256sum --strict --status -c -; then
-            echo "::error::The downloaded Keeta package did not match its expected SHA-256."
             exit 1
           fi
           echo "- Timing: Oracle bundle verified at ${SECONDS}s since launch step start" | tee -a "$GITHUB_STEP_SUMMARY"
