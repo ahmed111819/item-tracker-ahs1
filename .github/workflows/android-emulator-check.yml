@@ -138,6 +138,8 @@ jobs:
     if: ${{ !(github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Send one Keemart Telegram delivery test') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 330
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -183,6 +185,7 @@ jobs:
           KEEMART_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
           KEEMART_TELEGRAM_BOT_TOKEN: ${{ secrets.KEEMART_TELEGRAM_BOT_TOKEN }}
           KEEMART_TELEGRAM_TOPIC_ID: "45295"
+          KEEMART_LEDGER_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           umask 077
           cat >"$RUNNER_TEMP/keeta-alert-worker.cjs" <<'JS'
@@ -203,6 +206,65 @@ jobs:
           const attempted = new Set();
           let failed = 0;
           const deliveryTypes = { photo: 0, text: 0 };
+
+          const ledgerBranch = "keemart-alert-history";
+          const ledgerToken = process.env.KEEMART_LEDGER_TOKEN;
+          const ledgerBase = "https://api.github.com/repos/" + process.env.GITHUB_REPOSITORY;
+          const ledgerHeaders = {
+            authorization: "Bearer " + ledgerToken,
+            accept: "application/vnd.github+json",
+            "content-type": "application/json",
+          };
+
+          function ledgerPath(key) {
+            return ledgerBase + "/contents/delivered/" + key.slice(0, 2) + "/" + key + ".json";
+          }
+
+          function ledgerPayload(state, sha) {
+            const content = Buffer.from(JSON.stringify({ state, time: new Date().toISOString() }) + "\n").toString("base64");
+            return JSON.stringify({ message: "Record Keemart alert " + state, branch: ledgerBranch, content, ...(sha ? { sha } : {}) });
+          }
+
+          async function claimAlert(key) {
+            const path = ledgerPath(key);
+            for (let attempt = 1; attempt <= 4; attempt++) {
+              try {
+                const create = await fetch(path, {
+                  method: "PUT", headers: ledgerHeaders, body: ledgerPayload("reserved"),
+                  signal: AbortSignal.timeout(10_000),
+                });
+                if (create.status === 201) {
+                  const entry = await create.json();
+                  if (!entry.content?.sha) throw new Error("Ledger reservation missing its version");
+                  return entry.content.sha;
+                }
+                if (![409, 422].includes(create.status)) throw new Error("Ledger reservation HTTP " + create.status);
+                const existing = await fetch(path + "?ref=" + ledgerBranch, {
+                  headers: ledgerHeaders, signal: AbortSignal.timeout(10_000),
+                });
+                if (existing.ok) return null;
+                if (existing.status !== 404) throw new Error("Ledger reconciliation HTTP " + existing.status);
+              } catch (error) {
+                if (attempt === 4) throw error;
+              }
+              await sleep(attempt * 320);
+            }
+            throw new Error("Ledger reservation did not settle");
+          }
+
+          async function confirmLedgerDelivery(key, sha) {
+            const saved = await fetch(ledgerPath(key), {
+              method: "PUT", headers: ledgerHeaders, body: ledgerPayload("sent", sha),
+              signal: AbortSignal.timeout(10_000),
+            });
+            if (!saved.ok) throw new Error("Ledger confirmation HTTP " + saved.status);
+          }
+
+          function alertKey(name, current, original, discount) {
+            const product = name.normalize("NFKC").toLowerCase().replace(/[\u064b-\u065f\u0670]/g, "")
+              .replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي").replace(/[^\p{L}\p{N}]/gu, "");
+            return createHash("sha256").update(JSON.stringify([product, current, original, discount])).digest("hex");
+          }
 
           async function send(caption, photo) {
             const method = photo ? "sendPhoto" : "sendMessage";
@@ -232,10 +294,14 @@ jobs:
                 }
                 if (!response.ok || result.ok !== true || result.result?.message_thread_id !== topic ||
                     String(result.result?.chat?.id) !== chatId || !Number.isSafeInteger(result.result?.message_id) ||
-                    (photo && !result.result?.photo?.length)) throw new Error("Delivery not confirmed");
+                    (photo && !result.result?.photo?.length)) {
+                  const error = new Error("Delivery not confirmed");
+                  error.rejected = !response.ok && response.status < 500 && result.ok === false;
+                  throw error;
+                }
                 return result.result.message_id;
               } catch (error) {
-                if (attempt === attempts) throw error;
+                if (!error.rejected || attempt === attempts) throw error;
                 await sleep(attempt * 500);
               }
             }
@@ -247,8 +313,9 @@ jobs:
               if (photo?.length) {
                 try {
                   return { messageId: await send(caption, photo), mode: "photo" };
-                } catch {
-                  console.log("Keemart photo delivery failed after three attempts; using text.");
+                } catch (error) {
+                  if (!error.rejected) throw error;
+                  console.log("Keemart photo upload was rejected after three attempts; using text.");
                 }
               }
             }
@@ -260,7 +327,14 @@ jobs:
                 createHash("sha256").update(chatId).digest("hex") !== "181e3cc98acb0b4f900409db6ff065a29d192d4b34fd787689bcfc64ef36377c") {
               throw new Error("Telegram destination or token is missing or mismatched.");
             }
-            console.log("Keemart Telegram worker ready.");
+            if (!ledgerToken || !/^[\w.-]+\/[\w.-]+$/.test(process.env.GITHUB_REPOSITORY || "")) {
+              throw new Error("Keemart alert history is not configured.");
+            }
+            const history = await fetch(ledgerBase + "/branches/" + ledgerBranch, {
+              headers: ledgerHeaders, signal: AbortSignal.timeout(10_000),
+            });
+            if (!history.ok) throw new Error("Keemart alert history is unavailable.");
+            console.log("Keemart Telegram worker and durable alert history ready.");
             while (true) {
               const scanFinished = await access(done).then(() => true, () => false);
               const data = await readFile(report, "utf8").catch(error => {
@@ -272,23 +346,40 @@ jobs:
                 const original = row.original ? Math.round(Number(row.original) * 100) : null;
                 if (row.first_order || typeof row.name !== "string" || !row.name.trim() || !Number.isSafeInteger(current) ||
                     current <= 0 || !Number.isInteger(row.percent) || row.percent < minimumDiscount || row.percent > 99) continue;
-                if (original !== null && (!Number.isSafeInteger(original) || original <= current ||
-                    Math.abs((original - current) * 100 / original - row.percent) > 1)) continue;
-                const key = [row.name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase(), current, row.percent].join("|");
+                if (!Number.isSafeInteger(original) || original <= current ||
+                    Math.abs((original - current) * 100 / original - row.percent) > 1) continue;
+                const key = alertKey(row.name, current, original, row.percent);
                 if (attempted.has(key)) continue;
+                let reservation;
+                try {
+                  reservation = await claimAlert(key);
+                } catch (error) {
+                  failed++;
+                  console.error("Keemart alert blocked by the delivery history:", error.message);
+                  continue;
+                }
                 attempted.add(key);
+                if (!reservation) {
+                  console.log("Keemart alert skipped by the delivery history.");
+                  continue;
+                }
                 const caption = [
                   "🔥 خصم " + row.percent + "٪ | كيتا مارت",
                   "",
                   "🛒 " + row.name.trim().slice(0, 400),
                   "💰 الآن " + (current / 100).toFixed(2) + " ريال",
-                  ...(original !== null ? ["🏷️ قبل " + (original / 100).toFixed(2) + " ريال"] : []),
+                  "🏷️ قبل " + (original / 100).toFixed(2) + " ريال",
                 ].join("\n");
                 try {
                   const { messageId, mode } = await deliver(caption, row.photo);
                   delivered.add(key);
                   deliveryTypes[mode]++;
                   console.log("Keemart alert delivered (" + mode + "). Topic: " + topic + ". Message: " + messageId + ".");
+                  try {
+                    await confirmLedgerDelivery(key, reservation);
+                  } catch {
+                    console.warn("Keemart alert was delivered; its durable reservation still prevents repeats.");
+                  }
                 } catch {
                   failed++;
                   console.error("Keemart alert delivery could not be confirmed.");
@@ -2317,6 +2408,23 @@ jobs:
                       tile = screen.crop((x0 + 1, top, x1, bottom)).convert("L")
                       return ImageOps.expand(tile.point(lambda value: 0 if value > 208 else 255), border=4, fill=255)
 
+                  def visible_first_order_chip(screen, left, right, badge_y):
+                      span = right - left
+                      pixels = screen.load()
+                      tinted_rows = 0
+                      for y in range(badge_y + int(span * 1.10),
+                                     min(screen.height, badge_y + int(span * 1.60))):
+                          warm = 0
+                          for x in range(left + 5, right - 5):
+                              red, green, blue = pixels[x, y]
+                              if (red >= 245 and 218 <= green <= 246 and 215 <= blue <= 245
+                                      and 7 <= red - green <= 35 and 1 <= green - blue <= 22):
+                                  warm += 1
+                          tinted_rows = tinted_rows + 1 if warm >= span * .45 else 0
+                          if tinted_rows >= 5:
+                              return True
+                      return False
+
                   def read_colored_card_offers(capture, *, card_bounds=None):
                       import csv
                       from concurrent.futures import ThreadPoolExecutor
@@ -2353,6 +2461,8 @@ jobs:
                           span = right - left
                           checked = {}
                           for x0, y0, x1, y1 in badges:
+                              if visible_first_order_chip(screen, left, right, y0):
+                                  continue
                               percent = None
                               for lower in ((False, True) if arabic_catalog else (False,)):
                                   badge = discount_badge_tile(screen, (x0, y0, x1, y1), lower=lower)
@@ -2386,13 +2496,14 @@ jobs:
                                                      if len(prices) == 2 else None)
                               first_pair, second_pair = price_reads
                               displayed_pair = first_pair if first_pair == second_pair else None
+                              if displayed_pair is None or not displayed_pair[1]:
+                                  continue
                               readings = [parse_badge_card_lines(recognize(region, scale, 11), span, percent,
                                                                  displayed_pair=displayed_pair) for scale in (3, 4)]
                               first, second = readings
-                              if first and second and first[1:4] == second[1:4]:
-                                  if category_key(first[0])[:12] == category_key(second[0])[:12]:
-                                      offer = (first[0], first[1], first[2], first[3], first[4] or second[4])
-                                      checked[offer] = (left, y0, right, min(text_bottom, y0 + int(span * 1.6)))
+                              if (first and second and first[1:4] == second[1:4] and not first[4] and not second[4]
+                                      and category_key(first[0]) == category_key(second[0])):
+                                  checked[first] = (left, y0, right, min(text_bottom, y0 + int(span * 1.6)))
                           return checked
 
                       try:
@@ -2487,13 +2598,13 @@ jobs:
                           return set()
 
                   def collect_visible_alerts(capture, eligible, card_bounds):
-                      eligible.update(item for item in read_colored_card_offers(capture, card_bounds=card_bounds) if not item[4])
-                      if not eligible or any(item not in card_bounds for item in eligible):
-                          eligible.update(item for item in confirm_visible_ocr_offers(capture, card_bounds=card_bounds)
-                                          if not item[4])
-                      if eligible - verified_alerts:
-                          save_alert_photos(capture, eligible - verified_alerts, card_bounds)
-                          verified_alerts.update(eligible)
+                      eligible.clear()
+                      card_bounds.clear()
+                      eligible.update(read_colored_card_offers(capture, card_bounds=card_bounds))
+                      new_offers = eligible - verified_alerts
+                      if new_offers:
+                          save_alert_photos(capture, new_offers, card_bounds)
+                          verified_alerts.update(new_offers)
                           publish_verified_alerts()
                       return eligible
 
@@ -4600,16 +4711,12 @@ jobs:
                           listing_names.update(observed)
                           qualifying.update(page_candidates)
                           skipped_badges += skipped
-                          if mode == "catalog-alerts" and page_candidates - verified_alerts:
-                              if listing_boxes:
-                                  try:
-                                      capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=5)
-                                      save_alert_photos(capture, page_candidates - verified_alerts, listing_boxes)
-                                  except (OSError, subprocess.SubprocessError):
-                                      print("- Product card capture unavailable; preparing text alerts.", flush=True)
-                              verified_alerts.update(page_candidates)
-                              if full_alerts:
-                                  publish_verified_alerts()
+                          if mode == "catalog-alerts" and page_candidates:
+                              try:
+                                  capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=5)
+                                  collect_visible_alerts(capture, set(), {})
+                              except (OSError, subprocess.SubprocessError):
+                                  print("- Could not capture product cards for screenshot verification.", flush=True)
                           if page < 2:
                               if not try_android_input("swipe", str(width * 155 // 320),
                                                        str(height * 474 // 640), str(width * 155 // 320),
