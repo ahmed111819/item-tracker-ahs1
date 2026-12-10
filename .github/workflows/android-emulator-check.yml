@@ -2633,7 +2633,12 @@ jobs:
                       high_discount_views = 0
                       verified_category_alerts = set()
                       stop_reason = "viewport_limit"
-                      for page in range(4 if speed_check else 70 if full_scan or ten_category_pilot else 28):
+                      if ten_category_pilot:
+                          from itertools import count
+                          pages = count()
+                      else:
+                          pages = range(4 if speed_check else 70 if full_scan else 28)
+                      for page in pages:
                           if time.monotonic() >= grid_deadline:
                               stop_reason = "job_time_budget"
                               break
@@ -2656,6 +2661,9 @@ jobs:
                                       stop_reason = "address_popup_blocked"
                                       record_issue("address-popup-blocked", category, capture)
                                       break
+                                  if ten_category_pilot:
+                                      previous_frame = None
+                                      unchanged = 0
                                   continue
                           else:
                               grid_address_taps.clear()
@@ -2719,7 +2727,12 @@ jobs:
                           print(f"- Grid {category} page {page + 1}: {len(new_rows)} new price cards.", flush=True)
                           for name, prices in sorted(new_rows):
                               print(f"- Grid card {category}: {name} | SAR {', '.join(prices)}", flush=True)
-                          unchanged = unchanged + 1 if frame == previous_frame else 0
+                          if ten_category_pilot and previous_frame is not None:
+                              changed = sum(abs(before - after) > 16 for before, after in zip(previous_frame, frame))
+                              same_content = changed * 100 < len(frame)
+                          else:
+                              same_content = frame == previous_frame
+                          unchanged = unchanged + 1 if same_content else 0
                           previous_frame = frame
                           if more_buttons:
                               print(f"- Grid {category}: {len(more_buttons)} More controls on page {page + 1}.", flush=True)
@@ -2746,6 +2759,9 @@ jobs:
                                   if rows_before_first_more is None:
                                       rows_before_first_more = set(category_cards)
                                   print(f"- Grid {category}: selected Show more ({expansions}).", flush=True)
+                                  if ten_category_pilot:
+                                      previous_frame = None
+                                      unchanged = 0
                                   time.sleep(4)
                                   continue
                           if unchanged >= 2:
@@ -2756,6 +2772,8 @@ jobs:
                           swipe_end = 449 if expanded_previous_view or (full_scan and reading_expansion) else (
                               449 if near_flowers else 407 if page - last_flowers <= 4 else 260
                           )
+                          if ten_category_pilot and unchanged == 1:
+                              swipe_end = 260
                           if not try_android_input("swipe", str(width * 155 // 320), str(height * 505 // 640),
                                                    str(width * 155 // 320), str(height * swipe_end // 640), "490"):
                               stop_reason = "swipe_failed"
@@ -2792,7 +2810,7 @@ jobs:
 
                   def sequential_ribbon_trial(storefront_nodes):
                       trial_started = time.monotonic()
-                      trial_stop = min(deadline, trial_started + (45 if ten_category_pilot else 24) * 60)
+                      trial_stop = deadline if ten_category_pilot else min(deadline, trial_started + 24 * 60)
                       pilot_targets = ("Fruits & Flowers", "Vegetables", "Poultry", "Beef&Lamb", "Milk",
                                        "Dairy & Eggs", "Cheese & Butter", "Bread & Bakery",
                                        "Deli delights", "Ready to Eat")
