@@ -278,7 +278,8 @@ jobs:
           KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || (github.event_name == 'push' && github.event.head_commit.message == 'Verify the Arabic Keemart flower grid from Account language settings' && 'catalog-alerts') || ((github.event.head_commit.message == 'Start the timed full Keemart category scan' || github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || inputs.check_mode == 'full-catalog') && 'catalog-alerts') || (inputs.check_mode == 'arabic-flower-check' && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
           KEETA_SWIPE_PROBE: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify the Keemart top category strip' }}
           KEETA_TAB_THEME_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' }}
-          KEETA_SEQUENTIAL_RIBBON_CHECK: ${{ inputs.check_mode == 'sequential-ribbon-check' || (github.event_name == 'push' && contains(fromJSON('["Test sequential Keemart ribbon browsing","Verify Keemart mobile accessories tab","Capture the complete Keemart category strip","Run ten Keemart categories with Telegram alerts"]'), github.event.head_commit.message)) }}
+          KEETA_SEQUENTIAL_RIBBON_CHECK: ${{ inputs.check_mode == 'sequential-ribbon-check' || (github.event_name == 'push' && contains(fromJSON('["Test sequential Keemart ribbon browsing","Verify Keemart mobile accessories tab","Capture the complete Keemart category strip","Run ten Keemart categories with Telegram alerts","Benchmark Keemart product readers"]'), github.event.head_commit.message)) }}
+          KEETA_READER_BENCHMARK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Benchmark Keemart product readers' }}
           KEETA_TEN_CATEGORY_PILOT: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts' }}
           KEETA_RIBBON_MOBILE_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify Keemart mobile accessories tab' }}
           KEETA_RIBBON_INVENTORY_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Capture the complete Keemart category strip' }}
@@ -609,6 +610,8 @@ jobs:
           ribbon_mobile_check = os.environ.get("KEETA_RIBBON_MOBILE_CHECK") == "true"
           ribbon_inventory_check = os.environ.get("KEETA_RIBBON_INVENTORY_CHECK") == "true"
           ten_category_pilot = os.environ.get("KEETA_TEN_CATEGORY_PILOT") == "true"
+          reader_benchmark = os.environ.get("KEETA_READER_BENCHMARK") == "true"
+          optimize_grid = ten_category_pilot or reader_benchmark
           onboarding_steps = os.environ["KEETA_ONBOARDING_STEPS"] == "true"
           if onboarding_steps:
               mode = "locale-probe"
@@ -1337,7 +1340,7 @@ jobs:
                   link_nodes = snapshot()
               link_nodes = wait_for_shared_item(link_nodes)
           strict_arabic = full_scan or flower_check or sequential_ribbon_check
-          if strict_arabic and not arabic_selected and not category_swipe_probe and not speed_check and not ten_category_pilot:
+          if strict_arabic and not arabic_selected and not category_swipe_probe and not speed_check and not optimize_grid:
               # The first shared view can load while the home screen is still finishing address setup.
               print("- Returning to Keeta home to finish the delivery address and select Arabic before scanning.", flush=True)
               language_recovery = set()
@@ -1640,7 +1643,7 @@ jobs:
               arabic_catalog = any(re.search(r"توصيل|تسوق|العروض", label) for label in visible_labels(storefront))
               if sequential_ribbon_check:
                   arabic_catalog = storefront_has_arabic_ui(storefront)
-                  if ten_category_pilot and not arabic_catalog:
+                  if optimize_grid and not arabic_catalog:
                       storefront = prepare_pilot_language(storefront, sizes)
                       arabic_catalog = storefront_has_arabic_ui(storefront)
                   elif not arabic_catalog:
@@ -1656,7 +1659,7 @@ jobs:
                   record_issue("arabic-unavailable")
                   print("- Arabic was unavailable. Continuing the full catalog scan in English.", flush=True)
               if sizes and storefront_is_visible(storefront) and (
-                  arabic_catalog or not strict_arabic or category_swipe_probe or full_scan or ten_category_pilot
+                  arabic_catalog or not strict_arabic or category_swipe_probe or full_scan or optimize_grid
               ):
                   storefront_labels = visible_labels(storefront)
                   print("- Confirmed Keemart storefront: " + " | ".join(storefront_labels[:18]), flush=True)
@@ -2341,17 +2344,59 @@ jobs:
                       except (OSError, subprocess.SubprocessError, ValueError):
                           return set()
 
-                  def read_category_image(category, *, near_flowers=False):
+                  def grid_rows_from_words(words):
+                      lines = {}
+                      for word in words:
+                          if not word["text"] or word["level"] != "5" or float(word["conf"]) < 32:
+                              continue
+                          line_id = tuple(word[key] for key in ("block_num", "par_num", "line_num"))
+                          line = lines.setdefault(line_id, [int(word["top"]), []])
+                          line[0] = min(line[0], int(word["top"]))
+                          value = word["text"].strip("\u200e\u200f\u2066\u2067\u2068\u2069")
+                          if re.search(r"\d[.٫]\d{2}", value) and float(word["conf"]) < 78:
+                              continue
+                          line[1].append(value)
+                      ordered = sorted((top, " ".join(words)) for top, words in lines.values())
+                      rows = set()
+                      for index, (top, text) in enumerate(ordered):
+                          digits = text.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩٫", "0123456789."))
+                          prices = tuple(dict.fromkeys(re.findall(r"(?<![\d.])\d{1,4}\.\d{2}(?![\d.])", digits)))
+                          if not prices:
+                              continue
+                          title = []
+                          for next_top, next_text in ordered[index + 1:index + 5]:
+                              if next_top - top > 160 or re.search(r"\d+[.٫]\d{2}|[٪%]", next_text):
+                                  break
+                              if re.search(r"[A-Za-z\u0621-\u064a]{2}", next_text) and not re.search(
+                                  r"out of stock|only \d|free delivery|توصيل|متبق|نفد|^\d+\s*(?:kg|ml|g|pc)\b",
+                                  next_text, re.I
+                              ):
+                                  title.append(next_text)
+                              if len(title) == 2:
+                                  break
+                          if title:
+                              rows.add((" ".join(title), prices))
+                      return rows
+
+                  def read_category_image(category, *, near_flowers=False, capture=None, read_cache=None):
                       from concurrent.futures import ThreadPoolExecutor
                       import csv
 
                       started = time.monotonic()
                       try:
-                          capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
+                          if capture is None:
+                              capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=8)
                           if not diagnostic.exists():
                               diagnostic.write_bytes(capture)
                           with Image.open(io.BytesIO(capture)) as full:
                               screen_w, screen_h = full.size
+                              body = full.crop((0, screen_h * 190 // 640, screen_w, screen_h * 617 // 640))
+                              if read_cache is not None:
+                                  cache_key = (near_flowers, body.size, body.tobytes())
+                                  if cache_key == read_cache.get("key"):
+                                      read_cache["hits"] += 1
+                                      rows, frame, buttons, flowers, discount = read_cache["value"]
+                                      return rows, frame, buttons, flowers, capture, discount
                               tiles = [full.crop((column * screen_w // 3, screen_h * 230 // 640,
                                                   (column + 1) * screen_w // 3, screen_h * 560 // 640))
                                        for column in range(3)]
@@ -2370,47 +2415,15 @@ jobs:
                                                       env={**os.environ, "OMP_THREAD_LIMIT": "1"})
                           except subprocess.SubprocessError:
                               return set()
-                          lines = {}
-                          for word in csv.DictReader(io.StringIO(result.stdout.decode(errors="replace")), delimiter="\t"):
-                              if not word["text"] or word["level"] != "5" or float(word["conf"]) < 32:
-                                  continue
-                              line_id = tuple(word[key] for key in ("block_num", "par_num", "line_num"))
-                              line = lines.setdefault(line_id, [int(word["top"]), []])
-                              line[0] = min(line[0], int(word["top"]))
-                              value = word["text"].strip("\u200e\u200f\u2066\u2067\u2068\u2069")
-                              if re.search(r"\d[.٫]\d{2}", value) and float(word["conf"]) < 78:
-                                  continue
-                              line[1].append(value)
-                          ordered = sorted((top, " ".join(words)) for top, words in lines.values())
-                          rows = set()
-                          for index, (top, text) in enumerate(ordered):
-                              digits = text.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩٫", "0123456789."))
-                              prices = tuple(dict.fromkeys(re.findall(r"(?<![\d.])\d{1,4}\.\d{2}(?![\d.])", digits)))
-                              if not prices:
-                                  continue
-                              title = []
-                              for next_top, next_text in ordered[index + 1:index + 5]:
-                                  if next_top - top > 160 or re.search(r"\d+[.٫]\d{2}|[٪%]", next_text):
-                                      break
-                                  if re.search(r"[A-Za-z\u0621-\u064a]{2}", next_text) and not re.search(
-                                      r"out of stock|only \d|free delivery|توصيل|متبق|نفد|^\d+\s*(?:kg|ml|g|pc)\b",
-                                      next_text, re.I
-                                  ):
-                                      title.append(next_text)
-                                  if len(title) == 2:
-                                      break
-                              if title:
-                                  rows.add((" ".join(title), prices))
-                          return rows
+                          return grid_rows_from_words(csv.DictReader(io.StringIO(result.stdout.decode(errors="replace")), delimiter="\t"))
 
                       def find_more_buttons():
                           top = screen_h * 190 // 640
-                          with Image.open(io.BytesIO(capture)) as full:
-                              body = full.crop((0, top, screen_w, screen_h * 617 // 640)).convert("L")
-                              thumbnail = body.resize((48, 72)).tobytes()
-                              scaled = body.resize((body.width * 3, body.height * 3), Image.Resampling.LANCZOS)
-                              buffer = io.BytesIO()
-                              scaled.save(buffer, format="PNG")
+                          gray_body = body.convert("L")
+                          thumbnail = gray_body.resize((48, 72)).tobytes()
+                          scaled = gray_body.resize((gray_body.width * 3, gray_body.height * 3), Image.Resampling.LANCZOS)
+                          buffer = io.BytesIO()
+                          scaled.save(buffer, format="PNG")
                           try:
                               result = subprocess.run(
                                   ["tesseract", "stdin", "stdout", "--psm", "11", "-l", "ara+eng", "tsv"],
@@ -2444,7 +2457,7 @@ jobs:
                               buttons.append(((left + right) // 6, top + (upper + lower) // 6))
                           if not buttons and (natural_flowers or near_flowers):
                               center_x = screen_w * 29 // 100
-                              center = body.crop((center_x, 0, screen_w - center_x, body.height))
+                              center = gray_body.crop((center_x, 0, screen_w - center_x, gray_body.height))
                               center = center.resize((center.width * 4, center.height * 4), Image.Resampling.LANCZOS)
                               bitmap = io.BytesIO()
                               center.save(bitmap, format="PNG")
@@ -2472,7 +2485,7 @@ jobs:
                               # The free-delivery banner can hide the upper part of the More control.
                               footer_y = body.height - screen_h * 22 // 640
                               footer_x = screen_w * 30 // 100
-                              footer = body.crop((footer_x, footer_y, screen_w - footer_x, body.height))
+                              footer = gray_body.crop((footer_x, footer_y, screen_w - footer_x, gray_body.height))
                               footer = footer.resize((footer.width * 4, footer.height * 4), Image.Resampling.LANCZOS)
                               buffer = io.BytesIO()
                               footer.save(buffer, format="PNG")
@@ -2496,6 +2509,8 @@ jobs:
                           frame, buttons, natural_flowers, possible_high_discount = control_scan.result()
                       print(f"- Grid {category}: read {len(rows)} named price cards in "
                             f"{time.monotonic() - started:.1f}s.", flush=True)
+                      if read_cache is not None:
+                          read_cache.update(key=cache_key, value=(rows, frame, buttons, natural_flowers, possible_high_discount))
                       return rows, frame, buttons, natural_flowers, capture, possible_high_discount
 
                   if tab_theme_check:
@@ -2612,6 +2627,106 @@ jobs:
                       return (0 <= x0 < x1 <= width and height * 86 // 640 <= center_y <= height * 528 // 640
                               and x1 - x0 <= width * 0.68 and y0 < y1 <= height)
 
+                  def grid_fingerprint(capture):
+                      with Image.open(io.BytesIO(capture)) as shot:
+                          w, h = shot.size
+                          return shot.crop((0, h * 190 // 640, w, h * 617 // 640)).convert("L").resize((48, 72)).tobytes()
+
+                  def same_grid_content(before, after):
+                      return sum(abs(left - right) > 16 for left, right in zip(before, after)) * 100 < len(after)
+
+                  def wait_for_grid_to_settle(previous):
+                      started = time.monotonic()
+                      latest = None
+                      observed = None
+                      time.sleep(0.40)
+                      while True:
+                          try:
+                              latest = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=3)
+                              fingerprint = grid_fingerprint(latest)
+                          except (OSError, subprocess.SubprocessError):
+                              return None, time.monotonic() - started, False
+                          elapsed = time.monotonic() - started
+                          # Wait out an unchanged view before declaring it at the bottom of a category.
+                          if (observed is not None and fingerprint == observed and not same_grid_content(previous, fingerprint)
+                                  and sum(level < 180 for level in fingerprint) >= 120):
+                              return latest, elapsed, True
+                          if elapsed >= 1.2:
+                              return latest, elapsed, False
+                          observed = fingerprint
+                          time.sleep(min(0.18, 1.2 - elapsed))
+
+                  def benchmark_grid_readers(capture, baseline_rows, baseline_seconds):
+                      import csv
+
+                      with Image.open(io.BytesIO(capture)) as screenshot:
+                          w, h = screenshot.size
+                          y0, y1 = h * 230 // 640, h * 560 // 640
+                          grid = screenshot.crop((0, y0, w, y1)).convert("L")
+                      baseline = {(category_key(name), tuple(sorted(prices))) for name, prices in baseline_rows}
+
+                      def measure(method, rows, started, **extra):
+                          names = {(category_key(name), tuple(sorted(prices))) for name, prices in rows}
+                          return {
+                              "method": method, "seconds": round(time.monotonic() - started, 4),
+                              "rows": len(names), "matching_baseline": len(names & baseline), **extra,
+                          }
+
+                      results = [{"method": "column_ocr_with_controls", "seconds": round(baseline_seconds, 4),
+                                  "rows": len(baseline), "matching_baseline": len(baseline)}]
+                      for scale in (2, 3):
+                          started = time.monotonic()
+                          tile = grid.resize((grid.width * scale, grid.height * scale), Image.Resampling.LANCZOS)
+                          buffer = io.BytesIO()
+                          tile.save(buffer, format="PNG")
+                          words_by_column = [[], [], []]
+                          try:
+                              output = subprocess.run(
+                                  ["tesseract", "stdin", "stdout", "--psm", "11", "-l",
+                                   "ara+eng" if arabic_catalog else "eng", "tsv"],
+                                  input=buffer.getvalue(), capture_output=True, timeout=9, check=True,
+                                  env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+                              )
+                              for word in csv.DictReader(io.StringIO(output.stdout.decode(errors="replace")), delimiter="\t"):
+                                  if word["level"] != "5" or not word["text"]:
+                                      continue
+                                  x = int(word["left"]) + int(word["width"]) // 2
+                                  column = min(2, x * 3 // tile.width)
+                                  word["top"] = str(int(word["top"]) * 3 // scale)
+                                  words_by_column[column].append(word)
+                              rows = set().union(*(grid_rows_from_words(words) for words in words_by_column))
+                              results.append(measure(f"single_ocr_{scale}x", rows, started))
+                          except subprocess.SubprocessError:
+                              results.append(measure(f"single_ocr_{scale}x", set(), started, failed=True))
+
+                      started = time.monotonic()
+                      xml_rows = [[], [], []]
+                      xml_prices, xml_labels, more_labels = 0, 0, 0
+                      for i, node in enumerate(keeta_ui(compressed_only=True, dump_timeout=5)):
+                          label = caption(node).translate(normalized_digits)
+                          bounds = [int(value) for value in re.findall(r"\d+", node.get("bounds", ""))]
+                          if not label or len(bounds) != 4:
+                              continue
+                          left, top, right, bottom = bounds
+                          if re.fullmatch(r"(?:عرض )?المزيد|(?:show |view |see |load )?more", label, re.I):
+                              more_labels += 1
+                          x, y = (left + right) // 2, (top + bottom) // 2
+                          if not (y0 <= y < y1 and 0 <= x < w and right - left <= w * .38):
+                              continue
+                          found_price = bool(re.search(r"\d+[.]\d{2}", label))
+                          xml_prices += found_price
+                          xml_labels += 1
+                          if found_price and not re.fullmatch(r"[^\d]*\d[\d .﷼⃁]*", label):
+                              continue
+                          xml_rows[min(2, x * 3 // w)].append({
+                              "text": label, "top": str((y - y0) * 3), "level": "5", "conf": "100",
+                              "block_num": str(i), "par_num": "0", "line_num": "0",
+                          })
+                      rows = set().union(*(grid_rows_from_words(words) for words in xml_rows))
+                      results.append(measure("android_ui_xml", rows, started, accessible_price_labels=xml_prices,
+                                             accessible_grid_labels=xml_labels, accessible_more_labels=more_labels))
+                      return results
+
                   def scan_product_grid(category, category_started, *, entered_from_strip, retry=False, grid_deadline):
                       global ocr_card_count, skipped_badges
                       grid_started = time.monotonic()
@@ -2633,7 +2748,11 @@ jobs:
                       high_discount_views = 0
                       verified_category_alerts = set()
                       stop_reason = "viewport_limit"
-                      if ten_category_pilot:
+                      pending_capture = None
+                      read_cache = {"hits": 0} if optimize_grid else None
+                      settle_times = []
+                      benchmark_samples = []
+                      if optimize_grid:
                           from itertools import count
                           pages = count()
                       else:
@@ -2643,9 +2762,12 @@ jobs:
                               stop_reason = "job_time_budget"
                               break
                           near_flowers = category == "Fruits & Flowers" and page - last_flowers <= 5
+                          read_started = time.monotonic()
                           rows, frame, more_buttons, natural_flowers, capture, high_discount_hint = read_category_image(
-                              category, near_flowers=near_flowers
+                              category, near_flowers=near_flowers, capture=pending_capture, read_cache=read_cache
                           )
+                          read_seconds = time.monotonic() - read_started
+                          pending_capture = None
                           if frame is None:
                               stop_reason = "unreadable_screen"
                               record_issue("unreadable-grid", category)
@@ -2661,13 +2783,17 @@ jobs:
                                       stop_reason = "address_popup_blocked"
                                       record_issue("address-popup-blocked", category, capture)
                                       break
-                                  if ten_category_pilot:
+                                  if optimize_grid:
                                       previous_frame = None
                                       unchanged = 0
                                   continue
                           else:
                               grid_address_taps.clear()
-                          if strict_arabic and page > 0 and not ten_category_pilot:
+                          if reader_benchmark and page % 4 == 0 and len(benchmark_samples) < 16:
+                              sample = benchmark_grid_readers(capture, rows, read_seconds)
+                              benchmark_samples.append({"viewport": page + 1, "more_detected": len(more_buttons), "methods": sample})
+                              print("- Reader benchmark sample: " + json.dumps(benchmark_samples[-1], separators=(",", ":")), flush=True)
+                          if strict_arabic and page > 0 and not optimize_grid:
                               active_category = category_for_tab(selected_category_tab(capture), tolerate_ocr=True)
                               if active_category and active_category != category:
                                   if active_category == different_category:
@@ -2727,9 +2853,8 @@ jobs:
                           print(f"- Grid {category} page {page + 1}: {len(new_rows)} new price cards.", flush=True)
                           for name, prices in sorted(new_rows):
                               print(f"- Grid card {category}: {name} | SAR {', '.join(prices)}", flush=True)
-                          if ten_category_pilot and previous_frame is not None:
-                              changed = sum(abs(before - after) > 16 for before, after in zip(previous_frame, frame))
-                              same_content = changed * 100 < len(frame)
+                          if optimize_grid and previous_frame is not None:
+                              same_content = same_grid_content(previous_frame, frame)
                           else:
                               same_content = frame == previous_frame
                           unchanged = unchanged + 1 if same_content else 0
@@ -2772,14 +2897,18 @@ jobs:
                           swipe_end = 449 if expanded_previous_view or (full_scan and reading_expansion) else (
                               449 if near_flowers else 407 if page - last_flowers <= 4 else 260
                           )
-                          if ten_category_pilot and unchanged == 1:
+                          if optimize_grid and unchanged == 1:
                               swipe_end = 260
                           if not try_android_input("swipe", str(width * 155 // 320), str(height * 505 // 640),
                                                    str(width * 155 // 320), str(height * swipe_end // 640), "490"):
                               stop_reason = "swipe_failed"
                               record_issue("grid-swipe-failed", category, capture)
                               break
-                          time.sleep(1.2)
+                          if optimize_grid:
+                              pending_capture, seconds, early = wait_for_grid_to_settle(frame)
+                              settle_times.append((round(seconds, 4), early))
+                          else:
+                              time.sleep(1.2)
                       else:
                           if not speed_check:
                               record_issue("viewport-limit", category, capture)
@@ -2788,7 +2917,7 @@ jobs:
                           record_issue("more-not-found", category)
                       print(f"- Grid {category}: {expansions} Show more buttons selected.", flush=True)
                       ocr_card_count += len(category_cards)
-                      if full_scan or flower_check or ten_category_pilot:
+                      if full_scan or flower_check or optimize_grid:
                           coverage["categories"][category] = {
                               "status": stop_reason, "products_visible": bool(category_cards), "seconds": round(time.monotonic()-category_started, 1),
                               "attempt": 2 if retry else 1,
@@ -2800,9 +2929,17 @@ jobs:
                               "unreadable_tab_frames": unreadable_tab_frames,
                               "possible_high_discount_viewports": high_discount_views,
                               "verified_alert_count": len(verified_category_alerts),
+                              "scroll_settle": {
+                                  "swipes": len(settle_times), "seconds": round(sum(t for t, _ in settle_times), 2),
+                                  "settled_early": sum(early for _, early in settle_times),
+                                  "identical_reads_reused": read_cache["hits"] if read_cache is not None else 0,
+                              },
+                              "reader_benchmark_samples": benchmark_samples,
                               "cards": [{"name": name, "prices_as_read": list(prices)} for name, prices in sorted(category_cards)],
                           }
                           save_progress()
+                      if optimize_grid:
+                          print("- Grid settling: " + json.dumps(coverage["categories"][category]["scroll_settle"]), flush=True)
                       print(f"- Timing: {category} grid took {time.monotonic() - category_started:.1f}s; "
                             f"observed price cards: {len(category_cards)}", flush=True)
                       print(f"- {category} timing split: {grid_started-category_started:.1f}s navigation, "
@@ -3240,6 +3377,12 @@ jobs:
                           coverage["status"] = "first_fruits_tile_not_verified"
                           coverage["categories"][category] = {"status": coverage["status"], "products_visible": False}
                           record_issue("ribbon-first-fruits-tile-failed", category)
+                      elif reader_benchmark:
+                          coverage["mode"] = "product_reader_benchmark"
+                          passed.append(category)
+                          appeared.add(category)
+                          scan_product_grid(category, time.monotonic(), entered_from_strip=False, grid_deadline=trial_stop)
+                          coverage["status"] = coverage["categories"][category]["status"]
                       elif ribbon_inventory_check:
                           coverage["mode"] = "ribbon_inventory"
                           coverage["status"] = "ribbon_inventory_incomplete"
@@ -4091,7 +4234,7 @@ jobs:
           retention-days: 2
 
       - name: Save full catalog timing and coverage
-        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check' || github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' || github.event.head_commit.message == 'Test sequential Keemart ribbon browsing' || github.event.head_commit.message == 'Verify Keemart mobile accessories tab' || github.event.head_commit.message == 'Capture the complete Keemart category strip' || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts' || inputs.check_mode == 'sequential-ribbon-check') }}
+        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check' || github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' || github.event.head_commit.message == 'Test sequential Keemart ribbon browsing' || github.event.head_commit.message == 'Verify Keemart mobile accessories tab' || github.event.head_commit.message == 'Capture the complete Keemart category strip' || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts' || github.event.head_commit.message == 'Benchmark Keemart product readers' || inputs.check_mode == 'sequential-ribbon-check') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: keeta-full-scan
