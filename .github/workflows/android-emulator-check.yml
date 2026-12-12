@@ -137,7 +137,7 @@ jobs:
   boot-android:
     if: ${{ !(github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Send one Keemart Telegram delivery test') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 330
+    timeout-minutes: 350
     permissions:
       contents: write
     strategy:
@@ -642,12 +642,18 @@ jobs:
           KEETA_FULL_ALERTS: ${{ (github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) || (github.event_name == 'push' && contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message))) }}
           KEETA_SCREEN_PUBLIC_KEY: MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9WuqhkadqSumbrJHZpxY+0LgrsjsmaZdQjS2eJENkHnZqP5ZOdcOGfJddUkwK075J5b2TvpWdskORoJbyF3gb46F9pSGfUlhL2HIleB4sxFscjbOXOm+J7wYjm4iqKMdV9xbCZe9RKltwfRb/M+M7BKBhKPEJmaaE0dteWNwwskjA52onnxuMZdgKdNrCaTo7iiynJNoIcJwCBMcEo2wcHiwk2jmzbcPgBUs+HgixFMY+/f103kz80GCjoAxlTda0JCROvcFnlgyTlsRQf6RmR2P/Y4zuOq6YpplloAkcq2137iHvjOe/XWN50mQuIwSLg+yL2TVKvrP59qQMwylLOa4n3kpEldW5W6V6jSb11k9aCjdB5XXy38LgifXVJLe+g+tnRdmv5beui2PBTAZbxDMhGfI1A8K68YkBOEQaUBLWKaUShYCIraVADKaupvTknyWAkq6yhi5bKFTv5eLilIsQ/qlKmyFeDtMKUNIPKBY1t/xxHUUE4e42KU0E25XAgMBAAE=
         run: |
+          operation="$RUNNER_TEMP/keeta-scan-attempt.sh"
+          cat >"$operation" <<'KEETA_ATTEMPT'
           export ANDROID_SERIAL=emulator-5554
           SECONDS=0
           # Initialize the runner's ADB key before the emulator starts.
           adb start-server
           log="${RUNNER_TEMP}/keeta-emulator.log"
-          "$ANDROID_HOME/emulator/emulator" -avd keeta-check -port 5554 \
+          emulator_options=()
+          if [[ "$KEETA_FULL_QUEUE_SCAN" == true && "$KEETA_SCAN_ATTEMPT" -gt 1 && $((KEETA_SCAN_ATTEMPT % 3)) -eq 0 ]]; then
+            emulator_options+=(-wipe-data)
+          fi
+          "$ANDROID_HOME/emulator/emulator" -avd keeta-check -port 5554 "${emulator_options[@]}" \
             -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect \
             >"$log" 2>&1 &
           emulator_pid=$!
@@ -657,6 +663,13 @@ jobs:
               kill "$download_pid" 2>/dev/null || true
             fi
             kill "$emulator_pid" 2>/dev/null || true
+            for stop_wait in {1..10}; do
+              if ! kill -0 "$emulator_pid" 2>/dev/null; then break; fi
+              sleep 1
+            done
+            kill -KILL "$emulator_pid" 2>/dev/null || true
+            wait "$emulator_pid" 2>/dev/null || true
+            if [[ -n "${transfer:-}" ]]; then rm -rf -- "$transfer"; fi
           }
           trap cleanup EXIT
 
@@ -668,6 +681,13 @@ jobs:
           umask 077
           transfer="$(mktemp -d "$RUNNER_TEMP/keeta-transfer.XXXXXX")"
           (
+          expected_sha=8cab64bc211a22f21353a6bdc25b76cf42076464d14f6ab99b091582935ab65e
+          bundle_cache="$RUNNER_TEMP/keeta-verified-splits.zip"
+          if [[ -s "$bundle_cache" ]] && printf '%s  %s\n' "$expected_sha" "$bundle_cache" | sha256sum --strict --status -c -; then
+            ln -- "$bundle_cache" "$transfer/splits.zip"
+            echo "- Reused the verified Keeta installer for this retry." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           python3 - "$transfer" <<'PY'
           import json
           import os
@@ -686,7 +706,6 @@ jobs:
           PY
           unset KEETA_ORACLE_DOWNLOAD
           target="$(<"$transfer/target")"
-          expected_sha=8cab64bc211a22f21353a6bdc25b76cf42076464d14f6ab99b091582935ab65e
           download_status=1
           for download_attempt in 1 2 3; do
             download_status=0
@@ -730,6 +749,7 @@ jobs:
             echo "::error::The restricted Oracle SSH download failed ($reason)."
             exit 1
           fi
+          ln -f -- "$transfer/splits.zip" "$bundle_cache"
           echo "- Timing: Oracle bundle verified at ${SECONDS}s since launch step start" | tee -a "$GITHUB_STEP_SUMMARY"
           ) &
           download_pid=$!
@@ -913,6 +933,7 @@ jobs:
           fi
 
           wait "$download_pid"
+          unset download_pid
           download_pid=
 
           splits=(base.apk split_config.ar.apk split_config.arm64_v8a.apk split_config.xxhdpi.apk)
@@ -921,7 +942,7 @@ jobs:
             splits[index]="$transfer/${splits[index]}"
           done
           install_start=$SECONDS
-          adb install-multiple "${splits[@]}"
+          adb install-multiple -r "${splits[@]}"
           echo "- Timing: installed Keeta splits in $((SECONDS - install_start))s" | tee -a "$GITHUB_STEP_SUMMARY"
           app=com.sankuai.sailor.afooddelivery
           launcher="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN \
@@ -3189,11 +3210,14 @@ jobs:
                       with ThreadPoolExecutor(max_workers=3) as columns:
                           return set().union(*columns.map(read_grid_price_column, tiles))
 
+                  def complete_png(capture):
+                      return capture.startswith(b"\x89PNG\r\n\x1a\n") and capture.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82")
+
                   def capture_scan_screen(timeout=8):
                       try:
                           capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=timeout,
                                                             stderr=subprocess.DEVNULL)
-                          if capture.startswith(b"\x89PNG\r\n\x1a\n"):
+                          if complete_png(capture):
                               return capture
                       except subprocess.SubprocessError:
                           if not full_queue_scan:
@@ -3209,7 +3233,7 @@ jobs:
                               time.sleep(2)
                               capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"],
                                                                 timeout=timeout, stderr=subprocess.DEVNULL)
-                              if capture.startswith(b"\x89PNG\r\n\x1a\n"):
+                              if complete_png(capture):
                                   print("- Android screen capture recovered.", flush=True)
                                   return capture
                           except subprocess.SubprocessError:
@@ -3480,8 +3504,9 @@ jobs:
                           except (OSError, subprocess.SubprocessError):
                               return None, time.monotonic() - started, False
                           elapsed = time.monotonic() - started
-                          # Wait out an unchanged view before declaring it at the bottom of a category.
-                          if (observed is not None and fingerprint == observed and not same_grid_content(previous, fingerprint)
+                          # A short non-flinging swipe can use its first moved, fully loaded frame.
+                          if ((full_queue_scan or (observed is not None and fingerprint == observed))
+                                  and not same_grid_content(previous, fingerprint)
                                   and sum(level < 180 for level in fingerprint) >= 120):
                               return latest, elapsed, True
                           if elapsed >= 1.2:
@@ -4118,33 +4143,33 @@ jobs:
                   def balanced_ribbon_parts(names):
                       # Planning estimates in seconds from prior scan timings and saved card counts.
                       category_seconds = {
-                          "Fruits & Flowers": 177, "Vegetables": 167, "Poultry": 167,
-                          "Beef&Lamb": 88, "Milk": 342, "Dairy & Eggs": 670,
-                          "Cheese & Butter": 219, "Bread & Bakery": 284, "Deli delights": 190,
-                          "Ready to Eat": 108, "Seafood": 50, "Imports": 208,
-                          "Frozen Food": 584, "Frozen Poultry & Meat": 129, "Pasta, Rice & Grains": 264,
-                          "Cooking Needs": 656, "Sauces & Dressings": 625, "Spices & Seasoning": 351,
-                          "Spread, Honey & Jam": 278, "Flour & Baking Needs": 208, "Canned Food": 435,
-                          "Instant Foods": 187, "Breakfast": 771, "Organic & Healthy Food": 225,
-                          "Water & lce": 155, "Juices": 245, "Soft Drinks": 150,
-                          "Energy Drinks & Malt": 131, "Specialty Coffee": 222, "Coffee": 407,
-                          "Tea": 200, "Healthy Drinks": 166, "Chocolate": 550,
-                          "Biscuits & Cookies": 712, "Cake&Bread": 287, "Candies & Gums": 602,
-                          "Sweets": 203, "Ice Cream": 264, "Salty Snacks": 873,
-                          "Nuts & Dried Fruits": 359, "Korean Beauty": 175, "Makeup": 769,
-                          "Lenses": 157, "Makeup Tools & Accessories": 135, "Skin & Face Care": 1224,
-                          "Perfumes": 276, "Hair Care": 607, "Body & Shower": 560,
-                          "Deodorants": 188, "Oral Care": 222, "Shaving Care": 82,
-                          "Feminine Care": 223, "Supplements": 97, "المستلزمات الطبية": 109,
-                          "First Aid": 115, "Medical Devices": 58, "Family Care & Planning": 97,
-                          "Sports & Nutrition": 102, "Elderly Care": 63, "Pain Relief": 97,
-                          "Formula": 167, "Baby Food": 146, "Diapers & Wipes": 248,
-                          "Toiletries & Accessories": 230, "Laundry": 150, "Cleaning": 570,
-                          "Tissues & Rolls": 139, "Disposables": 201, "Household Care": 63,
-                          "Kitchen Tools": 102, "Outdoor": 61, "Stationery": 89,
-                          "Pet Food": 331, "Pet Treat": 53, "Pet Supplies": 55,
-                          "Mobile & Computer Accessories": 268, "Headphones & Speakers": 92, "Kitchen Appliances": 188,
-                          "Home Appliances": 205,
+                          "Fruits & Flowers": 448, "Vegetables": 382, "Poultry": 364,
+                          "Beef&Lamb": 201, "Milk": 872, "Dairy & Eggs": 617,
+                          "Cheese & Butter": 1252, "Bread & Bakery": 571, "Deli delights": 391,
+                          "Ready to Eat": 304, "Seafood": 114, "Imports": 475,
+                          "Frozen Food": 1653, "Frozen Poultry & Meat": 295, "Pasta, Rice & Grains": 603,
+                          "Cooking Needs": 1713, "Sauces & Dressings": 1429, "Spices & Seasoning": 802,
+                          "Spread, Honey & Jam": 619, "Flour & Baking Needs": 542, "Canned Food": 1024,
+                          "Instant Foods": 505, "Breakfast": 1726, "Organic & Healthy Food": 527,
+                          "Water & lce": 399, "Juices": 723, "Soft Drinks": 896,
+                          "Energy Drinks & Malt": 291, "Specialty Coffee": 583, "Coffee": 930,
+                          "Tea": 430, "Healthy Drinks": 370, "Chocolate": 1499,
+                          "Biscuits & Cookies": 1566, "Cake&Bread": 673, "Candies & Gums": 1514,
+                          "Sweets": 455, "Ice Cream": 637, "Salty Snacks": 2011,
+                          "Nuts & Dried Fruits": 824, "Korean Beauty": 323, "Makeup": 2050,
+                          "Lenses": 359, "Makeup Tools & Accessories": 178, "Skin & Face Care": 2798,
+                          "Perfumes": 631, "Hair Care": 1290, "Body & Shower": 1280,
+                          "Deodorants": 430, "Oral Care": 585, "Shaving Care": 177,
+                          "Feminine Care": 510, "Supplements": 232, "المستلزمات الطبية": 221,
+                          "First Aid": 140, "Medical Devices": 70, "Family Care & Planning": 222,
+                          "Sports & Nutrition": 215, "Elderly Care": 70, "Pain Relief": 143,
+                          "Formula": 344, "Baby Food": 334, "Diapers & Wipes": 567,
+                          "Toiletries & Accessories": 526, "Laundry": 606, "Cleaning": 1303,
+                          "Tissues & Rolls": 342, "Disposables": 459, "Household Care": 144,
+                          "Kitchen Tools": 206, "Outdoor": 114, "Stationery": 295,
+                          "Pet Food": 757, "Pet Treat": 70, "Pet Supplies": 126,
+                          "Mobile & Computer Accessories": 430, "Headphones & Speakers": 153, "Kitchen Appliances": 430,
+                          "Home Appliances": 469,
                       }
                       groups = [[], [], [], []]
                       workload = [0, 0, 0, 0]
@@ -4247,6 +4272,7 @@ jobs:
 
                   def sequential_ribbon_trial(storefront_nodes):
                       trial_started = time.monotonic()
+                      checkpoint = ScanCheckpoint(ribbon_part) if full_queue_scan else None
                       trial_stop = deadline if ten_category_pilot or full_queue_scan else min(deadline, trial_started + 24 * 60)
                       pilot_targets = ("Fruits & Flowers", "Vegetables", "Poultry", "Beef&Lamb", "Milk",
                                        "Dairy & Eggs", "Cheese & Butter", "Bread & Bakery",
@@ -4299,7 +4325,6 @@ jobs:
                           print(f"- Full scan part {ribbon_part + 1}: {len(coverage['planned_categories'])} planned tabs.", flush=True)
                       elif ten_category_pilot:
                           coverage["planned_categories"] = list(pilot_targets)
-                      checkpoint = ScanCheckpoint(ribbon_part) if full_queue_scan else None
                       passed = []
                       if checkpoint:
                           for name in coverage["planned_categories"]:
@@ -4637,7 +4662,11 @@ jobs:
                               if fruit_loading_screen(png):
                                   time.sleep(1)
                                   continue
-                              _, sh, _, tabs = current_ribbon(png, desired=category)
+                              try:
+                                  _, sh, _, tabs = current_ribbon(png, desired=category)
+                              except OSError:
+                                  time.sleep(1)
+                                  continue
                               if category in tabs:
                                   if (baseline is None and len(tabs) >= 2) or (
                                       baseline is not None and category_content_changed(baseline, png)
@@ -4687,7 +4716,11 @@ jobs:
                                       continue
                               if full_queue_scan and has_keemart_header(png):
                                   return None, "ribbon_returned_to_storefront"
-                              sw, sh, rail, tabs = current_ribbon(png, desired=None if target else required_next)
+                              try:
+                                  sw, sh, rail, tabs = current_ribbon(png, desired=None if target else required_next)
+                              except OSError:
+                                  record_issue("ribbon-incomplete-screenshot", previous_category)
+                                  return None, "ribbon_device_unavailable"
                               if not target and not full_queue_scan:
                                   add_visible_new_labels(tabs, sw, sh)
                               appeared.update(tabs)
@@ -5683,7 +5716,7 @@ jobs:
             if [[ "$scan_status" == 0 && -s "$RUNNER_TEMP/keeta-benchmark-category.png" ]]; then
               cp -- "$RUNNER_TEMP/keeta-benchmark-category.png" "$transfer/keeta-screen.png"
             else
-              adb exec-out screencap -p >"$transfer/keeta-screen.png"
+              adb exec-out screencap -p >"$transfer/keeta-screen.png" || rm -f -- "$transfer/keeta-screen.png"
             fi
             node - "$transfer/keeta-screen.png" "$RUNNER_TEMP/keeta-screen.encrypted.json" "$RUNNER_TEMP" <<'JS'
           const fs = require("node:fs");
@@ -5716,11 +5749,14 @@ jobs:
           }
           const path = require("node:path");
           const temp = process.argv[4];
-          encrypt(process.argv[2], process.argv[3]);
+          if (fs.existsSync(process.argv[2]) && fs.statSync(process.argv[2]).size > 32) {
+            try { encrypt(process.argv[2], process.argv[3]); }
+            catch { console.warn("Keemart could not save the final emulator screenshot."); }
+          }
           const directory = path.join(temp, "keeta-issues");
           if (fs.existsSync(directory)) {
             const output = path.join(temp, "keeta-encrypted-issues");
-            fs.mkdirSync(output, { mode: 0o700 });
+            fs.mkdirSync(output, { mode: 0o700, recursive: true });
             for (const name of fs.readdirSync(directory)) {
               if (!name.endsWith(".png")) continue;
               encrypt(path.join(directory, name), path.join(output, name.replace(/\.png$/, ".encrypted.json")));
@@ -5730,7 +5766,7 @@ jobs:
           const cards = path.join(temp, "keeta-alert-images");
           if (fs.existsSync(cards)) {
             const originals = path.join(temp, "keeta-encrypted-originals");
-            fs.mkdirSync(originals, { mode: 0o700 });
+            fs.mkdirSync(originals, { mode: 0o700, recursive: true });
             for (const name of fs.readdirSync(cards)) {
               if (!/^[a-f0-9]{64}\.png$/.test(name)) continue;
               encrypt(path.join(cards, name), path.join(originals, name.replace(/\.png$/, ".encrypted.json")));
@@ -5744,6 +5780,30 @@ jobs:
             rm -f -- "$transfer/keeta-screen.png"
           fi
           exit "$scan_status"
+          KEETA_ATTEMPT
+
+          export KEETA_SCAN_ATTEMPT=1
+          if [[ "$KEETA_FULL_QUEUE_SCAN" != true ]]; then
+            bash -e -o pipefail "$operation"
+            exit
+          fi
+
+          scan_deadline=$((SECONDS + 320 * 60))
+          while true; do
+            remaining=$((scan_deadline - SECONDS))
+            if (( remaining <= 0 )); then exit 124; fi
+            echo "- Keemart emulator attempt $KEETA_SCAN_ATTEMPT" | tee -a "$GITHUB_STEP_SUMMARY"
+            status=0
+            timeout --kill-after=20s "${remaining}s" bash -e -o pipefail "$operation" || status=$?
+            if (( status == 0 )); then break; fi
+            if (( SECONDS + 180 >= scan_deadline )); then
+              echo "::error::Keemart retry reached the job time budget; completed categories are still saved."
+              exit "$status"
+            fi
+            echo "- Emulator attempt failed (status $status); restarting this part in 180 seconds." | tee -a "$GITHUB_STEP_SUMMARY"
+            sleep 180
+            KEETA_SCAN_ATTEMPT=$((KEETA_SCAN_ATTEMPT + 1))
+          done
 
       - name: Drain and report Telegram alerts
         if: ${{ always() && (github.run_attempt == '1' && ((github.event_name == 'push' && (github.event.head_commit.message == 'Run one verified Keemart deal scan' || ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts'))) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) || (github.event_name == 'push' && contains(fromJSON('["Run full Keemart scan with queued reading","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message))) }}
