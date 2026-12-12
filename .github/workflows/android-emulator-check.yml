@@ -266,6 +266,33 @@ jobs:
             return createHash("sha256").update(JSON.stringify([product, current, original, discount])).digest("hex");
           }
 
+          function visualAlertKey(visual, current, original, discount) {
+            if (typeof visual !== "string" || !/^[a-f0-9]{16}$/.test(visual)) return null;
+            return createHash("sha256").update(JSON.stringify(["card-image-v1", visual, current, original, discount])).digest("hex");
+          }
+
+          async function previousPhotoDeliveries() {
+            const response = await fetch(ledgerBase + "/contents/previous-photo-deliveries.json?ref=" + ledgerBranch, {
+              headers: ledgerHeaders, signal: AbortSignal.timeout(10_000),
+            });
+            if (!response.ok) throw new Error("Prior photo history HTTP " + response.status);
+            const envelope = await response.json();
+            const { keys } = JSON.parse(Buffer.from(envelope.content, "base64").toString("utf8"));
+            if (!Array.isArray(keys) || keys.some(key => typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key))) {
+              throw new Error("Prior photo history is unreadable.");
+            }
+            return new Set(keys);
+          }
+
+          async function alertAlreadyRecorded(key) {
+            const response = await fetch(ledgerPath(key) + "?ref=" + ledgerBranch, {
+              headers: ledgerHeaders, signal: AbortSignal.timeout(10_000),
+            });
+            if (response.ok) return true;
+            if (response.status === 404) return false;
+            throw new Error("Prior alert lookup HTTP " + response.status);
+          }
+
           async function send(caption, photo) {
             const method = photo ? "sendPhoto" : "sendMessage";
             const attempts = photo ? 3 : 2;
@@ -314,7 +341,7 @@ jobs:
 
           async function deliver(caption, photoName) {
             if (typeof photoName === "string" && /^[a-f0-9]{64}\.png$/.test(photoName)) {
-              const photo = await readFile(file("keeta-alert-images/" + photoName)).catch(() => null);
+              const photo = await readFile(file("keeta-alert-previews/" + photoName)).catch(() => null);
               if (photo?.length) {
                 try {
                   return { messageId: await send(caption, photo), mode: "photo" };
@@ -339,6 +366,7 @@ jobs:
               headers: ledgerHeaders, signal: AbortSignal.timeout(10_000),
             });
             if (!history.ok) throw new Error("Keemart alert history is unavailable.");
+            const previousPhotos = await previousPhotoDeliveries();
             console.log("Keemart Telegram worker and durable alert history ready.");
             while (true) {
               const scanFinished = await access(done).then(() => true, () => false);
@@ -353,11 +381,13 @@ jobs:
                     current <= 0 || !Number.isInteger(row.percent) || row.percent < minimumDiscount || row.percent > 99) continue;
                 if (!Number.isSafeInteger(original) || original <= current ||
                     Math.abs((original - current) * 100 / original - row.percent) > 1) continue;
-                const key = alertKey(row.name, current, original, row.percent);
-                if (attempted.has(key)) continue;
+                const previousKey = alertKey(row.name, current, original, row.percent);
+                const key = visualAlertKey(row.visual, current, original, row.percent) || previousKey;
+                if (attempted.has(key) || previousPhotos.has(key)) continue;
                 let reservation;
                 try {
-                  reservation = await claimAlert(key);
+                  reservation = key !== previousKey && await alertAlreadyRecorded(previousKey)
+                    ? null : await claimAlert(key);
                 } catch (error) {
                   failed++;
                   console.error("Keemart alert blocked by the delivery history:", error.message);
@@ -1945,7 +1975,32 @@ jobs:
                   qualifying = set()
                   verified_alerts = set()
                   verified_alert_photos = {}
+                  verified_alert_fingerprints = {}
                   alert_report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-verified-alerts.json"
+
+                  def card_fingerprint(image):
+                      image = image.convert("RGB")
+                      pixels = image.load()
+                      width = image.width
+                      top, bottom = width * 30 // 100, min(image.height, width * 60 // 100)
+                      edges = [
+                          x for x in range(width) if sum(
+                              219 <= min(pixels[x, y]) <= 249 and max(pixels[x, y]) - min(pixels[x, y]) <= 14
+                              for y in range(top, bottom)
+                          ) >= width // 12
+                      ]
+                      if not edges or edges[-1] - edges[0] < width * .65:
+                          return None
+                      left, right = edges[0], edges[-1]
+                      span = right - left
+                      panel = image.crop((left + span // 4, width // 10,
+                                          left + span * 4 // 5, min(image.height, width * 82 // 100)))
+                      grid = list(panel.convert("L").resize((9, 8), Image.Resampling.LANCZOS).getdata())
+                      signature = sum(
+                          (grid[y * 9 + x] > grid[y * 9 + x + 1]) << (y * 8 + x)
+                          for y in range(8) for x in range(8)
+                      )
+                      return f"{signature:016x}" if 5 <= signature.bit_count() <= 59 else None
 
                   def save_alert_photos(capture, offers, card_bounds):
                       import hashlib
@@ -1964,19 +2019,25 @@ jobs:
                                   card = source.crop((x0, y0, x1, y1)).convert("RGB")
                                   png = io.BytesIO()
                                   card.save(png, format="PNG", compress_level=4)
-                                  data = png.getvalue()
-                                  name = hashlib.sha256(data).hexdigest() + ".png"
+                                  original = png.getvalue()
+                                  name = hashlib.sha256(original).hexdigest() + ".png"
                                   directory = alert_report.parent / "keeta-alert-images"
                                   directory.mkdir(mode=0o700, exist_ok=True)
-                                  (directory / name).write_bytes(data)
+                                  (directory / name).write_bytes(original)
+                                  card.thumbnail((290, 540), Image.Resampling.LANCZOS)
+                                  preview = alert_report.parent / "keeta-alert-previews"
+                                  preview.mkdir(mode=0o700, exist_ok=True)
+                                  card.save(preview / name, format="PNG", compress_level=4)
                                   verified_alert_photos[item] = name
+                                  verified_alert_fingerprints[item] = card_fingerprint(source.crop((x0, y0, x1, y1)))
                               except OSError:
                                   print("- Could not save the product card photo; the alert can use text.", flush=True)
 
                   def publish_verified_alerts():
                       pending = alert_report.with_suffix(".tmp")
                       rows = [{"name": item[0], "current": item[1], "original": item[2] or None,
-                               "percent": item[3], "first_order": item[4], "photo": verified_alert_photos.get(item)}
+                               "percent": item[3], "first_order": item[4], "photo": verified_alert_photos.get(item),
+                               "visual": verified_alert_fingerprints.get(item)}
                               for item in sorted(verified_alerts, key=lambda item: (not item[4], item))]
                       pending.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
                       pending.replace(alert_report)
@@ -2540,6 +2601,24 @@ jobs:
                               raise RuntimeError("Verified card OCR stopped responding") from error
                           raise RuntimeError("Verified card OCR stopped responding")
 
+                  def full_card_bottom(screen, left, right, badge_top, next_badge):
+                      span = right - left
+                      footer = screen.height * 541 // 640
+                      expected = badge_top + span * 200 // 100
+                      stop = min(next_badge - 2, expected)
+                      # A pale thumbnail immediately below the text marks the next card.
+                      pixels = screen.load()
+                      pale_rows = 0
+                      for y in range(badge_top + span * 172 // 100, min(stop, footer)):
+                          pale = sum(
+                              222 <= min(pixels[x, y]) <= 250 and max(pixels[x, y]) - min(pixels[x, y]) <= 14
+                              for x in range(left + span // 8, right - span // 8)
+                          )
+                          pale_rows = pale_rows + 1 if pale >= span * .55 else 0
+                          if pale_rows >= 3:
+                              return y - 2
+                      return stop if stop <= footer else None
+
                   def read_colored_card_offers(capture, *, card_bounds=None, followup=None, rejections=None):
                       import csv
                       from collections import Counter
@@ -2794,8 +2873,10 @@ jobs:
                                   continue
                               offer = (verified_name, *displayed_pair, percent, False)
                               photo_top = max(screen.height * 145 // 640, y0 - max(2, span // 45))
-                              photo_bottom = min(text_bottom, y0 + int(span * 1.72))
-                              checked[offer] = (
+                              photo_bottom = full_card_bottom(screen, left, right, y0, stop_y)
+                              if photo_bottom is None:
+                                  rejected["card_bottom_covered"] += 1
+                              checked[offer] = None if photo_bottom is None else (
                                   left * source_width // screen.width, photo_top * source_height // screen.height,
                                   right * source_width // screen.width, photo_bottom * source_height // screen.height,
                               )
@@ -2810,7 +2891,7 @@ jobs:
                                       for reason, count in reasons.items():
                                           rejections[reason] = rejections.get(reason, 0) + count
                           if card_bounds is not None:
-                              card_bounds.update(checked)
+                              card_bounds.update({offer: bounds for offer, bounds in checked.items() if bounds})
                           return set(checked)
                       except (OSError, subprocess.SubprocessError, ValueError):
                           if rejections is not None:
@@ -2902,6 +2983,7 @@ jobs:
                       card_bounds.clear()
                       eligible.update(read_colored_card_offers(capture, card_bounds=card_bounds,
                                                                followup=followup, rejections=rejections))
+                      eligible.intersection_update(card_bounds)
                       new_offers = eligible - verified_alerts
                       if new_offers:
                           save_alert_photos(capture, new_offers, card_bounds)
@@ -3828,6 +3910,8 @@ jobs:
                               )
                               if optimize_grid and unchanged == 1:
                                   swipe_end = 260
+                              if full_queue_scan and full_alerts:
+                                  swipe_end = max(375, swipe_end)
                               gesture = ("swipe", str(width * 155 // 320), str(height * 505 // 640),
                                          str(width * 155 // 320), str(height * swipe_end // 640), "490")
                               moved = try_android_input(*gesture)
