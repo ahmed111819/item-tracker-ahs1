@@ -286,11 +286,67 @@ jobs:
             });
             if (!response.ok) throw new Error("Prior photo history HTTP " + response.status);
             const envelope = await response.json();
-            const { keys } = JSON.parse(Buffer.from(envelope.content, "base64").toString("utf8"));
-            if (!Array.isArray(keys) || keys.some(key => typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key))) {
+            const { keys, profiles = {} } = JSON.parse(Buffer.from(envelope.content, "base64").toString("utf8"));
+            if (!Array.isArray(keys) || keys.some(key => typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key)) ||
+                !profiles || typeof profiles !== "object" || Object.values(profiles).some(rows => !validVisualList(rows))) {
               throw new Error("Prior photo history is unreadable.");
             }
-            return new Set(keys);
+            return { keys: new Set(keys), profiles };
+          }
+
+          function visualProfile(hash, colors) {
+            if (typeof hash !== "string" || !/^[a-f0-9]{16}$/.test(hash) ||
+                typeof colors !== "string" || !/^[A-Za-z0-9+/]{576}$/.test(colors)) return null;
+            return { hash, colors };
+          }
+
+          function validVisualList(rows) {
+            return Array.isArray(rows) && rows.every(row => row && visualProfile(row.hash, row.colors));
+          }
+
+          function matchingVisual(first, second) {
+            let difference = BigInt("0x" + first.hash) ^ BigInt("0x" + second.hash);
+            for (let changed = 0; difference; changed++) {
+              if (changed === 4) return false;
+              difference &= difference - 1n;
+            }
+            const a = Buffer.from(first.colors, "base64");
+            const b = Buffer.from(second.colors, "base64");
+            let colorDifference = 0;
+            for (let i = 0; i < a.length; i++) colorDifference += Math.abs(a[i] - b[i]);
+            return colorDifference <= a.length * 6;
+          }
+
+          async function updateVisualReservation(price, profile, add) {
+            const bucket = createHash("sha256").update(price).digest("hex");
+            const path = ledgerBase + "/contents/visual-offers/" + bucket + ".json";
+            for (let attempt = 1; attempt <= 6; attempt++) {
+              const read = await fetch(path + "?ref=" + ledgerBranch, {
+                headers: ledgerHeaders, signal: AbortSignal.timeout(10_000),
+              });
+              let rows = [];
+              let sha;
+              if (read.ok) {
+                const existing = await read.json();
+                sha = existing.sha;
+                rows = JSON.parse(Buffer.from(existing.content, "base64").toString("utf8"));
+                if (!sha || !validVisualList(rows)) throw new Error("Visual delivery history unreadable");
+              } else if (read.status !== 404) {
+                throw new Error("Visual history read HTTP " + read.status);
+              }
+              if (add && rows.some(existing => matchingVisual(existing, profile))) return false;
+              const next = add ? [...rows, profile] : rows.filter(row => row.hash !== profile.hash || row.colors !== profile.colors);
+              if (!add && next.length === rows.length) return true;
+              const content = Buffer.from(JSON.stringify(next) + "\n").toString("base64");
+              const saved = await fetch(path, {
+                method: "PUT", headers: ledgerHeaders, signal: AbortSignal.timeout(10_000),
+                body: JSON.stringify({ message: "Update Keemart visual history", branch: ledgerBranch, content, ...(sha ? { sha } : {}) }),
+              });
+              if (saved.ok) return true;
+              if (![409, 422].includes(saved.status)) throw new Error("Visual history write HTTP " + saved.status);
+              await sleep(attempt * 350 + Math.floor(Math.random() * 200));
+            }
+            throw new Error("Visual history reservation did not settle");
           }
 
           async function alertAlreadyRecorded(key) {
@@ -357,6 +413,13 @@ jobs:
                 }
                 return result.result.message_id;
               } catch (error) {
+                const code = error.cause?.code;
+                if (["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(code)) {
+                  error.safeCode = code;
+                  error.rejected = true;
+                  error.notConnected = true;
+                  console.log("Keemart Telegram connection failed before upload (" + code + ").");
+                }
                 if (error.rateLimited || !error.rejected || attempt === attempts) throw error;
                 await sleep(attempt * 500);
               }
@@ -370,7 +433,7 @@ jobs:
                 try {
                   return { messageId: await send(caption, photo), mode: "photo" };
                 } catch (error) {
-                  if (error.rateLimited || !error.rejected) throw error;
+                  if (error.rateLimited || error.notConnected || !error.rejected) throw error;
                   console.log("Keemart photo upload was rejected after three attempts; using text.");
                 }
               }
@@ -408,17 +471,37 @@ jobs:
                 const previousKey = alertKey(row.name, current, original, row.percent);
                 const key = visualAlertKey(row.visual, current, original, row.percent) || previousKey;
                 if (attempted.has(key)) continue;
-                if (previousPhotos.has(key)) {
+                if (previousPhotos.keys.has(key)) {
                   attempted.add(key);
                   console.log("Keemart prior card skipped: " + key + ".");
                   continue;
                 }
+                const profile = visualProfile(row.visual, row.visual_colors);
+                const price = current + ":" + original;
+                if (profile && (previousPhotos.profiles[price] || []).some(known => matchingVisual(known, profile))) {
+                  attempted.add(key);
+                  console.log("Keemart visually matching prior card skipped.");
+                  continue;
+                }
                 let reservation;
+                let visualReserved = false;
                 try {
                   reservation = key !== previousKey && await alertAlreadyRecorded(previousKey)
                     ? null : await claimAlert(key);
+                  if (reservation && profile) {
+                    visualReserved = await updateVisualReservation(price, profile, true);
+                    if (!visualReserved) {
+                      await releaseRejectedDelivery(key, reservation);
+                      attempted.add(key);
+                      console.log("Keemart visually matching reserved card skipped.");
+                      continue;
+                    }
+                  }
                 } catch (error) {
                   failed++;
+                  if (reservation && !visualReserved) {
+                    await releaseRejectedDelivery(key, reservation).catch(() => {});
+                  }
                   console.error("Keemart alert blocked by the delivery history:", error.message);
                   continue;
                 }
@@ -448,11 +531,12 @@ jobs:
                   }
                 } catch (error) {
                   failed++;
-                  const reason = Number.isSafeInteger(error.status) ? "HTTP " + error.status
-                    : /^(TimeoutError|AbortError|TypeError|SyntaxError)$/.test(error.name) ? error.name : "unverified response";
+                  const reason = error.safeCode || (Number.isSafeInteger(error.status) ? "HTTP " + error.status
+                    : /^(TimeoutError|AbortError|TypeError|SyntaxError)$/.test(error.name) ? error.name : "unverified response");
                   console.error("Keemart alert delivery could not be confirmed (" + reason + ").");
                   if (error.rejected) {
                     try {
+                      if (visualReserved) await updateVisualReservation(price, profile, false);
                       await releaseRejectedDelivery(key, reservation);
                     } catch {
                       console.warn("Keemart could not release the definitively rejected alert reservation.");
@@ -2018,9 +2102,10 @@ jobs:
                   verified_alerts = set()
                   verified_alert_photos = {}
                   verified_alert_fingerprints = {}
+                  verified_alert_colors = {}
                   alert_report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "keeta-verified-alerts.json"
 
-                  def card_fingerprint(image):
+                  def card_product_panel(image):
                       image = image.convert("RGB")
                       pixels = image.load()
                       width = image.width
@@ -2035,14 +2120,24 @@ jobs:
                           return None
                       left, right = edges[0], edges[-1]
                       span = right - left
-                      panel = image.crop((left + span // 4, width // 10,
-                                          left + span * 4 // 5, min(image.height, width * 82 // 100)))
+                      return image.crop((left + span // 4, width // 10,
+                                         left + span * 4 // 5, min(image.height, width * 82 // 100)))
+
+                  def card_fingerprint(image):
+                      panel = card_product_panel(image)
+                      if panel is None:
+                          return None
                       grid = list(panel.convert("L").resize((9, 8), Image.Resampling.LANCZOS).getdata())
                       signature = sum(
                           (grid[y * 9 + x] > grid[y * 9 + x + 1]) << (y * 8 + x)
                           for y in range(8) for x in range(8)
                       )
                       return f"{signature:016x}" if 5 <= signature.bit_count() <= 59 else None
+
+                  def card_color_profile(image):
+                      from base64 import b64encode
+                      panel = card_product_panel(image)
+                      return b64encode(panel.resize((12, 12), Image.Resampling.BOX).tobytes()).decode() if panel else None
 
                   def save_alert_photos(capture, offers, card_bounds):
                       import hashlib
@@ -2066,12 +2161,13 @@ jobs:
                                   directory = alert_report.parent / "keeta-alert-images"
                                   directory.mkdir(mode=0o700, exist_ok=True)
                                   (directory / name).write_bytes(original)
+                                  verified_alert_fingerprints[item] = card_fingerprint(card)
+                                  verified_alert_colors[item] = card_color_profile(card)
                                   card.thumbnail((290, 540), Image.Resampling.LANCZOS)
                                   preview = alert_report.parent / "keeta-alert-previews"
                                   preview.mkdir(mode=0o700, exist_ok=True)
                                   card.save(preview / name, format="PNG", compress_level=4)
                                   verified_alert_photos[item] = name
-                                  verified_alert_fingerprints[item] = card_fingerprint(source.crop((x0, y0, x1, y1)))
                               except OSError:
                                   print("- Could not save the product card photo; the alert can use text.", flush=True)
 
@@ -2079,7 +2175,7 @@ jobs:
                       pending = alert_report.with_suffix(".tmp")
                       rows = [{"name": item[0], "current": item[1], "original": item[2] or None,
                                "percent": item[3], "first_order": item[4], "photo": verified_alert_photos.get(item),
-                               "visual": verified_alert_fingerprints.get(item)}
+                               "visual": verified_alert_fingerprints.get(item), "visual_colors": verified_alert_colors.get(item)}
                               for item in sorted(verified_alerts, key=lambda item: (not item[4], item))]
                       pending.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
                       pending.replace(alert_report)
@@ -4019,6 +4115,48 @@ jobs:
                       print(f"- {category} timing split: {grid_started-category_started:.1f}s navigation, "
                             f"{time.monotonic()-grid_started:.1f}s reading.", flush=True)
 
+                  def balanced_ribbon_parts(names):
+                      # Planning estimates in seconds from prior scan timings and saved card counts.
+                      category_seconds = {
+                          "Fruits & Flowers": 177, "Vegetables": 167, "Poultry": 167,
+                          "Beef&Lamb": 88, "Milk": 342, "Dairy & Eggs": 670,
+                          "Cheese & Butter": 219, "Bread & Bakery": 284, "Deli delights": 190,
+                          "Ready to Eat": 108, "Seafood": 50, "Imports": 208,
+                          "Frozen Food": 584, "Frozen Poultry & Meat": 129, "Pasta, Rice & Grains": 264,
+                          "Cooking Needs": 656, "Sauces & Dressings": 625, "Spices & Seasoning": 351,
+                          "Spread, Honey & Jam": 278, "Flour & Baking Needs": 208, "Canned Food": 435,
+                          "Instant Foods": 187, "Breakfast": 771, "Organic & Healthy Food": 225,
+                          "Water & lce": 155, "Juices": 245, "Soft Drinks": 150,
+                          "Energy Drinks & Malt": 131, "Specialty Coffee": 222, "Coffee": 407,
+                          "Tea": 200, "Healthy Drinks": 166, "Chocolate": 550,
+                          "Biscuits & Cookies": 712, "Cake&Bread": 287, "Candies & Gums": 602,
+                          "Sweets": 203, "Ice Cream": 264, "Salty Snacks": 873,
+                          "Nuts & Dried Fruits": 359, "Korean Beauty": 175, "Makeup": 769,
+                          "Lenses": 157, "Makeup Tools & Accessories": 135, "Skin & Face Care": 1224,
+                          "Perfumes": 276, "Hair Care": 607, "Body & Shower": 560,
+                          "Deodorants": 188, "Oral Care": 222, "Shaving Care": 82,
+                          "Feminine Care": 223, "Supplements": 97, "المستلزمات الطبية": 109,
+                          "First Aid": 115, "Medical Devices": 58, "Family Care & Planning": 97,
+                          "Sports & Nutrition": 102, "Elderly Care": 63, "Pain Relief": 97,
+                          "Formula": 167, "Baby Food": 146, "Diapers & Wipes": 248,
+                          "Toiletries & Accessories": 230, "Laundry": 150, "Cleaning": 570,
+                          "Tissues & Rolls": 139, "Disposables": 201, "Household Care": 63,
+                          "Kitchen Tools": 102, "Outdoor": 61, "Stationery": 89,
+                          "Pet Food": 331, "Pet Treat": 53, "Pet Supplies": 55,
+                          "Mobile & Computer Accessories": 268, "Headphones & Speakers": 92, "Kitchen Appliances": 188,
+                          "Home Appliances": 205,
+                      }
+                      groups = [[], [], [], []]
+                      workload = [0, 0, 0, 0]
+                      part_size, extra = divmod(len(names), len(groups))
+                      capacity = [part_size + (part < extra) for part in range(len(groups))]
+                      for name in sorted(names, key=lambda category: -category_seconds.get(category, 150)):
+                          part = min((i for i in range(len(groups)) if len(groups[i]) < capacity[i]),
+                                     key=lambda i: (workload[i], i))
+                          groups[part].append(name)
+                          workload[part] += category_seconds.get(name, 150)
+                      return [[name for name in names if name in group] for group in groups], workload
+
                   class ScanCheckpoint:
                       def __init__(self, part):
                           from urllib.request import Request, urlopen
@@ -4136,9 +4274,15 @@ jobs:
                               "Pet Food", "Pet Treat", "Pet Supplies", "Mobile & Computer Accessories",
                               "Headphones & Speakers", "Kitchen Appliances", "Home Appliances",
                           ]
-                          part_size = (len(coverage["planned_categories"]) + ribbon_part_count - 1) // ribbon_part_count
-                          start = ribbon_part * part_size
-                          coverage["planned_categories"] = coverage["planned_categories"][start + resume_offset:start + part_size]
+                          if ribbon_part_count == 4 and not alert_probe:
+                              parts, estimates = balanced_ribbon_parts(coverage["planned_categories"])
+                              coverage["planned_categories"] = parts[ribbon_part]
+                              coverage["planned_read_seconds"] = estimates[ribbon_part]
+                              print(f"- Estimated category reading for the four parts: {estimates}s.", flush=True)
+                          else:
+                              part_size = (len(coverage["planned_categories"]) + ribbon_part_count - 1) // ribbon_part_count
+                              start = ribbon_part * part_size
+                              coverage["planned_categories"] = coverage["planned_categories"][start + resume_offset:start + part_size]
                           if alert_probe:
                               probe_categories = (
                                   ("Dairy & Eggs",),
