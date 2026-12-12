@@ -260,6 +260,15 @@ jobs:
             if (!saved.ok) throw new Error("Ledger confirmation HTTP " + saved.status);
           }
 
+          async function releaseRejectedDelivery(key, sha) {
+            const response = await fetch(ledgerPath(key), {
+              method: "DELETE", headers: ledgerHeaders,
+              body: JSON.stringify({ message: "Release a rejected Keemart alert", branch: ledgerBranch, sha }),
+              signal: AbortSignal.timeout(10_000),
+            });
+            if (!response.ok && response.status !== 404) throw new Error("Ledger release HTTP " + response.status);
+          }
+
           function alertKey(name, current, original, discount) {
             const product = name.normalize("NFKC").toLowerCase().replace(/[\u064b-\u065f\u0670]/g, "")
               .replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي").replace(/[^\p{L}\p{N}]/gu, "");
@@ -296,6 +305,8 @@ jobs:
           async function send(caption, photo) {
             const method = photo ? "sendPhoto" : "sendMessage";
             const attempts = photo ? 3 : 2;
+            let rateRetries = 0;
+            let rateDelay = 0;
             for (let attempt = 1; attempt <= attempts; attempt++) {
               let body;
               const headers = { connection: "close" };
@@ -311,19 +322,32 @@ jobs:
               }
               try {
                 const response = await fetch("https://api.telegram.org/bot" + token + "/" + method, {
-                  method: "POST", headers, body, signal: AbortSignal.timeout(12_000),
+                  method: "POST", headers, body, signal: AbortSignal.timeout(25_000),
                 });
                 const result = await response.json();
-                const retry = result.parameters?.retry_after;
-                if (response.status === 429 && attempt < attempts && Number.isInteger(retry) && retry > 0 && retry <= 20) {
-                  await sleep(retry * 1000);
-                  continue;
+                if (response.status === 429 && result.ok === false) {
+                  const advisedDelay = result.parameters?.retry_after;
+                  const delay = Number.isSafeInteger(advisedDelay) && advisedDelay > 0 ? advisedDelay : 3;
+                  console.log("Keemart Telegram rate limited " + method + "; retry after " + delay + "s.");
+                  if (rateRetries < 5 && delay <= 300 && rateDelay + delay <= 600) {
+                    rateRetries++;
+                    rateDelay += delay;
+                    attempt--;
+                    await sleep(delay * 1000 + Math.floor(Math.random() * 500));
+                    continue;
+                  }
+                  const error = new Error("Telegram send deferred by its rate limit");
+                  error.rejected = true;
+                  error.rateLimited = true;
+                  error.status = 429;
+                  throw error;
                 }
                 if (!response.ok || result.ok !== true || result.result?.message_thread_id !== topic ||
                     String(result.result?.chat?.id) !== chatId || !Number.isSafeInteger(result.result?.message_id) ||
                     (photo && !result.result?.photo?.length)) {
                   const error = new Error("Delivery not confirmed");
                   error.rejected = !response.ok && response.status < 500 && result.ok === false;
+                  error.status = response.status;
                   throw error;
                 }
                 if (photo) {
@@ -333,7 +357,7 @@ jobs:
                 }
                 return result.result.message_id;
               } catch (error) {
-                if (!error.rejected || attempt === attempts) throw error;
+                if (error.rateLimited || !error.rejected || attempt === attempts) throw error;
                 await sleep(attempt * 500);
               }
             }
@@ -346,7 +370,7 @@ jobs:
                 try {
                   return { messageId: await send(caption, photo), mode: "photo" };
                 } catch (error) {
-                  if (!error.rejected) throw error;
+                  if (error.rateLimited || !error.rejected) throw error;
                   console.log("Keemart photo upload was rejected after three attempts; using text.");
                 }
               }
@@ -422,9 +446,18 @@ jobs:
                   } catch {
                     console.warn("Keemart alert was delivered; its durable reservation still prevents repeats.");
                   }
-                } catch {
+                } catch (error) {
                   failed++;
-                  console.error("Keemart alert delivery could not be confirmed.");
+                  const reason = Number.isSafeInteger(error.status) ? "HTTP " + error.status
+                    : /^(TimeoutError|AbortError|TypeError|SyntaxError)$/.test(error.name) ? error.name : "unverified response";
+                  console.error("Keemart alert delivery could not be confirmed (" + reason + ").");
+                  if (error.rejected) {
+                    try {
+                      await releaseRejectedDelivery(key, reservation);
+                    } catch {
+                      console.warn("Keemart could not release the definitively rejected alert reservation.");
+                    }
+                  }
                 }
               }
               if (scanFinished) return;
@@ -4173,19 +4206,7 @@ jobs:
                               return False
 
                       def verify_first_tile_after_loading(category):
-                          if verify_pressed_ribbon_tab(category):
-                              return True
-                          wait_until = min(trial_stop, time.monotonic()+45)
-                          while time.monotonic() < wait_until:
-                              try:
-                                  capture = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=5)
-                              except subprocess.SubprocessError:
-                                  return False
-                              if not fruit_loading_screen(capture):
-                                  return verify_pressed_ribbon_tab(category)
-                              print("- First category is still loading; waiting for the product grid.", flush=True)
-                              time.sleep(5)
-                          return False
+                          return verify_pressed_ribbon_tab(category, entry_timeout=50)
 
                       def open_first_tile(nodes):
                           address_taps = set()
@@ -4195,8 +4216,10 @@ jobs:
                               if foreground_is_keeta() is False:
                                   return False
                               if address_selector_is_visible(nodes):
-                                  if not complete_keeta_address(nodes, address_taps):
-                                      return False
+                                  confirmed, tapped = confirm_address_prompt(nodes, address_taps, visually_check=True)
+                                  if not (tapped or complete_keeta_address(nodes, address_taps)):
+                                      time.sleep(2)
+                                      address_taps.clear()
                                   nodes = keeta_ui(compressed_only=True, dump_timeout=6)
                                   continue
                               if not storefront_still_visible(nodes):
@@ -4205,7 +4228,15 @@ jobs:
                               root = "Fruits & Flowers"
                               tile = next((node for node in nodes if safe_storefront_category_link(node, root)), None)
                               if tile is not None and tap([tile], re.escape(caption(tile)), set(), "open Fruits & Flowers tile", pause=2):
-                                  return verify_first_tile_after_loading(root)
+                                  if verify_first_tile_after_loading(root):
+                                      return True
+                                  nodes = keeta_ui(compressed_only=True, dump_timeout=6)
+                                  if address_selector_is_visible(nodes):
+                                      continue
+                                  if storefront_still_visible(nodes) and repeated == 0:
+                                      repeated += 1
+                                      continue
+                                  return False
                               labels = visible_labels(nodes)
                               repeated = repeated + 1 if labels == previous else 0
                               if repeated >= 2:
@@ -4438,8 +4469,9 @@ jobs:
                           clear_difference = sum(abs(x-y) >= 23 for x, y in zip(a,b))
                           return clear_difference >= len(a) * .095
 
-                      def verify_pressed_ribbon_tab(category, baseline=None):
-                          stop = min(trial_stop, time.monotonic() + 15)
+                      def verify_pressed_ribbon_tab(category, baseline=None, *, entry_timeout=15):
+                          recovering_entry = entry_timeout > 15
+                          stop = min(trial_stop, time.monotonic() + entry_timeout)
                           used = set()
                           while time.monotonic() < stop:
                               try:
@@ -4450,7 +4482,10 @@ jobs:
                                   nodes = keeta_ui(compressed_only=True, dump_timeout=5)
                                   blocked, tapped = confirm_address_prompt(nodes, used, capture=png)
                                   if blocked:
-                                      if tapped:
+                                      if tapped or recovering_entry:
+                                          time.sleep(2)
+                                          if recovering_entry and not tapped:
+                                              used.clear()
                                           continue
                                       return False
                               if full_queue_scan and has_keemart_header(png):
@@ -4605,10 +4640,15 @@ jobs:
                       opened_initial_tile = bool(checkpoint and len(passed) == len(coverage["planned_categories"]))
                       if not opened_initial_tile:
                           opened_initial_tile = open_first_tile(storefront_nodes)
-                      if not opened_initial_tile and time.monotonic() < trial_stop:
+                      for entry_retry in range(2 if full_queue_scan else 1):
+                          if opened_initial_tile or time.monotonic() >= trial_stop:
+                              break
                           record_issue("ribbon-first-fruits-tile-retrying", category)
-                          print("- Returning through the Keemart link and retrying the same Fruits & Flowers tile once.", flush=True)
-                          opened_initial_tile = open_first_tile(open_storefront([], sizes))
+                          print(f"- Reopening Keemart for category entry, retry {entry_retry + 1}.", flush=True)
+                          try:
+                              opened_initial_tile = open_first_tile(open_storefront([], sizes))
+                          except (OSError, subprocess.SubprocessError):
+                              time.sleep(2)
                       if not opened_initial_tile:
                           coverage["status"] = "first_fruits_tile_not_verified"
                           coverage["categories"][category] = {"status": coverage["status"], "products_visible": False}
@@ -5566,7 +5606,7 @@ jobs:
         shell: bash
         run: |
           touch "$RUNNER_TEMP/keeta-alerts-done"
-          for ((checks=0; checks<120; checks++)); do
+          for ((checks=0; checks<960; checks++)); do
             if [[ -s "$RUNNER_TEMP/keeta-alert-status.json" ]]; then break; fi
             sleep 1
           done
