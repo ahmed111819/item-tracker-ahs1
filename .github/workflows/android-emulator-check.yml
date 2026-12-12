@@ -605,8 +605,9 @@ jobs:
               height="${BASH_REMATCH[2]}"
               if [[ "$width" == 320 && "$height" == 640 && "$density" =~ ([0-9]+)$ ]]; then
                 dpi="${BASH_REMATCH[1]}"
-                adb shell wm size "$((width * 4))x$((height * 4))"
-                adb shell wm density "$((dpi * 4))"
+                # Android caps the override height at 1920; scale density to retain the original layout.
+                adb shell wm size "$((width * 3))x$((height * 3))"
+                adb shell wm density "$((dpi * 3))"
               fi
             fi
             adb shell wm size
