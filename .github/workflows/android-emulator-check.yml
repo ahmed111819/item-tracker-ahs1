@@ -1,5 +1,5 @@
 name: Android emulator check
-run-name: ${{ github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run fast Keemart on eight emulators","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
+run-name: ${{ github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' && 'Keemart full scan · eight emulators' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run fast Keemart on eight emulators","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
 
 on:
   push:
@@ -627,7 +627,6 @@ jobs:
           KEEMART_RESUME_RUN: ${{ github.event.head_commit.message == 'Continue both Keemart parts past blocked categories' && '48577824437' || github.event.head_commit.message == 'Resume both Keemart scan parts from checkpoint' && '48554902529' || '' }}
           KEEMART_SPEED_VALIDATION: ${{ contains(fromJSON('["Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator"]'), github.event.head_commit.message) }}
           KEEMART_PAIRED_VALIDATION: ${{ github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
-          KEEMART_FAST_FULL: ${{ github.event.head_commit.message == 'Run fast Keemart on eight emulators' }}
           KEEMART_ALERT_PROBE: ${{ contains(fromJSON('["Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) }}
           KEETA_RIBBON_PART: ${{ matrix.ribbon_part }}
           KEETA_RIBBON_PART_COUNT: ${{ github.event.head_commit.message == 'Run fast Keemart on eight emulators' && '8' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run fast Keemart on eight emulators","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '4' || '2' }}
@@ -1027,9 +1026,9 @@ jobs:
           ribbon_part_count = int(os.environ.get("KEETA_RIBBON_PART_COUNT", "2"))
           speed_validation = os.environ.get("KEEMART_SPEED_VALIDATION") == "true"
           paired_validation = os.environ.get("KEEMART_PAIRED_VALIDATION") == "true"
-          fast_grid = os.environ.get("KEEMART_FAST_FULL") == "true" or (speed_validation and ribbon_part % 2 == 1)
+          fast_grid = speed_validation and ribbon_part % 2 == 1
           use_fast_controls = speed_validation and not paired_validation
-          use_profiled_capture = paired_validation or os.environ.get("KEEMART_FAST_FULL") == "true"
+          use_profiled_capture = paired_validation
           resume_offset = int(os.environ.get("KEETA_RIBBON_RESUME_OFFSET", "0"))
           minimum_discount = int(os.environ["KEEMART_MIN_DISCOUNT"])
           high_discount_number = rf"[{minimum_discount // 10}-9]\d"
@@ -4323,6 +4322,10 @@ jobs:
                               "card_reads": len(row.get("cards", [])),
                               "more_presses": row.get("more_presses", 0),
                               "verified_alert_count": row.get("verified_alert_count", 0),
+                              "reading_seconds": row.get("reading_seconds", 0),
+                              "navigation_seconds": row.get("navigation_seconds", 0),
+                              "viewports": row.get("viewports", 0),
+                              "scroll_settle_seconds": row.get("scroll_settle", {}).get("seconds", 0),
                           }
                           self.dirty = True
                           self.flush()
