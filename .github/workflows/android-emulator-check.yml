@@ -280,6 +280,25 @@ jobs:
             return createHash("sha256").update(JSON.stringify(["card-image-v1", visual, current, original, discount])).digest("hex");
           }
 
+          function linkedProduct(details) {
+            if (!/^sku:[0-9]{5,20}$/.test(details?.product_id) ||
+                typeof details.share_link !== "string" || details.share_link.length > 650) return null;
+            try {
+              const link = new URL(details.share_link);
+              if (link.origin !== "https://m.keeta-global.com" ||
+                  link.pathname !== "/marketing/applaunch/index.html" || link.username || link.password) return null;
+              const destination = new URL(link.searchParams.get("inner_url"));
+              const sku = details.product_id.slice(4);
+              if (destination.protocol !== "sailorc:" || destination.hostname !== "www.keeta-global.com" ||
+                  destination.pathname !== "/marketTransfer/osg/machpro" ||
+                  destination.searchParams.get("mach_bundle_name") !== "mach_pro_osg_sku_detail" ||
+                  destination.searchParams.getAll("skuId").join() !== sku) return null;
+              return { link: link.href, key: createHash("sha256").update("keemart-sku:" + sku).digest("hex") };
+            } catch {
+              return null;
+            }
+          }
+
           async function previousPhotoDeliveries() {
             const response = await fetch(ledgerBase + "/contents/previous-photo-deliveries.json?ref=" + ledgerBranch, {
               headers: ledgerHeaders, signal: AbortSignal.timeout(10_000),
@@ -426,15 +445,16 @@ jobs:
             }
           }
 
-          async function deliver(caption, photoName) {
-            if (typeof photoName === "string" && /^[a-f0-9]{64}\.png$/.test(photoName)) {
+          async function deliver(caption, photoNames) {
+            for (const photoName of new Set(photoNames)) {
+              if (typeof photoName !== "string" || !/^[a-f0-9]{64}\.png$/.test(photoName)) continue;
               const photo = await readFile(file("keeta-alert-previews/" + photoName)).catch(() => null);
               if (photo?.length) {
                 try {
-                  return { messageId: await send(caption, photo), mode: "photo" };
+                  return { messageId: await send(caption, photo), mode: "photo", photoName };
                 } catch (error) {
                   if (error.rateLimited || error.notConnected || !error.rejected) throw error;
-                  console.log("Keemart photo upload was rejected after three attempts; using text.");
+                  console.log("Keemart photo upload was rejected after three attempts.");
                 }
               }
             }
@@ -469,9 +489,12 @@ jobs:
                 if (!Number.isSafeInteger(original) || original <= current ||
                     Math.abs((original - current) * 100 / original - row.percent) > 1) continue;
                 const previousKey = alertKey(row.name, current, original, row.percent);
-                const key = visualAlertKey(row.visual, current, original, row.percent) || previousKey;
+                const cardKey = visualAlertKey(row.visual, current, original, row.percent) || previousKey;
+                const product = linkedProduct(row.details);
+                if (row.link_required && !product) continue;
+                const key = product?.key || cardKey;
                 if (attempted.has(key)) continue;
-                if (previousPhotos.keys.has(key)) {
+                if (previousPhotos.keys.has(cardKey)) {
                   attempted.add(key);
                   console.log("Keemart prior card skipped: " + key + ".");
                   continue;
@@ -486,8 +509,9 @@ jobs:
                 let reservation;
                 let visualReserved = false;
                 try {
-                  reservation = key !== previousKey && await alertAlreadyRecorded(previousKey)
-                    ? null : await claimAlert(key);
+                  const priorKeys = [...new Set([cardKey, previousKey])].filter(prior => prior !== key);
+                  const prior = await Promise.all(priorKeys.map(alertAlreadyRecorded));
+                  reservation = prior.some(Boolean) ? null : await claimAlert(key);
                   if (reservation && profile) {
                     visualReserved = await updateVisualReservation(price, profile, true);
                     if (!visualReserved) {
@@ -515,16 +539,17 @@ jobs:
                 const caption = [
                   "🔥 خصم " + row.percent + "٪ | كيتا مارت",
                   "",
-                  "🛒 " + title.trim().slice(0, 400),
-                  ...(size && !title.replace(/\s/g, "").includes(size.replace(/\s/g, "")) ? ["📦 " + size] : []),
+                  "🛒 " + title.trim().slice(0, product ? 200 : 400),
+                  ...(size && !title.replace(/\s/g, "").includes(size.replace(/\s/g, "")) ? ["📦 " + size.slice(0, 35)] : []),
                   "💰 الآن " + (current / 100).toFixed(2) + " ريال",
                   "🏷️ قبل " + (original / 100).toFixed(2) + " ريال",
+                  ...(product ? ["", "🔗 " + product.link] : []),
                 ].join("\n");
                 try {
-                  const { messageId, mode } = await deliver(caption, row.photo);
+                  const { messageId, mode, photoName } = await deliver(caption, [row.details?.photo, row.photo]);
                   delivered.add(key);
                   deliveryTypes[mode]++;
-                  const previewId = typeof row.photo === "string" && /^[a-f0-9]{64}\.png$/.test(row.photo) ? row.photo : null;
+                  const previewId = photoName || null;
                   console.log("Keemart alert delivered (" + mode + "). Topic: " + topic + ". Message: " + messageId + ".");
                   if (mode === "photo" && previewId) console.log("Keemart alert preview: " + previewId + ".");
                   try {
@@ -632,6 +657,7 @@ jobs:
           KEEMART_PAIRED_VALIDATION: ${{ github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
           KEEMART_DETAIL_PILOT: ${{ contains(fromJSON('["Verify Keemart eligible product details","Verify Keemart product share control"]'), github.event.head_commit.message) }}
           KEEMART_LINK_PROBE: ${{ github.event.head_commit.message == 'Verify Keemart product share control' }}
+          KEEMART_SKU_ALERTS: ${{ github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' }}
           KEEMART_ALERT_PROBE: ${{ contains(fromJSON('["Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) }}
           KEETA_RIBBON_PART: ${{ matrix.ribbon_part }}
           KEETA_RIBBON_PART_COUNT: ${{ github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' && '8' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '4' || '2' }}
@@ -1033,6 +1059,7 @@ jobs:
           paired_validation = os.environ.get("KEEMART_PAIRED_VALIDATION") == "true"
           detail_pilot = os.environ.get("KEEMART_DETAIL_PILOT") == "true"
           product_link_probe = os.environ.get("KEEMART_LINK_PROBE") == "true"
+          sku_alert_scan = os.environ.get("KEEMART_SKU_ALERTS") == "true"
           fast_grid = speed_validation and ribbon_part % 2 == 1
           use_fast_controls = speed_validation and not paired_validation
           use_profiled_capture = paired_validation
@@ -2214,7 +2241,7 @@ jobs:
                       rows = [{"name": item[0], "current": item[1], "original": item[2] or None,
                                "percent": item[3], "first_order": item[4], "photo": verified_alert_photos.get(item),
                                "visual": verified_alert_fingerprints.get(item), "visual_colors": verified_alert_colors.get(item),
-                               "details": verified_alert_details.get(item)}
+                               "details": verified_alert_details.get(item), "link_required": sku_alert_scan}
                               for item in sorted(verified_alerts, key=lambda item: (not item[4], item))]
                       pending.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
                       pending.replace(alert_report)
@@ -3346,22 +3373,32 @@ jobs:
                           or re.fullmatch(r"(?:btn_|iv_|ic_|product_)?share(?:_button|_icon|_layout)?",
                                           node.get("resource-id", "").rsplit("/", 1)[-1], re.I)), None)
                       opened = bool(chooser or (share and tap_node_center(share)))
-                      if not opened and product_link_probe:
+                      if not opened and (product_link_probe or sku_alert_scan):
                           position = detail_share_icon(capture_scan_screen(timeout=6))
                           if position:
                               opened = try_android_input("tap", *map(str, position))
                       if not opened:
                           return None, None, False, False
                       if not chooser:
-                          time.sleep(2)
+                          time.sleep(1)
                           chooser = capture_scan_screen(timeout=6)
-                      record_issue("verified-product-share", category, chooser)
+                      if product_link_probe or detail_pilot:
+                          record_issue("verified-product-share", category, chooser)
+                      if sku_alert_scan and not product_link_probe:
+                          position = detail_copy_icon(chooser)
+                          if not position:
+                              time.sleep(1)
+                              position = detail_copy_icon(capture_scan_screen(timeout=6))
+                          if position and try_android_input("tap", *map(str, position)):
+                              time.sleep(.45)
+                              copied, copied_id = read_copied_product_link(category)
+                              return copied, copied_id, True, True
                       share_nodes = snapshot(compressed_only=False, dump_timeout=7)
                       labels = visible_labels(share_nodes)
                       link, product_id = official_product_share(labels)
                       copy = next((node for node in share_nodes if re.fullmatch(
                           r"copy(?: share)? link|نسخ(?: الرابط)?|انسخ الرابط|copy", caption(node), re.I)), None)
-                      if product_link_probe:
+                      if product_link_probe or sku_alert_scan:
                           pressed = bool(copy and tap_node_center(copy))
                           if not pressed:
                               position = detail_copy_icon(chooser)
@@ -3384,6 +3421,24 @@ jobs:
                       split = urlsplit(url)
                       return urlunsplit((split.scheme, split.netloc, split.path, "", ""))
 
+                  def save_detail_photo(capture):
+                      import hashlib
+                      if not detail_share_icon(capture):
+                          return None
+                      with Image.open(io.BytesIO(capture)) as source:
+                          photo = source.crop((0, source.height * 9 // 192, source.width,
+                                               source.height * 184 // 192)).convert("RGB")
+                          image = io.BytesIO()
+                          photo.save(image, format="PNG", compress_level=4)
+                      data = image.getvalue()
+                      filename = hashlib.sha256(data).hexdigest() + ".png"
+                      folder = alert_report.parent / "keeta-alert-previews"
+                      folder.mkdir(mode=0o700, exist_ok=True)
+                      (folder / filename).write_bytes(data)
+                      if detail_pilot:
+                          record_issue("verified-product-photo", capture=data)
+                      return filename
+
                   def inspect_visible_offer(capture, offer, bounds, category):
                       anchor = grid_fingerprint(capture)
                       current = capture_scan_screen(timeout=6)
@@ -3402,11 +3457,15 @@ jobs:
                               if details:
                                   break
                               time.sleep(1)
-                          if details:
-                              record_issue("verified-product-details", category)
-                          if details and (product_link_probe or not details["share_link"]):
+                          if details and (detail_pilot or sku_alert_scan):
+                              detail_screen = capture_scan_screen(timeout=6)
+                              if detail_pilot:
+                                  record_issue("verified-product-details", category, detail_screen)
+                              if sku_alert_scan:
+                                  details["photo"] = save_detail_photo(detail_screen)
+                          if details and (product_link_probe or sku_alert_scan or not details["share_link"]):
                               link, product_id, opened, copied = inspect_product_share(nodes, category)
-                              details.update(share_link=link or details["share_link"], product_id=details["product_id"] or product_id,
+                              details.update(share_link=link or details["share_link"], product_id=product_id or details["product_id"],
                                              share_control_opened=opened, copy_link_pressed=copied)
                               if product_link_probe and copied and link and foreground_is_keeta() is True:
                                   returned = capture_scan_screen(timeout=6)
@@ -3437,7 +3496,7 @@ jobs:
                       eligible.update(read_colored_card_offers(capture, card_bounds=card_bounds,
                                                                followup=followup, rejections=rejections))
                       eligible.intersection_update(card_bounds)
-                      if detail_pilot:
+                      if detail_pilot or sku_alert_scan:
                           return eligible
                       new_offers = eligible - verified_alerts
                       if new_offers:
@@ -4193,6 +4252,9 @@ jobs:
                       high_discount_views = 0
                       verified_category_alerts = set()
                       detail_attempted = set()
+                      detail_retries = {}
+                      detail_seconds = 0.0
+                      detail_links = 0
                       completed_detail_checks = 0
                       alert_rejections = {}
                       stop_reason = "viewport_limit"
@@ -4321,6 +4383,14 @@ jobs:
                                   if duplicate:
                                       queue_metrics["duplicate_frames_skipped"] += 1
                                   else:
+                                      inspect_frame = detail_pilot
+                                      if sku_alert_scan and not inspect_frame:
+                                          with Image.open(io.BytesIO(capture)) as source:
+                                              badge_screen = card_analysis_image(source.convert("RGB"))
+                                          inspect_frame = any(colored_discount_badges(badge_screen, column)[1] for column in range(3))
+                                      if inspect_frame:
+                                          while queue:
+                                              collect_queued_frame(measure_wait=True)
                                       if len(queue) >= 4:
                                           collect_queued_frame(measure_wait=True)
                                       native = (set(), set(), 0)
@@ -4340,20 +4410,29 @@ jobs:
                                       queue.append((future, capture, page + 1, after_more, high_discount_hint))
                                       queue_metrics["frames"] += 1
                                       queue_metrics["max_pending"] = max(queue_metrics["max_pending"], len(queue))
-                                      if detail_pilot:
+                                      if inspect_frame:
                                           offers = collect_queued_frame() or set()
-                                          candidates = sorted(offers - detail_attempted, key=lambda item: (-item[3], item))
-                                          if candidates and len(detail_attempted) < 6:
-                                              offer = candidates[0]
+                                          candidates = sorted((offer for offer in offers if offer not in verified_alerts
+                                                               and detail_retries.get(offer, 0) < (1 if detail_pilot else 2)),
+                                                              key=lambda item: (-item[3], item))
+                                          for offer in candidates:
+                                              if detail_pilot and (completed_detail_checks >= 3 or len(detail_attempted) >= 6):
+                                                  break
                                               detail_attempted.add(offer)
+                                              detail_retries[offer] = detail_retries.get(offer, 0) + 1
                                               save_alert_photos(capture, {offer}, native_boxes)
                                               print(f"- Keemart detail trial candidate {len(detail_attempted)}: "
                                                     f"{offer[1]}/{offer[2]} SAR at {offer[3]}%.", flush=True)
+                                              detail_started = time.monotonic()
                                               try:
                                                   details, restored = inspect_visible_offer(capture, offer, native_boxes[offer], category)
                                               except (OSError, subprocess.SubprocessError, ValueError):
                                                   details, restored = None, False
-                                              if details and offer in verified_alert_photos:
+                                              elapsed = time.monotonic() - detail_started
+                                              detail_seconds += elapsed
+                                              linked = bool(details and details["share_link"] and re.fullmatch(r"sku:[0-9]{5,20}", details["product_id"] or ""))
+                                              detail_links += int(linked)
+                                              if details and offer in verified_alert_photos and (linked or not sku_alert_scan):
                                                   completed_detail_checks += 1
                                                   verified_alert_details[offer] = details
                                                   verified_alerts.add(offer)
@@ -4370,18 +4449,22 @@ jobs:
                                                       "second_copy_pressed": details.get("second_copy_pressed", False),
                                                       "second_product_id": details.get("second_product_id"),
                                                       "same_product_id_twice": details.get("same_product_id_twice", False),
+                                                      "detail_seconds": round(elapsed, 2),
+                                                      "detail_photo": details.get("photo"),
                                                       "previous": offer[2], "current": offer[1], "percent": offer[3],
                                                       "image": verified_alert_photos[offer],
                                                   }, ensure_ascii=False), flush=True)
                                               else:
-                                                  print("- Keemart detail trial could not verify this card in the details screen.", flush=True)
-                                              target_checks = 3
-                                              if completed_detail_checks >= target_checks or len(detail_attempted) >= 7:
+                                                  print(f"- Keemart detail trial could not verify the required product data after {elapsed:.1f}s.", flush=True)
+                                              if not restored:
+                                                  break
+                                          if detail_pilot and (completed_detail_checks >= 3 or len(detail_attempted) >= 6):
                                                   stop_reason = "detail_pilot_complete"
                                                   break
-                                              if not restored:
-                                                  previous_frame = None
-                                                  continue
+                                          if candidates and not restored:
+                                              stop_reason = "detail_grid_not_restored"
+                                              record_issue(stop_reason, category)
+                                              break
                               elif full_alerts and high_discount_hint:
                                   high_discount_views += 1
                                   native_boxes = {}
@@ -4519,6 +4602,8 @@ jobs:
                               "alert_rejections": alert_rejections,
                               "detail_checks": completed_detail_checks,
                               "detail_attempts": len(detail_attempted),
+                              "detail_links": detail_links,
+                              "detail_seconds": round(detail_seconds, 2),
                               "scroll_settle": {
                                   "swipes": len(settle_times), "seconds": round(sum(t for t, _ in settle_times), 2),
                                   "settled_early": sum(early for _, early in settle_times),
