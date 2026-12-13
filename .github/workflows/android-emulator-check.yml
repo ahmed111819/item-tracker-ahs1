@@ -336,7 +336,7 @@ jobs:
             return colorDifference <= a.length * 6;
           }
 
-          async function updateVisualReservation(price, profile, add) {
+          async function updateVisualReservation(price, profile, add, productKey) {
             const bucket = createHash("sha256").update(price).digest("hex");
             const path = ledgerBase + "/contents/visual-offers/" + bucket + ".json";
             for (let attempt = 1; attempt <= 6; attempt++) {
@@ -353,8 +353,10 @@ jobs:
               } else if (read.status !== 404) {
                 throw new Error("Visual history read HTTP " + read.status);
               }
-              if (add && rows.some(existing => matchingVisual(existing, profile))) return false;
-              const next = add ? [...rows, profile] : rows.filter(row => row.hash !== profile.hash || row.colors !== profile.colors);
+              if (add && rows.some(existing => (!productKey || !existing.product_key || existing.product_key === productKey) &&
+                  matchingVisual(existing, profile))) return false;
+              const next = add ? [...rows, { ...profile, ...(productKey ? { product_key: productKey } : {}) }]
+                : rows.filter(row => row.hash !== profile.hash || row.colors !== profile.colors || row.product_key !== productKey);
               if (!add && next.length === rows.length) return true;
               const content = Buffer.from(JSON.stringify(next) + "\n").toString("base64");
               const saved = await fetch(path, {
@@ -513,7 +515,7 @@ jobs:
                   const prior = await Promise.all(priorKeys.map(alertAlreadyRecorded));
                   reservation = prior.some(Boolean) ? null : await claimAlert(key);
                   if (reservation && profile) {
-                    visualReserved = await updateVisualReservation(price, profile, true);
+                    visualReserved = await updateVisualReservation(price, profile, true, product?.key);
                     if (!visualReserved) {
                       await releaseRejectedDelivery(key, reservation);
                       attempted.add(key);
@@ -564,7 +566,7 @@ jobs:
                   console.error("Keemart alert delivery could not be confirmed (" + reason + ").");
                   if (error.rejected) {
                     try {
-                      if (visualReserved) await updateVisualReservation(price, profile, false);
+                      if (visualReserved) await updateVisualReservation(price, profile, false, product?.key);
                       await releaseRejectedDelivery(key, reservation);
                     } catch {
                       console.warn("Keemart could not release the definitively rejected alert reservation.");
@@ -1902,6 +1904,21 @@ jobs:
                       storefront = keeta_ui()
                       while address_selector_is_visible(storefront) and complete_keeta_address(storefront, address_controls):
                           storefront = keeta_ui()
+                      if sku_alert_scan:
+                          # The app can briefly return to Home while it resolves the emulator location.
+                          for _ in range(3):
+                              labels = " ".join(visible_labels(storefront))
+                              if not re.search(r"locating|determining location|جار[ٍي]?\s+تحديد الموقع", labels, re.I):
+                                  break
+                              try:
+                                  subprocess.run(["adb", "emu", "geo", "fix", "46.6753758", "24.7118668"],
+                                                 timeout=6, check=False, capture_output=True)
+                              except subprocess.SubprocessError:
+                                  pass
+                              time.sleep(3)
+                              storefront = keeta_ui(compressed_only=True, dump_timeout=6)
+                              if address_selector_is_visible(storefront) and complete_keeta_address(storefront, address_controls):
+                                  storefront = keeta_ui(compressed_only=True, dump_timeout=6)
                       if welcome_offers_are_visible(storefront):
                           record_issue("welcome-offers-instead-of-catalog")
                           if try_android_input("keyevent", "KEYCODE_BACK"):
@@ -3464,9 +3481,11 @@ jobs:
                               if sku_alert_scan:
                                   details["photo"] = save_detail_photo(detail_screen)
                           if details and (product_link_probe or sku_alert_scan or not details["share_link"]):
+                              link_started = time.monotonic()
                               link, product_id, opened, copied = inspect_product_share(nodes, category)
                               details.update(share_link=link or details["share_link"], product_id=product_id or details["product_id"],
-                                             share_control_opened=opened, copy_link_pressed=copied)
+                                             share_control_opened=opened, copy_link_pressed=copied,
+                                             link_seconds=round(time.monotonic() - link_started, 2))
                               if product_link_probe and copied and link and foreground_is_keeta() is True:
                                   returned = capture_scan_screen(timeout=6)
                                   chooser_open = bool(detail_copy_icon(returned))
@@ -4254,6 +4273,7 @@ jobs:
                       detail_attempted = set()
                       detail_retries = {}
                       detail_seconds = 0.0
+                      detail_link_seconds = 0.0
                       detail_links = 0
                       completed_detail_checks = 0
                       alert_rejections = {}
@@ -4430,6 +4450,7 @@ jobs:
                                                   details, restored = None, False
                                               elapsed = time.monotonic() - detail_started
                                               detail_seconds += elapsed
+                                              detail_link_seconds += details.get("link_seconds", 0) if details else 0
                                               linked = bool(details and details["share_link"] and re.fullmatch(r"sku:[0-9]{5,20}", details["product_id"] or ""))
                                               detail_links += int(linked)
                                               if details and offer in verified_alert_photos and (linked or not sku_alert_scan):
@@ -4450,6 +4471,7 @@ jobs:
                                                       "second_product_id": details.get("second_product_id"),
                                                       "same_product_id_twice": details.get("same_product_id_twice", False),
                                                       "detail_seconds": round(elapsed, 2),
+                                                      "link_seconds": details.get("link_seconds"),
                                                       "detail_photo": details.get("photo"),
                                                       "previous": offer[2], "current": offer[1], "percent": offer[3],
                                                       "image": verified_alert_photos[offer],
@@ -4604,6 +4626,7 @@ jobs:
                               "detail_attempts": len(detail_attempted),
                               "detail_links": detail_links,
                               "detail_seconds": round(detail_seconds, 2),
+                              "detail_link_seconds": round(detail_link_seconds, 2),
                               "scroll_settle": {
                                   "swipes": len(settle_times), "seconds": round(sum(t for t, _ in settle_times), 2),
                                   "settled_early": sum(early for _, early in settle_times),
@@ -6158,6 +6181,8 @@ jobs:
                                                     "arabic_verified": arabic_catalog,
                                                     "categories": {}}, ensure_ascii=False, indent=2),
                                         encoding="utf-8")
+                      if sku_alert_scan:
+                          raise SystemExit(75)
           else:
               print("\n### Keemart catalog and delivery area survey", flush=True)
               display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
