@@ -3248,7 +3248,29 @@ jobs:
                           return False
                       return try_android_input("tap", str((bounds[0] + bounds[2]) // 2), str((bounds[1] + bounds[3]) // 2))
 
-                  def read_copied_product_link():
+                  def detail_copy_icon(capture):
+                      if not capture:
+                          return None
+                      with Image.open(io.BytesIO(capture)) as shot:
+                          screen = shot.convert("L").resize((960, 1920), Image.Resampling.BOX)
+                          width, height = shot.size
+                      template = (
+                          "0000000000000000", "0000000000000000", "0000000001111000", "0000000011111100",
+                          "0000000111001100", "0000001110001100", "0000001110001100", "0000001011011000",
+                          "0001101101000000", "0011100101000000", "0011000011000000", "0011000110000000",
+                          "0011111100000000", "0001111000000000", "0000000000000000", "0000000000000000",
+                      )
+                      reference = [value == "1" for row in template for value in row]
+                      for x in (829, 131):
+                          for y in (1576, 1540, 1612):
+                              if screen.getpixel((x, y + 190)) < 245:
+                                  continue
+                              patch = screen.crop((x - 54, y - 54, x + 54, y + 54)).resize((16, 16), Image.Resampling.BOX)
+                              if sum(expected != (value < 180) for expected, value in zip(reference, patch.getdata())) <= 16:
+                                  return x * width // 960, y * height // 1920
+                      return None
+
+                  def read_copied_product_link(category):
                       # Read the Android clipboard through a local Settings text field; never navigate to the pasted URL.
                       link = official_product_share(visible_labels(snapshot(compressed_only=True, dump_timeout=6)))
                       if link[0]:
@@ -3260,15 +3282,19 @@ jobs:
                       try:
                           time.sleep(1.4)
                           settings = snapshot(compressed_only=True, dump_timeout=6)
-                          search = next((node for node in settings if node.get("package") == "com.android.settings"
-                                         and re.search(r"search|بحث", caption(node), re.I)), None)
+                          settings_packages = {"com.android.settings", "com.android.settings.intelligence", "com.google.android.settings.intelligence"}
+                          search = next((node for node in settings if node.get("package") in settings_packages
+                                         and (re.search(r"search|بحث", caption(node), re.I)
+                                              or "/search" in node.get("resource-id", ""))), None)
                           if search is None or not tap_node_center(search):
+                              print("- Clipboard probe could not open the Settings search field.", flush=True)
                               return None, None
                           time.sleep(1.2)
                           settings = snapshot(compressed_only=False, dump_timeout=8)
                           field = next((node for node in settings if node.get("class", "").endswith("EditText")
-                                        and node.get("package") == "com.android.settings"), None)
+                                        and node.get("package") in settings_packages), None)
                           if field is None:
+                              print("- Clipboard probe could not find the active Settings text field.", flush=True)
                               return None, None
                           tap_node_center(field)
                           try_android_input("keyevent", "KEYCODE_PASTE")
@@ -3276,6 +3302,7 @@ jobs:
                           labels = visible_labels(snapshot(compressed_only=False, dump_timeout=6))
                           link = official_product_share(labels)
                           if link[0]:
+                              record_issue("verified-product-paste", category)
                               return link
                           bounds = [int(value) for value in re.findall(r"\d+", field.get("bounds", ""))]
                           if len(bounds) != 4:
@@ -3285,8 +3312,10 @@ jobs:
                           menu = snapshot(compressed_only=False, dump_timeout=6)
                           paste = next((node for node in menu if re.fullmatch(r"paste|لصق", caption(node), re.I)), None)
                           if paste is None or not tap_node_center(paste):
+                              record_issue("verified-product-paste", category)
                               return None, None
                           time.sleep(.8)
+                          record_issue("verified-product-paste", category)
                           return official_product_share(visible_labels(snapshot(compressed_only=False, dump_timeout=6)))
                       finally:
                           for _ in range(4):
@@ -3308,16 +3337,24 @@ jobs:
                       if not opened:
                           return None, None, False, False
                       time.sleep(2)
-                      record_issue("verified-product-share", category)
+                      chooser = capture_scan_screen(timeout=6)
+                      record_issue("verified-product-share", category, chooser)
                       share_nodes = snapshot(compressed_only=False, dump_timeout=7)
                       labels = visible_labels(share_nodes)
                       link, product_id = official_product_share(labels)
                       copy = next((node for node in share_nodes if re.fullmatch(
                           r"copy(?: share)? link|نسخ(?: الرابط)?|انسخ الرابط|copy", caption(node), re.I)), None)
-                      if copy and product_link_probe and tap_node_center(copy):
-                          time.sleep(1)
-                          copied, copied_id = read_copied_product_link()
-                          return copied or link, copied_id or product_id, True, True
+                      if product_link_probe:
+                          pressed = bool(copy and tap_node_center(copy))
+                          if not pressed:
+                              position = detail_copy_icon(chooser)
+                              if position:
+                                  pressed = try_android_input("tap", *map(str, position))
+                          if pressed:
+                              time.sleep(.45)
+                              record_issue("verified-product-copy-feedback", category)
+                              copied, copied_id = read_copied_product_link(category)
+                              return copied or link, copied_id or product_id, True, True
                       if copy or any(re.search(r"share via|مشاركة عبر|nearby share|quick share", label, re.I) for label in labels):
                           try_android_input("keyevent", "KEYCODE_BACK")
                           time.sleep(.8)
