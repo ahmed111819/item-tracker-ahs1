@@ -136,7 +136,7 @@ jobs:
 
   prepare-keeta-bundle:
     name: Prepare one encrypted Keeta installer
-    if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
+    if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -263,13 +263,13 @@ jobs:
         ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || github.event.head_commit.message == 'Resume remaining Keemart saved categories' && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
     steps:
       - name: Restore shared encrypted installer
-        if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
+        if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: ${{ runner.temp }}/keeta-resume-bundle.enc
           key: keeta-verified-encrypted-8cab64bc-v1
       - name: Decrypt and verify the shared installer
-        if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
+        if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
         shell: bash
         env:
           KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
@@ -1235,7 +1235,7 @@ jobs:
           recovery_groups = json.loads(os.environ.get("KEEMART_RECOVERY_GROUPS", "[]"))
           fast_grid = speed_validation and ribbon_part % 2 == 1
           use_fast_controls = speed_validation and not paired_validation
-          use_profiled_capture = paired_validation
+          use_profiled_capture = paired_validation or sku_alert_scan
           resume_offset = int(os.environ.get("KEETA_RIBBON_RESUME_OFFSET", "0"))
           minimum_discount = int(os.environ["KEEMART_MIN_DISCOUNT"])
           high_discount_number = rf"[{minimum_discount // 10}-9]\d"
@@ -3630,6 +3630,14 @@ jobs:
                           record_issue("verified-product-photo", capture=data)
                       return filename
 
+                  def same_offer_viewport(before, after):
+                      if same_grid_content(before, after):
+                          return True
+                      # Allow small redraws while requiring every column to stay at the same rows.
+                      return all(sum(abs(before[i] - after[i]) > 20
+                                     for i in range(len(before)) if i % 48 // 16 == column) <= 24
+                                 for column in range(3))
+
                   def inspect_visible_offer(capture, offer, bounds, category):
                       anchor = grid_fingerprint(capture)
                       current = capture_scan_screen(timeout=6)
@@ -3675,7 +3683,7 @@ jobs:
                           restored = False
                           for remaining in range(4):
                               fresh = capture_scan_screen(timeout=6)
-                              if same_grid_content(anchor, grid_fingerprint(fresh)):
+                              if same_offer_viewport(anchor, grid_fingerprint(fresh)):
                                   restored = True
                                   break
                               if remaining == 3:
@@ -3793,10 +3801,11 @@ jobs:
                           frame.save(buffer, format="PNG", compress_level=0)
                           return buffer.getvalue()
 
-                      if fast_grid and use_profiled_capture:
+                      if use_profiled_capture and (fast_grid or sku_alert_scan):
                           if profiled_screen_format is None:
                               times = {"png": [], "raw": []}
                               try:
+                                  compatible = False
                                   for _ in range(3):
                                       start = time.monotonic()
                                       image = subprocess.check_output(png_cmd, timeout=timeout, stderr=subprocess.DEVNULL)
@@ -3804,9 +3813,12 @@ jobs:
                                           raise OSError("Incomplete PNG during capture profiling")
                                       times["png"].append(time.monotonic() - start)
                                       start = time.monotonic()
-                                      image = raw_capture()
+                                      raw = raw_capture()
                                       times["raw"].append(time.monotonic() - start)
-                                  profiled_screen_format = "raw" if sum(times["raw"]) + .15 < sum(times["png"]) else "png"
+                                      with Image.open(io.BytesIO(image)) as png_frame, Image.open(io.BytesIO(raw)) as raw_frame:
+                                          compatible |= (png_frame.size == raw_frame.size and
+                                                         png_frame.convert("RGB").tobytes() == raw_frame.convert("RGB").tobytes())
+                                  profiled_screen_format = "raw" if compatible and sum(times["raw"]) + .15 < sum(times["png"]) else "png"
                                   print(f"- Keemart capture profiling: {profiled_screen_format}; totals {times}.", flush=True)
                               except (OSError, subprocess.SubprocessError, ValueError):
                                   profiled_screen_format = "png"
@@ -4482,7 +4494,7 @@ jobs:
                       detail_retries = {}
                       remembered_links_path = alert_report.parent / "keeta-known-links.json"
                       try:
-                          remembered_links = set(json.loads(remembered_links_path.read_text(encoding="utf-8"))) if recovery_groups else set()
+                          remembered_links = set(json.loads(remembered_links_path.read_text(encoding="utf-8"))) if sku_alert_scan else set()
                       except (OSError, ValueError, TypeError):
                           remembered_links = set()
 
@@ -4670,7 +4682,7 @@ jobs:
                                               detail_attempted.add(offer)
                                               detail_retries[offer] = detail_retries.get(offer, 0) + 1
                                               save_alert_photos(capture, {offer}, native_boxes)
-                                              signature = linked_card_signature(offer) if recovery_groups else None
+                                              signature = linked_card_signature(offer) if sku_alert_scan else None
                                               if signature and signature in remembered_links:
                                                   print("- Previously verified card skipped while restoring this category.", flush=True)
                                                   restored = True
@@ -6660,6 +6672,8 @@ jobs:
             exit
           fi
 
+          retry_delay=180
+          if [[ "$KEEMART_SKU_ALERTS" == true ]]; then retry_delay=120; fi
           scan_deadline=$((SECONDS + 320 * 60))
           while true; do
             remaining=$((scan_deadline - SECONDS))
@@ -6669,13 +6683,13 @@ jobs:
             timeout --kill-after=20s "${remaining}s" bash -e -o pipefail "$operation" || status=$?
             if (( status == 0 )); then break; fi
             if [[ "$KEEMART_DETAIL_PILOT" == true && "$KEETA_SCAN_ATTEMPT" -ge 2 ]]; then exit "$status"; fi
-            if (( SECONDS + 180 >= scan_deadline )); then
+            if (( SECONDS + retry_delay >= scan_deadline )); then
               echo "::error::Keemart retry reached the job time budget; completed categories are still saved."
               exit "$status"
             fi
-            echo "- Emulator attempt failed (status $status); restarting this part in 180 seconds." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "- Emulator attempt failed (status $status); restarting this part in $retry_delay seconds." | tee -a "$GITHUB_STEP_SUMMARY"
             export KEETA_PREVIOUS_STATUS="$status"
-            sleep 180
+            sleep "$retry_delay"
             KEETA_SCAN_ATTEMPT=$((KEETA_SCAN_ATTEMPT + 1))
           done
 
