@@ -3336,20 +3336,25 @@ jobs:
                               try_android_input("keyevent", "KEYCODE_BACK")
                               time.sleep(.65)
 
-                  def inspect_product_share(nodes, category):
+                  def inspect_product_share(nodes, category, reopened_chooser=None):
+                      if reopened_chooser:
+                          chooser = reopened_chooser
+                      else:
+                          chooser = None
                       share = next((node for node in nodes if re.fullmatch(
                           r"share(?: product| item)?|مشاركة(?: المنتج)?", caption(node), re.I)
                           or re.fullmatch(r"(?:btn_|iv_|ic_|product_)?share(?:_button|_icon|_layout)?",
                                           node.get("resource-id", "").rsplit("/", 1)[-1], re.I)), None)
-                      opened = bool(share and tap_node_center(share))
+                      opened = bool(chooser or (share and tap_node_center(share)))
                       if not opened and product_link_probe:
                           position = detail_share_icon(capture_scan_screen(timeout=6))
                           if position:
                               opened = try_android_input("tap", *map(str, position))
                       if not opened:
                           return None, None, False, False
-                      time.sleep(2)
-                      chooser = capture_scan_screen(timeout=6)
+                      if not chooser:
+                          time.sleep(2)
+                          chooser = capture_scan_screen(timeout=6)
                       record_issue("verified-product-share", category, chooser)
                       share_nodes = snapshot(compressed_only=False, dump_timeout=7)
                       labels = visible_labels(share_nodes)
@@ -3403,17 +3408,23 @@ jobs:
                               link, product_id, opened, copied = inspect_product_share(nodes, category)
                               details.update(share_link=link or details["share_link"], product_id=details["product_id"] or product_id,
                                              share_control_opened=opened, copy_link_pressed=copied)
-                              if product_link_probe and copied and link:
-                                  if detail_copy_icon(capture_scan_screen(timeout=6)):
-                                      try_android_input("keyevent", "KEYCODE_BACK")
-                                      time.sleep(.65)
-                                  current_nodes = keeta_ui(compressed_only=True, dump_timeout=6)
-                                  if native_product_details(current_nodes, offer):
-                                      repeated, second_id, _, _ = inspect_product_share(current_nodes, category)
+                              if product_link_probe and copied and link and foreground_is_keeta() is True:
+                                  returned = capture_scan_screen(timeout=6)
+                                  chooser_open = bool(detail_copy_icon(returned))
+                                  print(f"- Keemart repeat copy: share sheet still open={chooser_open}.", flush=True)
+                                  if chooser_open or detail_share_icon(returned):
+                                      repeated, second_id, _, pressed_again = inspect_product_share(
+                                          nodes, category, reopened_chooser=returned if chooser_open else None)
+                                      details["second_copy_pressed"] = pressed_again
+                                      details["second_product_id"] = second_id
                                       details["same_link_twice"] = bool(repeated and repeated == link)
                                       details["same_product_id_twice"] = bool(product_id and second_id == product_id)
                       finally:
                           fresh = capture_scan_screen(timeout=6)
+                          if detail_copy_icon(fresh):
+                              try_android_input("keyevent", "KEYCODE_BACK")
+                              time.sleep(.6)
+                              fresh = capture_scan_screen(timeout=6)
                           if not same_grid_content(anchor, grid_fingerprint(fresh)):
                               try_android_input("keyevent", "KEYCODE_BACK")
                               time.sleep(1.5)
@@ -4356,13 +4367,15 @@ jobs:
                                                       "copy_link_pressed": details.get("copy_link_pressed", False),
                                                       "copied_link": share_preview(details["share_link"]) if product_link_probe else None,
                                                       "same_link_twice": details.get("same_link_twice", False),
+                                                      "second_copy_pressed": details.get("second_copy_pressed", False),
+                                                      "second_product_id": details.get("second_product_id"),
                                                       "same_product_id_twice": details.get("same_product_id_twice", False),
                                                       "previous": offer[2], "current": offer[1], "percent": offer[3],
                                                       "image": verified_alert_photos[offer],
                                                   }, ensure_ascii=False), flush=True)
                                               else:
                                                   print("- Keemart detail trial could not verify this card in the details screen.", flush=True)
-                                              target_checks = 1 if product_link_probe else 3
+                                              target_checks = 3
                                               if completed_detail_checks >= target_checks or len(detail_attempted) >= 7:
                                                   stop_reason = "detail_pilot_complete"
                                                   break
