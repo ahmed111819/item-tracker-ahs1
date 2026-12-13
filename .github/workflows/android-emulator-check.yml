@@ -136,7 +136,7 @@ jobs:
 
   prepare-keeta-bundle:
     name: Prepare one encrypted Keeta installer
-    if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories"]'), github.event.head_commit.message) }}
+    if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -263,13 +263,13 @@ jobs:
         ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || github.event.head_commit.message == 'Resume remaining Keemart saved categories' && '[0,1,2,3,4,5,6,7]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
     steps:
       - name: Restore shared encrypted installer
-        if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories"]'), github.event.head_commit.message) }}
+        if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: ${{ runner.temp }}/keeta-resume-bundle.enc
           key: keeta-verified-encrypted-8cab64bc-v1
       - name: Decrypt and verify the shared installer
-        if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories"]'), github.event.head_commit.message) }}
+        if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
         shell: bash
         env:
           KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
@@ -3616,6 +3616,9 @@ jobs:
                       folder = alert_report.parent / "keeta-alert-previews"
                       folder.mkdir(mode=0o700, exist_ok=True)
                       (folder / filename).write_bytes(data)
+                      originals = alert_report.parent / "keeta-alert-images"
+                      originals.mkdir(mode=0o700, exist_ok=True)
+                      (originals / filename).write_bytes(data)
                       if detail_pilot:
                           record_issue("verified-product-photo", capture=data)
                       return filename
@@ -4082,6 +4085,27 @@ jobs:
                                  for column in range(3)
                                  for _, top, _, _ in colored_discount_badges(screen, column)[1])
 
+                  def verified_scroll_overlap(before, after):
+                      if not after:
+                          return False
+                      def grid_pixels(capture):
+                          with Image.open(io.BytesIO(capture)) as source:
+                              view = card_analysis_image(source.convert("L"))
+                              return view.crop((16, 220, 304, 540)).resize((32, 160), Image.Resampling.BOX).tobytes()
+                      first, second = grid_pixels(before), grid_pixels(after)
+                      matches = []
+                      for shift in range(24, 86):
+                          length = (160 - shift) * 32
+                          offset = shift * 32
+                          comparisons = [(a, b) for a, b in zip(first[offset:], second[:length]) if min(a, b) < 220]
+                          if len(comparisons) >= 220:
+                              matches.append((sum(abs(a - b) <= 24 for a, b in comparisons) / len(comparisons), shift))
+                      matches.sort(reverse=True)
+                      if not matches or matches[0][0] < .80:
+                          return False
+                      confidence, shift = matches[0]
+                      return all(confidence - score >= .04 for score, other in matches[1:] if abs(shift - other) > 4)
+
                   def wait_for_grid_to_settle(previous):
                       started = time.monotonic()
                       latest = None
@@ -4446,6 +4470,8 @@ jobs:
                       read_cache = {"hits": 0} if optimize_grid else None
                       settle_times = []
                       benchmark_samples = []
+                      guarded_swipes = 0
+                      guarded_backfills = 0
                       if optimize_grid:
                           from itertools import count
                           pages = count()
@@ -4739,9 +4765,17 @@ jobs:
                                   swipe_end = 260
                               if full_queue_scan and full_alerts:
                                   minimum_end = 375
-                                  if fast_grid and swipe_end <= 325 and not short_swipe_for_card_photo(capture):
+                                  if fast_grid and not paired_validation and swipe_end <= 325 and not short_swipe_for_card_photo(capture):
                                       minimum_end = 325
+                                  long_swipe_eligible = swipe_end <= 325
                                   swipe_end = max(minimum_end, swipe_end)
+                              else:
+                                  long_swipe_eligible = swipe_end <= 325
+                              guarded = paired_validation and fast_grid and long_swipe_eligible and not (
+                                  more_buttons or reading_expansion or near_flowers or unchanged or high_discount_hint
+                                  or short_swipe_for_card_photo(capture))
+                              if guarded:
+                                  swipe_end = 344
                               gesture = ("swipe", str(width * 155 // 320), str(height * 505 // 640),
                                          str(width * 155 // 320), str(height * swipe_end // 640), "490")
                               moved = try_android_input(*gesture)
@@ -4759,6 +4793,28 @@ jobs:
                               if optimize_grid:
                                   pending_capture, seconds, early = wait_for_grid_to_settle(frame)
                                   settle_times.append((round(seconds, 4), early))
+                                  if guarded:
+                                      guarded_swipes += 1
+                                      if pending_capture and same_grid_content(grid_fingerprint(capture), grid_fingerprint(pending_capture)):
+                                          continue
+                                      if not verified_scroll_overlap(capture, pending_capture):
+                                          guarded_backfills += 1
+                                          reverse = ("swipe", str(width * 155 // 320), str(height * 340 // 640),
+                                                     str(width * 155 // 320), str(height * 503 // 640), "520")
+                                          origin = grid_fingerprint(capture)
+                                          if try_android_input(*reverse):
+                                              time.sleep(.65)
+                                              returned = capture_scan_screen(timeout=6)
+                                              if same_grid_content(origin, grid_fingerprint(returned)):
+                                                  safe = ("swipe", str(width * 155 // 320), str(height * 505 // 640),
+                                                          str(width * 155 // 320), str(height * 375 // 640), "490")
+                                                  if try_android_input(*safe):
+                                                      pending_capture, seconds, early = wait_for_grid_to_settle(origin)
+                                                      settle_times.append((round(seconds, 4), early))
+                                                      continue
+                                          stop_reason = "scroll_overlap_unverified"
+                                          record_issue(stop_reason, category, pending_capture)
+                                          break
                               else:
                                   time.sleep(1.2)
                           else:
@@ -4791,6 +4847,8 @@ jobs:
                               "detail_links": detail_links,
                               "detail_seconds": round(detail_seconds, 2),
                               "detail_link_seconds": round(detail_link_seconds, 2),
+                              "guarded_swipes": guarded_swipes,
+                              "guarded_backfills": guarded_backfills,
                               "scroll_settle": {
                                   "swipes": len(settle_times), "seconds": round(sum(t for t, _ in settle_times), 2),
                                   "settled_early": sum(early for _, early in settle_times),
@@ -5010,7 +5068,8 @@ jobs:
                               coverage["planned_categories"] = [["Skin & Face Care"], ["Canned Food"]][ribbon_part]
                           elif speed_validation:
                               makeup = ribbon_part == 0 if paired_validation else ribbon_part < 2
-                              coverage["planned_categories"] = ["Makeup" if makeup else "Biscuits & Cookies"]
+                              coverage["planned_categories"] = [("Fruits & Flowers" if makeup else "Poultry") if paired_validation
+                                                                else ("Makeup" if makeup else "Biscuits & Cookies")]
                           elif ribbon_part_count in (4, 8) and not alert_probe:
                               parts, estimates = balanced_ribbon_parts(coverage["planned_categories"], ribbon_part_count)
                               coverage["planned_categories"] = parts[ribbon_part]
@@ -6033,6 +6092,7 @@ jobs:
                       phases = (False, True) if ribbon_part == 0 else (True, False)
                       if not paired_validation:
                           phases = (fast_grid,)
+                      scroll_comparison = {}
                       for index, fast_grid in enumerate(phases):
                           if index:
                               coverage["categories"].clear()
@@ -6047,8 +6107,29 @@ jobs:
                           sequential_ribbon_trial(storefront)
                           incomplete = full_queue_scan and (coverage.get("categories_with_incomplete_reads")
                                                             or not coverage.get("checkpoint_saved", False))
+                          if paired_validation:
+                              category = coverage["planned_categories"][0]
+                              result = coverage["categories"].get(category, {})
+                              scroll_comparison[fast_grid] = (result, {(row["name"], tuple(row["prices_as_read"])) for row in result.get("cards", [])})
                           if incomplete or coverage.get("status") == "ribbon_device_unavailable":
                               raise SystemExit(1)
+                      if paired_validation:
+                          baseline, old_cards = scroll_comparison[False]
+                          fast, new_cards = scroll_comparison[True]
+                          comparison = {
+                              "category": category,
+                              "baseline_seconds": baseline.get("reading_seconds"),
+                              "fast_seconds": fast.get("reading_seconds"),
+                              "baseline_cards": len(old_cards), "fast_cards": len(new_cards),
+                              "missing_cards": len(old_cards - new_cards), "extra_cards": len(new_cards - old_cards),
+                              "baseline_more": baseline.get("more_presses"), "fast_more": fast.get("more_presses"),
+                              "guarded_swipes": fast.get("guarded_swipes"), "guarded_backfills": fast.get("guarded_backfills"),
+                              "comparable": bool(old_cards and new_cards and not baseline.get("restored_from_checkpoint")
+                                                 and not fast.get("restored_from_checkpoint")),
+                          }
+                          coverage["scroll_comparison"] = comparison
+                          save_progress()
+                          print("- Keemart guarded swipe comparison: " + json.dumps(comparison, ensure_ascii=False), flush=True)
                       raise SystemExit(0)
                   if navigation_check and not tab_theme_check:
                       walk_category_inventory(storefront)
