@@ -4766,6 +4766,11 @@ jobs:
                               "verified_alert_count": row.get("verified_alert_count", 0),
                               "reading_seconds": row.get("reading_seconds", 0),
                               "navigation_seconds": row.get("navigation_seconds", 0),
+                              "detail_checks": row.get("detail_checks", 0),
+                              "detail_links": row.get("detail_links", 0),
+                              "detail_seconds": row.get("detail_seconds", 0),
+                              "detail_link_seconds": row.get("detail_link_seconds", 0),
+                              "queue_wait_seconds": (row.get("reader_queue") or {}).get("wait_seconds", 0),
                               "viewports": row.get("viewports", 0),
                               "scroll_settle_seconds": row.get("scroll_settle", {}).get("seconds", 0),
                           }
