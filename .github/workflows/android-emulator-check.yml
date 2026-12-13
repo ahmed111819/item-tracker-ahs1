@@ -822,7 +822,7 @@ jobs:
           KEETA_SEQUENTIAL_RIBBON_CHECK: ${{ inputs.check_mode == 'sequential-ribbon-check' || (github.event_name == 'push' && contains(fromJSON('["Test sequential Keemart ribbon browsing","Verify Keemart mobile accessories tab","Capture the complete Keemart category strip","Run ten Keemart categories with Telegram alerts","Benchmark Keemart product readers","Benchmark queued Keemart readers","Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators","Resume Keemart full scan first half","Resume Keemart first half from poultry"]'), github.event.head_commit.message)) }}
           KEETA_FULL_QUEUE_SCAN: ${{ github.event_name == 'push' && (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) }}
           KEEMART_CHECKPOINT_TOKEN: ${{ github.event_name == 'push' && (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry') && secrets.GITHUB_TOKEN || '' }}
-          KEEMART_RECOVERY_GROUPS: ${{ github.event.head_commit.message == 'Resume remaining Keemart saved categories' && '[["Perfumes"]]' || '[]' }}
+          KEEMART_RECOVERY_GROUPS: ${{ github.event.head_commit.message == 'Resume remaining Keemart saved categories' && '[["Skin & Face Care"]]' || '[]' }}
           KEEMART_RESUME_RUN: ${{ github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '49122130606' || github.event.head_commit.message == 'Continue both Keemart parts past blocked categories' && '48577824437' || github.event.head_commit.message == 'Resume both Keemart scan parts from checkpoint' && '48554902529' || '' }}
           KEEMART_SPEED_VALIDATION: ${{ contains(fromJSON('["Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator"]'), github.event.head_commit.message) }}
           KEEMART_PAIRED_VALIDATION: ${{ github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
@@ -3638,14 +3638,33 @@ jobs:
                                      for i in range(len(before)) if i % 48 // 16 == column) <= 24
                                  for column in range(3))
 
+                  def nearby_offer_viewport(anchor, fresh, category):
+                      current = grid_fingerprint(fresh)
+                      scores = []
+                      for shift in range(-8, 9):
+                          low, high = max(0, -shift), min(72, 72 - shift)
+                          pairs = [(anchor[y * 48 + x], current[(y + shift) * 48 + x])
+                                   for y in range(low, high) for x in range(48)
+                                   if min(anchor[y * 48 + x], current[(y + shift) * 48 + x]) < 220]
+                          if len(pairs) >= 420:
+                              scores.append((sum(abs(a - b) <= 18 for a, b in pairs) / len(pairs), shift))
+                      scores.sort(reverse=True)
+                      if not scores or scores[0][0] < .9:
+                          return False
+                      best, offset = scores[0]
+                      if any(best - score < .02 for score, other in scores[1:] if abs(offset - other) > 2):
+                          return False
+                      return category_for_tab(selected_category_tab(fresh), tolerate_ocr=True) == category
+
                   def inspect_visible_offer(capture, offer, bounds, category):
                       anchor = grid_fingerprint(capture)
                       current = capture_scan_screen(timeout=6)
                       if not same_grid_content(anchor, grid_fingerprint(current)):
-                          return None, False
+                          nearby = nearby_offer_viewport(anchor, current, category)
+                          return None, nearby, current if nearby else None
                       left, top, right, _ = bounds
                       if not try_android_input("tap", str((left + right) // 2), str(top + (right - left) * 42 // 100)):
-                          return None, False
+                          return None, False, None
                       time.sleep(1.6)
                       details = None
                       nodes = []
@@ -3681,10 +3700,15 @@ jobs:
                                       details["same_product_id_twice"] = bool(product_id and second_id == product_id)
                       finally:
                           restored = False
+                          aligned_capture = None
                           for remaining in range(4):
                               fresh = capture_scan_screen(timeout=6)
                               if same_offer_viewport(anchor, grid_fingerprint(fresh)):
                                   restored = True
+                                  break
+                              if nearby_offer_viewport(anchor, fresh, category):
+                                  restored = True
+                                  aligned_capture = fresh
                                   break
                               if remaining == 3:
                                   break
@@ -3702,7 +3726,7 @@ jobs:
                               if remaining == 0 and foreground_is_keeta() is False:
                                   try_android_input("keyevent", "KEYCODE_BACK")
                               time.sleep(.6)
-                      return details, restored
+                      return details, restored, aligned_capture
 
                   def collect_visible_alerts(capture, eligible, card_bounds, *, followup=None, rejections=None):
                       eligible.clear()
@@ -4676,6 +4700,7 @@ jobs:
                                           candidates = sorted((offer for offer in offers if offer not in verified_alerts
                                                                and detail_retries.get(offer, 0) < (1 if detail_pilot else 2)),
                                                               key=lambda item: (-item[3], item))
+                                          aligned_capture = None
                                           for offer in candidates:
                                               if detail_pilot and (completed_detail_checks >= 3 or len(detail_attempted) >= 6):
                                                   break
@@ -4691,7 +4716,7 @@ jobs:
                                                     f"{offer[1]}/{offer[2]} SAR at {offer[3]}%.", flush=True)
                                               detail_started = time.monotonic()
                                               try:
-                                                  details, restored = inspect_visible_offer(capture, offer, native_boxes[offer], category)
+                                                  details, restored, aligned_capture = inspect_visible_offer(capture, offer, native_boxes[offer], category)
                                               except (OSError, subprocess.SubprocessError, ValueError):
                                                   details, restored = None, False
                                               elapsed = time.monotonic() - detail_started
@@ -4729,11 +4754,17 @@ jobs:
                                                   }, ensure_ascii=False), flush=True)
                                               else:
                                                   print(f"- Keemart detail trial could not verify the required product data after {elapsed:.1f}s.", flush=True)
-                                              if not restored:
+                                              if not restored or aligned_capture is not None:
                                                   break
                                           if detail_pilot and (completed_detail_checks >= 3 or len(detail_attempted) >= 6):
                                                   stop_reason = "detail_pilot_complete"
                                                   break
+                                          if aligned_capture is not None:
+                                              pending_capture = aligned_capture
+                                              unchanged = 0
+                                              read_cache.pop("key", None)
+                                              print("- Re-reading the overlapping list viewport after product details.", flush=True)
+                                              continue
                                           if candidates and not restored:
                                               stop_reason = "detail_grid_not_restored"
                                               record_issue(stop_reason, category)
@@ -5131,7 +5162,7 @@ jobs:
                               if set(coverage["planned_categories"]) != assigned:
                                   raise ValueError("Unrecognized category in the continuation assignment")
                               parent = checkpoint.url.split("/scans/", 1)[0]
-                              for source_run, source_part in (("49122130606", 7), ("49142155964", 1)):
+                              for source_run, source_part in (("49122130606", 0), ("49142155964", 0)):
                                   completed, _ = checkpoint.read(f"{parent}/scans/{source_run}/part-{source_part}.json")
                                   for category, row in completed.items():
                                       if category in assigned and category not in checkpoint.completed:
