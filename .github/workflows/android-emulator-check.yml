@@ -3162,11 +3162,18 @@ jobs:
                               value = value.rstrip(".,؛…)")
                               parsed = urlsplit(value)
                               host = (parsed.hostname or "").lower()
-                              if host not in {"mykeeta.com", "keeta.com"} and not host.endswith((".mykeeta.com", ".keeta.com")):
+                              if host not in {"mykeeta.com", "keeta.com", "keeta-global.com"} and not host.endswith((".mykeeta.com", ".keeta.com", ".keeta-global.com")):
                                   continue
                               if parsed.username or parsed.password:
                                   continue
                               ids = parse_qs(parsed.query)
+                              if host == "m.keeta-global.com" and parsed.path == "/marketing/applaunch/index.html":
+                                  embedded = urlsplit(ids.get("inner_url", [""])[0])
+                                  embedded_params = parse_qs(embedded.query)
+                                  if (embedded.scheme == "sailorc" and embedded.hostname == "www.keeta-global.com"
+                                          and embedded.path == "/marketTransfer/osg/machpro"
+                                          and embedded_params.get("mach_bundle_name") == ["mach_pro_osg_sku_detail"]):
+                                      ids = embedded_params
                               for key in ("productId", "product_id", "skuId", "sku_id"):
                                   field = ids.get(key, [])
                                   if len(field) == 1 and re.fullmatch(r"[A-Za-z0-9_-]{5,48}", field[0]):
@@ -3302,6 +3309,8 @@ jobs:
                           labels = visible_labels(snapshot(compressed_only=False, dump_timeout=6))
                           link = official_product_share(labels)
                           if link[0]:
+                              try_android_input("keyevent", "KEYCODE_BACK")
+                              time.sleep(.5)
                               record_issue("verified-product-paste", category)
                               return link
                           bounds = [int(value) for value in re.findall(r"\d+", field.get("bounds", ""))]
@@ -3315,8 +3324,11 @@ jobs:
                               record_issue("verified-product-paste", category)
                               return None, None
                           time.sleep(.8)
+                          link = official_product_share(visible_labels(snapshot(compressed_only=False, dump_timeout=6)))
+                          try_android_input("keyevent", "KEYCODE_BACK")
+                          time.sleep(.5)
                           record_issue("verified-product-paste", category)
-                          return official_product_share(visible_labels(snapshot(compressed_only=False, dump_timeout=6)))
+                          return link
                       finally:
                           for _ in range(4):
                               if foreground_is_keeta() is True:
@@ -3392,6 +3404,9 @@ jobs:
                               details.update(share_link=link or details["share_link"], product_id=details["product_id"] or product_id,
                                              share_control_opened=opened, copy_link_pressed=copied)
                               if product_link_probe and copied and link:
+                                  if detail_copy_icon(capture_scan_screen(timeout=6)):
+                                      try_android_input("keyevent", "KEYCODE_BACK")
+                                      time.sleep(.65)
                                   current_nodes = keeta_ui(compressed_only=True, dump_timeout=6)
                                   if native_product_details(current_nodes, offer):
                                       repeated, second_id, _, _ = inspect_product_share(current_nodes, category)
@@ -4335,6 +4350,7 @@ jobs:
                                                   print("- Keemart detail trial result: " + json.dumps({
                                                       "name": details["name"], "size": details["size"],
                                                       "product_id_exposed": bool(details["product_id"]),
+                                                      "product_id": details["product_id"] if product_link_probe else None,
                                                       "official_link_exposed": bool(details["share_link"]),
                                                       "share_control_opened": details.get("share_control_opened", False),
                                                       "copy_link_pressed": details.get("copy_link_pressed", False),
