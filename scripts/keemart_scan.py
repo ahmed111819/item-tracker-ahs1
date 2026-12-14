@@ -1084,11 +1084,14 @@ def prepare_pilot_language(storefront, sizes):
                 return storefront
         else:
             print(f"- Arabic attempt {attempt}/4: opening Account and Language in Keeta.", flush=True)
-        if try_pilot_arabic_from_home():
-            settle_address_after_language()
-            storefront = open_storefront([], sizes)
-            if storefront_has_arabic_ui(storefront):
-                return storefront
+        try:
+            if try_pilot_arabic_from_home():
+                settle_address_after_language()
+                storefront = open_storefront([], sizes)
+                if storefront_has_arabic_ui(storefront):
+                    return storefront
+        except (OSError, subprocess.SubprocessError):
+            print("- Arabic catalog setup interrupted; retrying.",flush=True)
     return open_storefront([], sizes)
 
 display = subprocess.check_output(["adb", "shell", "wm", "size"], text=True, timeout=8)
@@ -1148,7 +1151,12 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     storefront, arabic_catalog = fresh, True
                     break
             if not arabic_catalog:
-                record_issue("arabic-storefront-fallback")
+                # The home screen may be Arabic while the catalog still loads in English.
+                # Use the real Account > Language route before accepting a fallback.
+                storefront = prepare_pilot_language(storefront, sizes)
+                arabic_catalog = storefront_has_arabic_ui(storefront)
+                if not arabic_catalog:
+                    record_issue("arabic-storefront-fallback")
         elif optimize_grid and not arabic_catalog:
             storefront = prepare_pilot_language(storefront, sizes)
             arabic_catalog = storefront_has_arabic_ui(storefront)
