@@ -2749,6 +2749,35 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     time.sleep(.6)
             return details, restored, aligned_capture
 
+        def best_visible_details(capture, offer, bounds, category):
+            best = None
+            score = 0
+            restored, aligned = False, None
+            for attempt in range(1,4):
+                try:
+                    # Each tap rechecks the original card viewport and both native detail prices.
+                    item, restored, aligned = inspect_visible_offer(capture, offer, bounds, category)
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    item, restored, aligned = None, False, None
+                if item and item.get("name"):
+                    linked = bool(item.get("share_link") and re.fullmatch(r"sku:[0-9]{5,20}",item.get("product_id") or ""))
+                    rank = 1 + 2*int(linked) + int(bool(item.get("photo")))
+                    other = item
+                    if rank>score:
+                        other,best,score = best,item,rank
+                    if other and other["name"] == best["name"] and not best.get("photo") and other.get("photo") and (
+                            not other.get("product_id") or best.get("product_id")==other["product_id"]):
+                        best = dict(best,photo=other["photo"])
+                        score += 1
+                    if score==4:
+                        break
+                if not direct_scan:
+                    break
+                print("- Detail attempt",attempt,"of 3 incomplete",category,flush=True)
+                if attempt<3:
+                    time.sleep(.6)
+            return best, restored, aligned
+
         def collect_visible_alerts(capture, eligible, card_bounds, *, followup=None, rejections=None):
             eligible.clear()
             card_bounds.clear()
@@ -4022,7 +4051,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                           f"{offer[1]}/{offer[2]} SAR at {offer[3]}%.", flush=True)
                                     detail_started = time.monotonic()
                                     try:
-                                        details, restored, aligned_capture = inspect_visible_offer(capture, offer, native_boxes[offer], category)
+                                        details, restored, aligned_capture = best_visible_details(capture, offer, native_boxes[offer], category)
                                     except (OSError, subprocess.SubprocessError, ValueError):
                                         details, restored = None, False
                                     elapsed = time.monotonic() - detail_started
@@ -4033,12 +4062,11 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                     if names_probe:
                                         print("- Complete alert",category,linked, bool(details and details.get("photo")),flush=True)
                                     if direct_scan and (not linked or not details.get("photo")):
-                                        # Only the local preflight claim exists here. No Telegram reservation was made.
-                                        if restored and detail_retries[offer]<2:
-                                            queued_cards.discard(offer)
-                                            direct_seen[:] = [row for row in direct_seen if tuple(row["item"])!=offer]
-                                            aligned_capture = aligned_capture or capture_scan_screen(timeout=6)
-                                        print("- Withheld incomplete alert",category,flush=True)
+                                        if details:
+                                            verified_alert_details[offer] = details if linked else dict(details,share_link=None,product_id=None)
+                                        verified_alerts.add(offer)
+                                        publish_verified_alerts()
+                                        print("- Sending best available verified data",category,flush=True)
                                     elif details and offer in verified_alert_photos and (linked or not sku_alert_scan):
                                         completed_detail_checks += 1
                                         verified_alert_details[offer] = details
