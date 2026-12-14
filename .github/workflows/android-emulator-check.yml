@@ -260,7 +260,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Validate split Keemart skincare coverage and links' && '[0,1]' || github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || github.event.head_commit.message == 'Validate split Keemart skincare coverage and links') && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
+        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Validate split Keemart skincare coverage and links' && '[0]' || github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || github.event.head_commit.message == 'Validate split Keemart skincare coverage and links') && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
     steps:
       - name: Restore shared encrypted installer
         if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
@@ -6614,7 +6614,7 @@ jobs:
                           if catalog_clip("query", term) != "ready":
                               return False
                           time.sleep(1)
-                      record_issue("before-search", "brand")
+                      record_issue("before-search", term)
                       row = None
                       for _ in range(4):
                           row = storefront_search_row(capture_scan_screen(timeout=6))
@@ -6644,7 +6644,7 @@ jobs:
                       try_android_input("keyevent", "KEYCODE_ENTER")
                       time.sleep(3)
                       result = capture_scan_screen(timeout=6)
-                      record_issue("search-result", "brand", result)
+                      record_issue("search-result", term, result)
                       print("- Search results displayed after", round(time.monotonic()-start, 1), flush=True)
                       time.sleep(2)
                       return capture_scan_screen(timeout=6)
@@ -6676,7 +6676,7 @@ jobs:
                           print("- Search candidate", x, y, bool(box), flush=True)
                           try_android_input("tap", str(x), str(y))
                           time.sleep(2.5)
-                          record_issue("candidate-details-" + str(attempt), "brand")
+                          record_issue("candidate-details-" + str(attempt), term)
                           for _ in range(3):
                               current = keeta_ui(compressed_only=True, dump_timeout=7)
                               verified = native_product_details(current, expected) if detail_visible(current) else None
@@ -6698,7 +6698,7 @@ jobs:
                           url, sku, opened, copied = inspect_product_share(current, "brand")
                           print("- Fresh share proof " + json.dumps([trial, sku, bool(url), opened, copied,
                                 round(time.monotonic() - began, 1)]), flush=True)
-                          record_issue("after-copy-" + str(trial), "brand")
+                          record_issue("after-copy-" + str(trial), term)
                           if not (url and sku and copied):
                               break
                           ids.append(sku)
@@ -6727,20 +6727,30 @@ jobs:
                       queue_api = CatalogWork(ScanCheckpoint(ribbon_part), ribbon_part)
                       entries = {identity(item[0],item[1],item[2],""): [term,item] for term,item in targets}
                       queue_api.enqueue(entries)
-                      claimed = queue_api.claim("offers")
-                      if claimed is None:
-                          print("- No unresolved pilot offer.", flush=True)
-                          raise SystemExit(0)
-                      key, work = claimed
-                      term, expected = work["item"]
-                      if key not in entries or [term,tuple(expected)] != entries[key]:
-                          raise SystemExit(64)
-                      result = verify_search_item(term, tuple(expected))
-                      state = queue_api.settle("offers",key,work["attempts"],result)
-                      print("- Offer verification state",state, flush=True)
-                      if state == "ready":
-                          raise SystemExit(75)
-                      raise SystemExit(0 if state == "done" else 64)
+                      processed = 0
+                      while True:
+                          claimed = queue_api.claim("offers")
+                          if not claimed:
+                              tasks, _ = queue_api.read("offers")
+                              failed = [task for task in tasks.values() if task["state"] == "fallback"]
+                              print("- Offer queue completed by this worker", processed, flush=True)
+                              raise SystemExit(64 if failed else 0)
+                          key, work = claimed
+                          term, expected = work["item"]
+                          if key not in entries or [term,tuple(expected)] != entries[key]:
+                              raise SystemExit(64)
+                          result = None
+                          try:
+                              if processed:
+                                  recover_storefront(sizes)
+                              result = verify_search_item(term, tuple(expected))
+                          except (OSError, subprocess.SubprocessError):
+                              record_issue("search-worker-interrupted", str(processed))
+                          state = queue_api.settle("offers",key,work["attempts"],result)
+                          processed += 1
+                          print("- Offer verification state",state, flush=True)
+                          if state is None:
+                              raise SystemExit(64)
 
                   if sequential_ribbon_check:
                       phases = (False, True) if ribbon_part == 0 else (True, False)
