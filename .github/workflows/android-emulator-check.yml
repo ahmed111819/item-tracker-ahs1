@@ -260,7 +260,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Validate split Keemart skincare coverage and links' && '[0]' || github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || github.event.head_commit.message == 'Validate split Keemart skincare coverage and links') && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
+        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Validate split Keemart skincare coverage and links' && '[0,1,2,3]' || github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || github.event.head_commit.message == 'Validate split Keemart skincare coverage and links') && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
     steps:
       - name: Restore shared encrypted installer
         if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
@@ -4497,7 +4497,10 @@ jobs:
                       coverage["queue_reader_benchmark"] = benchmark
                       save_progress()
 
-                  skin_section_labels = [("لوشنات وكريمات", "لوشنات و كريمات", "lotions & creams", "lotions and creams")]
+                  skin_section_labels = [
+                      ("لوشنات وكريمات", "لوشنات و كريمات", "lotions & creams", "lotions and creams"),
+                      ("أقنعة", "اقنعة", "masks"),
+                  ]
 
                   def visible_skin_sections(capture):
                       import csv
@@ -4584,32 +4587,6 @@ jobs:
                               matches[slot] = (slot, x, sh * 149 // 640, active)
                       return list(matches.values())
 
-                  def open_skin_section(slot):
-                      if slot is None:
-                          return True
-                      for attempt in range(12):
-                          screen = capture_scan_screen(timeout=6)
-                          tabs = visible_skin_sections(screen)
-                          target = next((tab for tab in tabs if tab[0] == slot), None)
-                          if target:
-                              if target[3]:
-                                  return True
-                              if try_android_input("tap", str(target[1]), str(target[2])):
-                                  time.sleep(1.2)
-                                  screen = capture_scan_screen(timeout=6)
-                                  if any(tab[0] == slot and tab[3] for tab in visible_skin_sections(screen)):
-                                      return True
-                          else:
-                              # Sweep toward hidden chips, then reverse once.
-                              forward = attempt < 6
-                              left, right = width * 17 // 100, width * 83 // 100
-                              x0, x1 = (left, right) if forward == arabic_catalog else (right, left)
-                              y = height * 149 // 640
-                              if not try_android_input("swipe", str(x0), str(y), str(x1), str(y), "420"):
-                                  break
-                              time.sleep(.5)
-                      return False
-
                   def position_anchor(capture):
                       from base64 import b64encode
                       from zlib import compress
@@ -4647,11 +4624,11 @@ jobs:
                   def scan_product_grid(category, category_started, *, entered_from_strip, retry=False, grid_deadline, position_checkpoint=None):
                       global ocr_card_count, skipped_badges
                       grid_started = time.monotonic()
-                      if skin_pilot and category == "Skin & Face Care" and ribbon_part in (2, 3) and not open_skin_section(0):
-                          record_issue("skin-middle-chip-not-verified", category)
-                          raise SystemExit("Could not verify the lotions and creams section before scanning.")
+                      split_skin = skin_pilot and category == "Skin & Face Care"
+                      from_middle = split_skin and ribbon_part in (2, 3)
+                      seeking_middle = from_middle
+                      stop_at_middle = split_skin and ribbon_part in (0, 1)
                       section_probe = {}
-                      stop_at_middle = skin_pilot and category == "Skin & Face Care" and ribbon_part in (0, 1)
                       category_cards = set()
                       previous_frame = None
                       previous_expansion = None
@@ -4702,7 +4679,7 @@ jobs:
                       benchmark_samples = []
                       guarded_swipes = 0
                       guarded_backfills = 0
-                      remember_position = position_checkpoint is not None and coverage_only
+                      remember_position = position_checkpoint is not None and coverage_only and not from_middle
                       position_key = category
                       trace = []
                       rows_by_page = {}
@@ -4882,7 +4859,18 @@ jobs:
                                           stop_reason = "keeta_ui_unavailable"
                                           record_issue("keeta-ui-unavailable", category, capture)
                                           break
-                              if full_queue_scan:
+                              active_section = None
+                              if seeking_middle or stop_at_middle:
+                                  with Image.open(io.BytesIO(capture)) as ribbon_shot:
+                                      band = ribbon_shot.crop((0, height * 129 // 640, width, height * 166 // 640))
+                                      band = band.convert("RGB").resize((64, 12)).tobytes()
+                                  if band not in section_probe:
+                                      section_probe[band] = next((tab[0] for tab in visible_skin_sections(capture) if tab[3]), None)
+                                  active_section = section_probe[band]
+                                  if seeking_middle and active_section == 0:
+                                      seeking_middle = False
+                                      print("- Reached the lotions and creams section by vertical scrolling.", flush=True)
+                              if full_queue_scan and not seeking_middle:
                                   while queue and queue[0][0].done():
                                       collect_queued_frame()
                                   duplicate = read_cache["hits"] > cache_hits
@@ -4992,7 +4980,7 @@ jobs:
                                               stop_reason = "detail_grid_not_restored"
                                               record_issue(stop_reason, category)
                                               break
-                              elif full_alerts and high_discount_hint:
+                              elif not full_queue_scan and full_alerts and high_discount_hint:
                                   high_discount_views += 1
                                   native_boxes = {}
                                   observed, eligible, skipped = verify_cards(keeta_ui(compressed_only=True, dump_timeout=6),
@@ -5071,18 +5059,12 @@ jobs:
                                           unchanged = 0
                                       time.sleep(4)
                                       continue
-                              if stop_at_middle:
-                                  with Image.open(io.BytesIO(capture)) as shot:
-                                      band = shot.crop((0, height * 129 // 640, width, height * 166 // 640))
-                                      band = band.convert("RGB").resize((64, 12)).tobytes()
-                                  if band not in section_probe:
-                                      section_probe[band] = any(tab[0] == 0 and tab[3] for tab in visible_skin_sections(capture))
-                                  if section_probe[band]:
-                                      stop_reason = "skin_middle_boundary"
-                                      record_issue("skin-middle-boundary", category, capture)
-                                      break
+                              if stop_at_middle and active_section == 1:
+                                  stop_reason = "skin_middle_boundary"
+                                  record_issue("skin-middle-boundary", category, capture)
+                                  break
                               if unchanged >= 2:
-                                  stop_reason = "no_screen_movement"
+                                  stop_reason = "skin_middle_not_seen" if seeking_middle else "no_screen_movement"
                                   print(f"- Grid {category}: no screen movement after two scrolls.", flush=True)
                                   break
                               reading_expansion = rows_before_first_more is not None and more_result_pages < 4
