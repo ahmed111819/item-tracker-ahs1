@@ -3383,10 +3383,10 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
         def scan_product_grid(category, category_started, *, entered_from_strip, retry=False, grid_deadline, position_checkpoint=None):
             global ocr_card_count, skipped_badges
             grid_started = time.monotonic()
-            split_skin = False
-            from_middle = split_skin and ribbon_part in (2, 3)
+            split_skin = bool(coverage_only and demo and category == "Skin & Face Care")
+            from_middle = split_skin and position_checkpoint.current_job[0].endswith("#tail")
             seeking_middle = from_middle
-            stop_at_middle = split_skin and ribbon_part in (0, 1)
+            stop_at_middle = split_skin and not from_middle
             section_probe = {}
             category_cards = set()
             previous_frame = None
@@ -3439,6 +3439,21 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             guarded_swipes = 0
             guarded_backfills = 0
             remember_position = position_checkpoint is not None and coverage_only and not from_middle
+            def ribbon_signature(png):
+                with Image.open(io.BytesIO(png)) as shot:
+                    w,h = shot.size
+                    return shot.crop((0,h*88//640,w,h*125//640)).convert("L").resize((180,20)).tobytes()
+
+            def matches_ribbon(png):
+                if not original_ribbon:
+                    return True
+                current = ribbon_signature(png)
+                return sum(abs(a-b)>24 for a,b in zip(current,original_ribbon)) < len(current)*.05
+
+            original_ribbon = ribbon_signature(capture_scan_screen(timeout=6)) if coverage_only else None
+            after_tap = False
+            blocked_buttons = set()
+            boundary_seen = False
             position_key = category
             trace = []
             rows_by_page = {}
@@ -3492,7 +3507,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 while cursor < len(previous_trace) and attempts < len(previous_trace) * 2:
                     fresh = capture_scan_screen(timeout=6)
                     pending_capture = fresh
-                    if address_button_tile(fresh) is not None or has_keemart_header(fresh):
+                    if address_button_tile(fresh) is not None or has_keemart_header(fresh) or not matches_ribbon(fresh):
                         break
                     high = min(cursor + 6, len(previous_trace))
                     tap_at = next((i for i in range(cursor, high) if previous_trace[i][1][0] == "tap"), None)
@@ -3640,6 +3655,24 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                             continue
                     else:
                         grid_address_taps.clear()
+                    if coverage_only and not matches_ribbon(capture):
+                        time.sleep(.65)
+                        fresh = capture_scan_screen(timeout=6)
+                        if matches_ribbon(fresh):
+                            pending_capture = fresh
+                            continue
+                        record_issue("changed-ribbon", category, fresh)
+                        if after_tap:
+                            after_tap = False
+                            blocked_buttons.add(previous_expansion)
+                            try_android_input("keyevent","KEYCODE_BACK")
+                            time.sleep(1)
+                            pending_capture = capture_scan_screen(timeout=6)
+                            if matches_ribbon(pending_capture):
+                                continue
+                        stop_reason = "active_category_changed"
+                        break
+                    after_tap = False
                     if full_queue_scan and has_keemart_header(capture):
                         stop_reason = "returned_to_storefront"
                         record_issue("grid-returned-to-storefront", category, capture)
@@ -3674,6 +3707,9 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         if band not in section_probe:
                             section_probe[band] = next((tab[0] for tab in visible_skin_sections(capture) if tab[3]), None)
                         active_section = section_probe[band]
+                        if active_section == 0 and not boundary_seen:
+                            boundary_seen = True
+                            record_issue("skin-overlap",category,capture)
                         if seeking_middle and active_section == 0:
                             seeking_middle = False
                             print("- Reached the lotions and creams section by vertical scrolling.", flush=True)
@@ -3848,10 +3884,19 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                 more_buttons = [(width // 2, height * 606 // 640)]
                                 footer_tapped = True
                                 print("- Located the flower More footer below the delivery banner.", flush=True)
-                    if more_buttons and frame != previous_expansion:
+                    if coverage_only and more_buttons:
+                        # A More control is centered below all columns, never between two cards.
+                        valid = [(x,y) for x,y in more_buttons if abs(x-width//2) <= width*.105]
+                        if not valid:
+                            record_issue("off-center-more", category, capture)
+                        more_buttons = valid
+                    if more_buttons and frame != previous_expansion and frame not in blocked_buttons:
                         x, y = more_buttons[0]
                         previous_expansion = frame
                         if try_android_input("tap", str(x), str(y)):
+                            after_tap = True
+                            if coverage_only:
+                                record_issue("selected-more",category,capture)
                             expansions += 1
                             prior_capture = capture
                             pre_expansion = rows
@@ -3866,7 +3911,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                 unchanged = 0
                             time.sleep(4)
                             continue
-                    if stop_at_middle and active_section == 1:
+                    if stop_at_middle and boundary_seen and active_section == 1:
                         stop_reason = "skin_middle_boundary"
                         record_issue("skin-middle-boundary", category, capture)
                         break
@@ -4180,6 +4225,10 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     req = self.request(self.position_url(category) + "?ref=" + self.branch, headers=self.headers)
                     with self.urlopen(req, timeout=8) as response:
                         item = json.load(response)
+                    if not item.get("content") and item.get("sha"):
+                        blob = self.url.split("/contents/")[0] + "/git/blobs/" + item["sha"]
+                        with self.urlopen(self.request(blob,headers=self.headers),timeout=15) as response:
+                            item = json.load(response)
                     state = json.loads(self.b64decode(item["content"]))
                     if state.get("version") == 2 and state.get("category") == category:
                         return state["steps"], item["sha"]
@@ -4289,7 +4338,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     all_names = coverage["planned_categories"]
                     if len(set(all_names)) != 79:
                         raise SystemExit(64)
-                    plan = ["Skin & Face Care"] if demo else balanced_ribbon_parts(all_names,0)
+                    plan = ["Skin & Face Care#head","Skin & Face Care#tail"] if demo else balanced_ribbon_parts(all_names,0)
                     def initialize(groups):
                         if groups:
                             return None
@@ -4301,13 +4350,20 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         groups,_ = queue_api.read("categories")
                         if all(task["state"]=="done" for task in groups.values()):
                             raise SystemExit(0)
-                        time.sleep(25)
+                        while time.monotonic() < deadline:
+                            time.sleep(90)
+                            groups,_ = queue_api.read("categories")
+                            if all(task["state"]=="done" for task in groups.values()):
+                                raise SystemExit(0)
+                            if any(task["state"]!="done" and task.get("until",0) <= time.time() for task in groups.values()):
+                                break
                         return
                     selected, lease = job
                     if selected not in plan:
                         raise SystemExit(64)
-                    coverage["planned_categories"] = [selected]
                     checkpoint.current_job = (selected,lease["attempts"])
+                    selected = selected.split("#")[0]
+                    coverage["planned_categories"] = [selected]
                     checkpoint.renew_at = time.monotonic()+95
                     print("- Assigned category",selected,"attempt",lease["attempts"],flush=True)
                 elif recovery_groups:
@@ -4358,7 +4414,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             passed = []
             if checkpoint:
                 for name in coverage["planned_categories"]:
-                    row = checkpoint.completed.get(name)
+                    row = None if skin_pilot else checkpoint.completed.get(name)
                     if isinstance(row, dict) and row.get("status") in ("no_screen_movement", "skin_middle_boundary"):
                         passed.append(name)
                         coverage["categories"][name] = dict(row, restored_from_checkpoint=True)
@@ -5050,7 +5106,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             if full_queue_scan:
                 coverage["checkpoint_saved"] = checkpoint.flush()
                 if skin_pilot:
-                    summary = checkpoint.completed.get(selected)
+                    summary = checkpoint.completed.get(selected) if selected in passed else None
                     if summary and not summary.get("products_visible"):
                         summary = None
                     state = queue_api.settle("categories", *checkpoint.current_job, result=summary)
@@ -5392,6 +5448,37 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
         if skin_pilot:
             from scripts.keemart_work import CatalogWork, identity, locate_price_pair, storefront_search_row
 
+        def stable_search_home():
+            controls = set()
+            back = 0
+            for step in range(13):
+                png = capture_scan_screen(timeout=6)
+                if storefront_search_row(png):
+                    time.sleep(1.5)
+                    if storefront_search_row(capture_scan_screen(timeout=6)):
+                        return True
+                    continue
+                if address_button_tile(png):
+                    visible, tapped = confirm_address_prompt([],controls,capture=png)
+                    if visible:
+                        time.sleep(2)
+                        continue
+                if foreground_is_keeta() and back < 3 and step < 4:
+                    try_android_input("keyevent","KEYCODE_BACK")
+                    back += 1
+                elif step in (0,4,9):
+                    subprocess.run(["adb","shell","am","start","-a","android.intent.action.VIEW",
+                                    "-c","android.intent.category.BROWSABLE","-d",link],timeout=8,capture_output=True)
+                    time.sleep(3)
+                elif step in (2,5,7,10,12):
+                    nodes = keeta_ui(compressed_only=True,dump_timeout=5)
+                    if address_selector_is_visible(nodes):
+                        complete_keeta_address(nodes, controls)
+                    elif product_is_visible(nodes):
+                        try_android_input("keyevent","KEYCODE_BACK")
+                time.sleep(1.3)
+            return False
+
         def search_trial(term):
             start = time.monotonic()
             if not term.isascii():
@@ -5427,7 +5514,17 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             record_issue("search-suggestions", "brand")
             try_android_input("keyevent", "KEYCODE_ENTER")
             time.sleep(3)
-            result = capture_scan_screen(timeout=6)
+            for _ in range(6):
+                result = capture_scan_screen(timeout=6)
+                if address_button_tile(result) or foreground_is_keeta() is False:
+                    raise InterruptedError("Storefront interrupted")
+                with Image.open(io.BytesIO(result)) as shot:
+                    small = shot.convert("L").resize((36,64)).crop((1,13,35,53))
+                    if sum(20 < p < 215 for p in small.tobytes()) > 40:
+                        break
+                time.sleep(1.2)
+            else:
+                raise InterruptedError("Search results unavailable")
             record_issue("search-result", term, result)
             print("- Search results displayed after", round(time.monotonic()-start, 1), flush=True)
             time.sleep(2)
@@ -5435,8 +5532,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
 
         def verify_search_item(term, expected):
             result = search_trial(term)
-            if not result:
-                return None
+            if not result or address_button_tile(result) or foreground_is_keeta() is False:
+                raise InterruptedError("Search not ready")
             nodes = keeta_ui(compressed_only=False, dump_timeout=7)
             def detail_visible(items):
                 return any(re.search(r"أضف إلى السلة|إضافة إلى السلة|add to cart|add to basket", caption(n), re.I)
@@ -5472,7 +5569,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 nodes = keeta_ui(compressed_only=False, dump_timeout=7)
                 if not search_card(nodes,expected):
                     break
-            if not verified or any(first_order_pattern.search(value) for value in visible_labels(current)):
+            if not verified or any(first_order_pattern.search(value) for value in visible_labels(current)
+                                   if len(value)<120 and re.search("خصم|عرض|discount|offer",value,re.I)):
                 print("- Detail did not verify title and price pair or showed a first order condition.", flush=True)
                 return None
             print("- Matched detail", verified["name"], verified["size"], expected[1:3], flush=True)
@@ -5556,7 +5654,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
         def process_offers():
             processed = 0
             while time.monotonic() < deadline:
-                claimed = queue_api.claim("offers")
+                claimed = queue_api.claim("offers",seconds=540)
                 if not claimed:
                     groups, _ = queue_api.read("categories")
                     if groups and all(group["state"] == "done" for group in groups.values()):
@@ -5566,7 +5664,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                             if demo and not any(task["state"]=="done" for task in tasks.values()):
                                 raise SystemExit(64)
                             return
-                    time.sleep(15)
+                    time.sleep(35)
                     continue
                 key, work = claimed
                 expected = tuple(work["item"])
@@ -5582,19 +5680,19 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 result = None
                 started = time.monotonic()
                 try:
-                    if not storefront_search_row(capture_scan_screen(timeout=6)):
-                        for _ in range(3):
-                            if foreground_is_keeta() is not True:
-                                break
-                            try_android_input("keyevent","KEYCODE_BACK")
-                            time.sleep(.8)
-                            if storefront_search_row(capture_scan_screen(timeout=6)):
-                                break
-                        if not storefront_search_row(capture_scan_screen(timeout=6)):
-                            open_storefront([],sizes)
-                    if term:
-                        result = verify_search_item(term,expected)
-                except (OSError,subprocess.SubprocessError):
+                    for recovery in range(3):
+                        if recovery:
+                            print("- Recovering interrupted search", recovery, flush=True)
+                        if not stable_search_home():
+                            continue
+                        try:
+                            if term:
+                                result = verify_search_item(term,expected)
+                            break
+                        except InterruptedError:
+                            record_issue("search-interrupted-"+str(recovery),key[:8])
+                except (OSError,subprocess.SubprocessError) as error:
+                    print("- Lookup interrupted", type(error).__name__, flush=True)
                     record_issue("lookup-failed",key[:10])
                 processed += 1
                 report = {k:result[k] for k in ("name","size","product_id")} if result else None
@@ -5611,21 +5709,6 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             demo = os.environ["KEEMART_QUEUE_MODE"] == "pilot"
             queue_api = CatalogWork(ScanCheckpoint(ribbon_part),ribbon_part)
             queued_cards = set()
-            if os.environ["KEEMART_QUEUE_MODE"] == "replay":
-                source = CatalogWork(ScanCheckpoint(ribbon_part),ribbon_part)
-                source.root = source.root.rsplit("/",1)[0] + "/49240949454"
-                historical, _ = source.read("offers")
-                batch = {}
-                for key in ["4af4d10a7247f43e2cb05daf659b0aace9a582265fedda1abe2106e7e29b3a8d","85100f321d66229c5dfb1da6bef16cff5816564552d3fd9ce11eff6d98ca6620","5188f2893b1e1f8beb22e2a2f7d801231e5dc0b8bc5f833d5f5136c3b58fc59f","7937dca17758b167ea83524480a2212fb348c49b2453833daec6468c01cb69bb","ea1326f1875a1d89b32ce7f437dd7d7e6dd5eadf5ea80667570c070eeb693413"]:
-                    card, _ = source.read("cards/" + key)
-                    item = historical[key]["item"]
-                    if key != identity(*item[:3], card["visual"] or ""):
-                        raise SystemExit(64)
-                    queue_api.update("cards/" + key, lambda data: data.update(card) or True if not data else None)
-                    batch[key] = {"item":item,"visual":card["visual"],"colors":card["colors"]}
-                queue_api.enqueue(batch)
-                queue_api.update("categories",lambda data: data.update({"Skin & Face Care":{"state":"done"}}) or True)
-                demo = True
             if not coverage_only:
                 process_offers()
                 raise SystemExit(0)
