@@ -1258,7 +1258,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     x0, y0, x1, y1 = card_bounds[item]
                     y1 = min(y1, h * 541 // 640)
                     if not (0 <= x0 < x1 <= w and h * 145 // 640 <= y0 < y1
-                            and w * .16 <= x1 - x0 <= w * .43 and h * .10 <= y1 - y0 <= h * .43):
+                            and w * .16 <= x1 - x0 <= w * .505 and h * .10 <= y1 - y0 <= h * .45):
                         continue
                     try:
                         card = source.crop((x0, y0, x1, y1)).convert("RGB")
@@ -1724,9 +1724,19 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     skipped_badges += 1
             return category_seen, page_candidates, skipped_badges
 
-        def colored_discount_badges(image, column):
+        def grid_columns(screen):
+            # The aisle can switch layouts on the same tab. Measure white vertical gutters.
+            w,h = screen.size
+            px = screen.load()
+            def ink(x):
+                return sum(min(px[x,y][:3]) < 252 for y in range(h*185//640,h*530//640,max(1,h//320)))
+            mid = ink(w//2)
+            thirds = (ink(w//3)+ink(w*2//3))/2
+            return 2 if mid+12 < thirds and mid < .58*thirds else 3
+
+        def colored_discount_badges(image, column, columns=3):
             width, height = image.size
-            left, right = column * width // 3, (column + 1) * width // 3
+            left, right = column * width // columns, (column + 1) * width // columns
             span = right - left
             pixels = image.load()
             blocks = []
@@ -1770,8 +1780,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
         def isolated_title(image, left, right, badge_top, stop):
             from PIL import ImageOps
             span = right-left
-            top = badge_top+round(span*1.135)
-            bottom = min(stop,badge_top+round(span*1.91),image.height*541//640)
+            top = badge_top+round(span*(1.075 if span>image.width*.4 else 1.135))
+            bottom = min(stop,badge_top+round(span*(1.39 if span>image.width*.4 else 1.91)),image.height*541//640)
             if bottom-top < span*.09:
                 return []
             mask = title_mask(image.crop((left+span//55,top,right-span//55,bottom)))
@@ -1938,6 +1948,9 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
         def full_card_bottom(screen, left, right, badge_top, next_badge):
             span = right - left
             footer = screen.height * 541 // 640
+            if span > screen.width*.4:
+                stop = min(next_badge-2,badge_top+round(span*1.47),footer)
+                return stop if stop >= badge_top+round(span*1.32) else None
             expected = badge_top + span * 220 // 100
             stop = min(next_badge - 2, expected)
             # A pale thumbnail immediately below the text marks the next card.
@@ -2064,12 +2077,14 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     pass
                 return None
 
+            with Image.open(io.BytesIO(capture)) as shot:
+                columns = grid_columns(card_analysis_image(shot.convert("RGB")))
             def inspect_column(column):
                 with Image.open(io.BytesIO(capture)) as original:
                     source_width, source_height = original.size
                     native_screen = original.convert("RGB")
                     screen = card_analysis_image(native_screen)
-                (left, right), badges = colored_discount_badges(screen, column)
+                (left, right), badges = colored_discount_badges(screen, column, columns)
                 span = right - left
                 checked = {}
                 rejected = Counter()
@@ -2201,7 +2216,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             try:
                 checked = {}
                 with ThreadPoolExecutor(max_workers=3) as workers:
-                    for column_offers, reasons in workers.map(inspect_column, range(3)):
+                    for column_offers, reasons in workers.map(inspect_column, range(columns)):
                         checked.update(column_offers)
                         if rejections is not None:
                             for reason, count in reasons.items():
@@ -2745,9 +2760,10 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 # Preserve native glyphs instead of downsampling and enlarging the same text.
                 image = source if source.size == (960,1920) else card_analysis_image(source)
                 w, h = image.size
-                tiles = [image.crop((i * w // 3, h * 230 // 640,
-                                     (i + 1) * w // 3, h * 560 // 640))
-                         for i in range(3)]
+                count = grid_columns(image.convert("RGB"))
+                tiles = [image.crop((i * w // count, h * 230 // 640,
+                                     (i + 1) * w // count, h * 560 // 640))
+                         for i in range(count)]
             with ThreadPoolExecutor(max_workers=3) as columns:
                 return set().union(*columns.map(read_grid_price_column, tiles))
 
@@ -3086,8 +3102,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 screen = card_analysis_image(source.convert("RGB"))
             # A badge entering this band can cross from partly obscured to too high in one long swipe.
             return any(screen.height * 300 // 640 <= top <= screen.height * 410 // 640
-                       for column in range(3)
-                       for _, top, _, _ in colored_discount_badges(screen, column)[1])
+                       for count in [grid_columns(screen)] for column in range(count)
+                       for _, top, _, _ in colored_discount_badges(screen, column,count)[1])
 
         def verified_scroll_overlap(before, after):
             if not after:
@@ -3722,7 +3738,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
 
             if optimize_grid:
                 from itertools import count
-                pages = range(24) if names_probe else count()
+                pages = range(36 if category=="Vegetables" else 24) if names_probe else count()
             else:
                 pages = range(4 if speed_check else 70 if full_scan else 28)
             from collections import deque
@@ -3891,7 +3907,12 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                             if sku_alert_scan and (direct_scan or not coverage_only) and not inspect_frame:
                                 with Image.open(io.BytesIO(capture)) as source:
                                     badge_screen = card_analysis_image(source.convert("RGB"))
-                                inspect_frame = any(colored_discount_badges(badge_screen, column)[1] for column in range(3))
+                                cols = grid_columns(badge_screen)
+                                inspect_frame = any(colored_discount_badges(badge_screen, column,cols)[1] for column in range(cols))
+                                if names_probe:
+                                    print("- Layout",category,page,cols,inspect_frame,flush=True)
+                                    if category=="Vegetables":
+                                        record_issue("layout-"+str(page),category,capture)
                             if inspect_frame:
                                 while queue:
                                     collect_queued_frame(measure_wait=True)
@@ -3946,13 +3967,10 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                     detail_link_seconds += details.get("link_seconds", 0) if details else 0
                                     linked = bool(details and details["share_link"] and re.fullmatch(r"sku:[0-9]{5,20}", details["product_id"] or ""))
                                     detail_links += int(linked)
-                                    if direct_scan and not linked:
-                                        # Keep any confirmed title even when Android could not copy the link.
-                                        if details:
-                                            verified_alert_details[offer] = dict(details, share_link=None, product_id=None)
-                                        verified_alerts.add(offer)
-                                        publish_verified_alerts()
-                                        print("- No link, photo source:", "detail" if details and details.get("photo") else "card",flush=True)
+                                    if names_probe:
+                                        print("- Complete alert",category,linked, bool(details and details.get("photo")),flush=True)
+                                    if direct_scan and (not linked or not details.get("photo")):
+                                        print("- Withheld incomplete alert",category,flush=True)
                                     elif details and offer in verified_alert_photos and (linked or not sku_alert_scan):
                                         completed_detail_checks += 1
                                         verified_alert_details[offer] = details
@@ -4172,6 +4190,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 queue_metrics["final_drain_seconds"] = round(time.monotonic() - drain_started, 3)
             save_position(force=True)
             if names_probe:
+                print("- Probe rejects",category,alert_rejections,flush=True)
                 print("- Title check finished",category, len(detail_attempted), "attempts",detail_links,"links",flush=True)
                 raise SystemExit(0)
             if skin_pilot:
@@ -4521,7 +4540,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     all_names = coverage["planned_categories"]
                     if len(set(all_names)) != 79:
                         raise SystemExit(64)
-                    plan = ["Fruits & Flowers","Vegetables"] if names_probe else ["Skin & Face Care#head","Skin & Face Care#tail"] if demo else balanced_ribbon_parts(all_names,0)
+                    plan = ["Vegetables","Cheese & Butter","Perfumes","Biscuits & Cookies"] if names_probe else ["Skin & Face Care#head","Skin & Face Care#tail"] if demo else balanced_ribbon_parts(all_names,0)
                     def initialize(groups):
                         if groups:
                             return None
