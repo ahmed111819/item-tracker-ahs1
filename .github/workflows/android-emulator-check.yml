@@ -6649,7 +6649,7 @@ jobs:
                   if skin_pilot:
                       targets = [
                           ("Cetaphil", ("سيتافيل كريم ترطيب للبشرة الجافة إلى شديدة الجفاف 453 جرام", "89.05", "197.80", 54, False)),
-                          ("افالون الفا بلس", ("افالون فارما كريم ألفا بلس لتفتيح البشرة 50جرام", "68.20", "220.00", 69, False)),
+                          ("Avalon%sAlpha%sPlus", ("افالون فارما كريم ألفا بلس لتفتيح البشرة 50جرام", "68.20", "220.00", 69, False)),
                       ]
                       term, expected = targets[ribbon_part]
                       result = search_trial(term)
@@ -6691,22 +6691,40 @@ jobs:
                               print("- Search price locations", matches, flush=True)
                               return matches
                       nodes = keeta_ui(compressed_only=False, dump_timeout=7)
-                      box = search_card(nodes, expected)
-                      if box:
-                          left, top, right, bottom = box
-                          x, y = (left + right) // 2, top + (bottom-top)//4
-                          print("- Search result matched the title and both prices on the same card.", flush=True)
-                      else:
-                          columns = locate_price_pair(result, expected)
-                          if len(columns) != 1:
-                              record_issue("ambiguous-result", "brand", result)
+                      def detail_visible(items):
+                          return any(re.search(r"أضف إلى السلة|إضافة إلى السلة|add to cart|add to basket", caption(n), re.I)
+                                     for n in items)
+                      verified = None
+                      for attempt in range(2):
+                          box = search_card(nodes, expected)
+                          frame = capture_scan_screen(timeout=6)
+                          points = locate_price_pair(frame, expected)
+                          if len(points) == 1:
+                              x,y = points[0]
+                              if box and not box[0] <= x <= box[2]:
+                                  record_issue("column-conflict","brand",frame)
+                                  raise SystemExit(64)
+                          elif box:
+                              left, top, right, bottom = box
+                              x, y = (left + right) // 2, top + min((bottom-top)//2, (right-left)//2)
+                          else:
+                              record_issue("ambiguous-result", "brand", frame)
                               raise SystemExit(64)
-                          x, y = columns[0]
-                      try_android_input("tap", str(x), str(y))
-                      time.sleep(2)
-                      record_issue("candidate-details", "brand")
-                      current = keeta_ui(compressed_only=True, dump_timeout=7)
-                      verified = native_product_details(current, expected)
+                          print("- Search candidate", x, y, bool(box), flush=True)
+                          try_android_input("tap", str(x), str(y))
+                          time.sleep(2.5)
+                          record_issue("candidate-details-" + str(attempt), "brand")
+                          for _ in range(3):
+                              current = keeta_ui(compressed_only=True, dump_timeout=7)
+                              verified = native_product_details(current, expected) if detail_visible(current) else None
+                              if verified:
+                                  break
+                              time.sleep(1)
+                          if verified or detail_visible(current):
+                              break
+                          nodes = keeta_ui(compressed_only=False, dump_timeout=7)
+                          if not search_card(nodes,expected):
+                              break
                       if not verified:
                           print("- Detail did not verify title and price pair.", flush=True)
                           raise SystemExit(64)
@@ -6724,7 +6742,15 @@ jobs:
                           time.sleep(1)
                           current = keeta_ui(compressed_only=True, dump_timeout=7)
                           if not native_product_details(current, expected):
-                              break
+                              screen = capture_scan_screen(timeout=6)
+                              with Image.open(io.BytesIO(screen)) as surface:
+                                  shade = surface.convert("L").resize((32,64)).getpixel((16,4))
+                              if shade < 155:
+                                  try_android_input("tap",str(width*93//100),str(height*73//100))
+                                  time.sleep(1)
+                                  current = keeta_ui(compressed_only=True, dump_timeout=7)
+                              if not native_product_details(current, expected):
+                                  break
                       if len(ids) != 2 or ids[0] != ids[1]:
                           raise SystemExit(64)
                       print("- Both fresh copies matched", ids[0], flush=True)
