@@ -3616,6 +3616,11 @@ jobs:
                           if position and try_android_input("tap", *map(str, position)):
                               time.sleep(.45)
                               copied, copied_id = read_copied_product_link(category)
+                              time.sleep(.5)
+                              returned = capture_scan_screen(timeout=6)
+                              if detail_copy_icon(returned):
+                                  try_android_input("keyevent", "KEYCODE_BACK")
+                                  time.sleep(.7)
                               return copied, copied_id, True, True
                       share_nodes = snapshot(compressed_only=False, dump_timeout=7)
                       labels = visible_labels(share_nodes)
@@ -6550,6 +6555,10 @@ jobs:
                   }
                   def search_trial(term):
                       start = time.monotonic()
+                      if catalog_clip("query", term) != "ready":
+                          print("- Arabic clipboard initialization failed.", flush=True)
+                          return False
+                      time.sleep(1)
                       record_issue("before-search", "brand")
                       with Image.open(io.BytesIO(capture_scan_screen(timeout=6))) as shot:
                           bar = shot.convert("RGB").resize((320,640))
@@ -6577,11 +6586,9 @@ jobs:
                       elif not any(re.search("بحث|ابحث|search", caption(n), re.I) for n in nodes) and has_keemart_header(capture_scan_screen(timeout=6)):
                           print("- Search field not verified.", flush=True)
                           return False
-                      if catalog_clip("query", term) != "ready":
-                          print("- Arabic query clipboard not ready.", flush=True)
-                          return False
-                      if field:
-                          tap_node_center(field)
+                      time.sleep(.6)
+                      try_android_input("tap", str(width // 2), str(height * 50 // 640))
+                      time.sleep(.7)
                       try_android_input("keyevent", "KEYCODE_PASTE")
                       time.sleep(1.2)
                       record_issue("search-suggestions", "brand")
@@ -6596,7 +6603,7 @@ jobs:
                   if skin_pilot:
                       targets = [
                           ("سيتافيل", ("سيتافيل كريم ترطيب للبشرة الجافة إلى شديدة الجفاف 453 جرام", "89.05", "197.80", 54, False)),
-                          ("افالون", ("افالون فارما كريم ألفا بلس لتفتيح البشرة 50جرام", "68.20", "220.00", 69, False)),
+                          ("افالون الفا بلس", ("افالون فارما كريم ألفا بلس لتفتيح البشرة 50جرام", "68.20", "220.00", 69, False)),
                       ]
                       term, expected = targets[ribbon_part]
                       result = search_trial(term)
@@ -6607,8 +6614,8 @@ jobs:
                               width, height = shot.size
                               matches = []
                               for col in range(3):
-                                  panel = shot.crop((col*width//3, height*317//640, (col+1)*width//3, height*367//640))
-                                  panel = panel.convert("L").point(lambda p: 0 if p < 206 else 255)
+                                  panel = shot.crop((col*width//3 + width*17//100, height*339//640, (col+1)*width//3, height*362//640))
+                                  panel = panel.convert("RGB").getchannel("G").point(lambda p: 0 if p < 170 else 255)
                                   buf = io.BytesIO()
                                   panel.resize((panel.width*2, panel.height*2)).save(buf,format="PNG")
                                   raw = subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm","7","-c",
@@ -6620,9 +6627,6 @@ jobs:
                               print("- Search current-price columns", matches, flush=True)
                               return matches
                       columns = locate_price_pair(result, expected)
-                      if not columns and ribbon_part == 0:
-                          # The reference photo is only used for locating the candidate. Verify it in detail.
-                          columns = [2]
                       if len(columns) != 1:
                           record_issue("ambiguous-result", "brand", result)
                           raise SystemExit(64)
