@@ -1845,57 +1845,6 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     found[label]=t
             return next(iter(found)) if len(found)==1 else None
 
-        def parse_badge_card_lines(lines, span, percent, *, displayed_pair=None):
-            price = re.compile(r"(?<![\d.])\d{1,4}\.\d{2}(?![\d.])")
-            pairs = [(y, text, price.findall(text)) for y, text in lines if 0 <= y <= span * 0.55]
-            anchor = next((i for i, (_, _, values) in enumerate(pairs) if values), None)
-            if displayed_pair is not None:
-                pair = displayed_pair
-                price_y = pairs[anchor][0] if anchor is not None else span * 0.20
-            else:
-                if anchor is None:
-                    return None
-                price_y, _, values = pairs[anchor]
-                values = list(values)
-                for y, _, row_values in pairs[anchor + 1:]:
-                    if y - price_y > span * 0.063:
-                        break
-                    values.extend(row_values)
-                pair = text_price_pair([Decimal(value) for value in values], percent)
-                if not pair:
-                    return None
-            names = []
-            first_order = False
-            for y, label in lines:
-                if y <= price_y + span * 0.063:
-                    continue
-                if y - price_y > span * 0.83:
-                    break
-                if first_order_pattern.search(label):
-                    first_order = True
-                    continue
-                if price.search(label) or re.search(r"[%٪]", label):
-                    break
-                if discount_title_exclusions.search(label) or re.match(r"^[\d\W]+(?:pcs?|kg|mg|g|ml|قطعة|غ|جرام)?\s*$", label, re.I):
-                    if names:
-                        break
-                    continue
-                if re.search(r"[A-Za-z\u0621-\u064a]{3}", label):
-                    names.append(label.strip(" .…|"))
-                if len(names) >= 2:
-                    break
-            if names:
-                return (" ".join(names), *pair, percent, first_order)
-            return None
-
-        def discount_badge_tile(screen, bounds, *, lower=False):
-            from PIL import ImageOps
-            x0, y0, x1, y1 = bounds
-            middle = y0 + (y1 - y0) * 47 // 100
-            top, bottom = (middle, y1 - 2) if lower else (y0 + 3, middle)
-            tile = screen.crop((x0 + 1, top, x1, bottom)).convert("L")
-            return ImageOps.expand(tile.point(lambda value: 0 if value > 208 else 255), border=4, fill=255)
-
         def visible_first_order_chip(screen, left, right, badge_y):
             span = right - left
             pixels = screen.load()
@@ -2011,24 +1960,37 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 return sorted((y, " ".join(words).strip("\u200e\u200f\u2066\u2067\u2068\u2069"))
                               for y, words in pairs.values())
 
-            def choose_visible_price_pair(observations):
-                votes = Counter(pair for pair in observations if pair)
-                if len(votes) == 1:
-                    pair, votes_for = next(iter(votes.items()))
-                    if votes_for >= 2:
-                        return pair
+            def printed_discount(bounds):
+                from PIL import ImageOps
+                x,y,right,bottom = bounds
+                if not 23 <= bottom-y <= 43 or not 22 <= right-x <= 45:
+                    return None
+                # Arabic badges print the percent below the word "discount"; English reverses it.
+                bands = [(43,82),(4,45)]
+                if not arabic_catalog:
+                    bands.reverse()
+                for start,end in bands:
+                    tile = native_screen.crop((round(x*sx)-2,round((y+start/3)*sy),
+                                               round(right*sx)+1,round((y+end/3)*sy))).convert("L")
+                    votes = Counter()
+                    for threshold,scale in ((205,2),(185,1),(225,3)):
+                        digits = ImageOps.expand(tile.point(lambda p: 0 if p>threshold else 255),border=9,fill=255)
+                        raw = "".join(word for _,word in recognize(digits,scale,7,numeric="badge")).replace(" ","")
+                        match = re.fullmatch(r"%(\d{1,2})|(\d{1,2})%",raw)
+                        if match:
+                            value = int(match[1] or match[2])
+                            votes[value] += 1
+                            if votes[value] >= 2:
+                                return value
+                    if votes:
+                        return None
                 return None
 
-            def numeric_prices(tile, scale, count):
-                text = "".join(line for _, line in recognize(tile, scale, 7, numeric="price"))
-                values = re.findall(r"\d{1,4}\.\d{2}", text)
-                return [Decimal(value) for value in values] if len(values) == count else []
-
-            def split_native_pair(image,box,percent):
-                # Strike-through can hide the decimal point. Require two reads per region;
-                # exact decimals must also be present on the native detail page before delivery.
+            def read_price_pair(box,percent):
+                # Never use the prices to invent a missing percentage.
+                # Read struck and current amounts separately, then check the printed badge.
                 from PIL import ImageOps
-                tile = image.crop(box)
+                tile = native_screen.crop(box)
                 px = tile.load()
                 red = [x for x in range(tile.width) if any(
                     (p:=px[x,y])[0]>170 and p[0]-p[1]>55 and p[0]-p[2]>55 for y in range(tile.height))]
@@ -2059,72 +2021,18 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 if not previous or previous<=current:
                     return None
                 rate=(previous-current)*100/previous
-                if percent is None:
-                    percent=int(rate+Decimal("0.5"))
                 if not minimum_discount<=percent<=99 or abs(rate-percent)>1:
                     return None
-                return (str(current),str(previous)),percent
+                return str(current),str(previous)
 
-            def separated_current_price(band):
-                from PIL import ImageOps
+            with Image.open(io.BytesIO(capture)) as original:
+                native_screen = original.convert("RGB")
+            source_width, source_height = native_screen.size
+            screen = card_analysis_image(native_screen)
+            columns = grid_columns(screen)
+            sx, sy = source_width/screen.width, source_height/screen.height
 
-                groups = []
-                for y in range(band.height):
-                    red = [x for x in range(band.width)
-                           if (pixel := band.getpixel((x, y)))[0] >= 170
-                           and pixel[0] >= pixel[1] + 50 and pixel[0] >= pixel[2] + 55]
-                    if len(red) < max(5, band.width // 18):
-                        continue
-                    if not groups or y > groups[-1][-1][0] + 1:
-                        groups.append([])
-                    groups[-1].append((y, min(red), max(red)))
-                if not groups:
-                    return None
-                group = max(groups, key=len)
-                left = max(0, min(row[1] for row in group) - 2)
-                right = min(band.width, max(row[2] for row in group) + 3)
-                top = max(0, group[0][0] - 3)
-                bottom = min(band.height, group[-1][0] + 4)
-                tile = ImageOps.expand(band.crop((left, top, right, bottom)).convert("L"), border=4, fill=255)
-                first, second = (numeric_prices(tile, scale, 1) for scale in (3, 6))
-                return first[0] if first and first == second else None
-
-            def independent_old_price(band, current):
-                gray = band.convert("L")
-                gray.putdata([
-                    255 if r >= 145 and r >= g + 25 and r >= b + 25 else intensity
-                    for (r, g, b), intensity in zip(band.getdata(), gray.getdata())
-                ])
-                options = Counter()
-                for scale in (3, 5, 6):
-                    values = numeric_prices(gray, scale, 1)
-                    if values and values[0] > current:
-                        options[values[0]] += 1
-                if len(options) == 1:
-                    previous, votes = next(iter(options.items()))
-                    if votes >= 2:
-                        return previous
-                return None
-
-            def same_item_in_followup(screen, bounds):
-                if not followup:
-                    return None
-                try:
-                    with Image.open(io.BytesIO(followup)) as image:
-                        repeated = card_analysis_image(image.convert("RGB"))
-                    if repeated.size == screen.size and repeated.crop(bounds).tobytes() == screen.crop(bounds).tobytes():
-                        return repeated
-                except OSError:
-                    pass
-                return None
-
-            with Image.open(io.BytesIO(capture)) as shot:
-                columns = grid_columns(card_analysis_image(shot.convert("RGB")))
             def inspect_column(column):
-                with Image.open(io.BytesIO(capture)) as original:
-                    source_width, source_height = original.size
-                    native_screen = original.convert("RGB")
-                    screen = card_analysis_image(native_screen)
                 (left, right), badges = colored_discount_badges(screen, column, columns)
                 span = right - left
                 checked = {}
@@ -2135,126 +2043,29 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     if visible_first_order_chip(screen, left, right, y0):
                         rejected["first_order_or_special_chip"] += 1
                         continue
-                    percent = None
-                    for lower in (False, True):
-                        badge = discount_badge_tile(screen, (x0, y0, x1, y1), lower=lower)
-                        discounts = []
-                        for scale in (4, 5):
-                            words = " ".join(line for _, line in recognize(badge, scale, 7, numeric="badge"))
-                            match = re.search(r"(?<!\d)(\d{1,2})\s*[%٪]|[%٪]\s*(\d{1,2})(?!\d)", words)
-                            if match:
-                                discounts.append(int(next(value for value in match.groups() if value)))
-                        if len(discounts) == 2 and discounts[0] == discounts[1]:
-                            percent = discounts[0]
-                            break
-                    if percent is not None and percent < minimum_discount:
+                    percent = printed_discount((x0,y0,x1,y1))
+                    if percent is None:
+                        rejected["printed_discount_unconfirmed"] += 1
+                        continue
+                    if names_probe:
+                        print("- Printed badge",percent,"column",column,"row",y0,flush=True)
+                    if percent < minimum_discount:
                         rejected["badge_below_threshold"] += 1
                         continue
                     stop_y = next((badge[1] for badge in badges if badge[1] > y0 + span * 1.25),
                                   screen.height * 557 // 640)
-                    text_top = y0 + int(span * 0.78)
-                    text_bottom = min(stop_y, y0 + int(span * 2.05))
-                    if text_bottom - text_top < span * 0.35:
+                    photo_bottom = full_card_bottom(screen,left,right,y0,stop_y)
+                    if photo_bottom is None:
+                        rejected["card_bottom_covered"] += 1
                         continue
-                    region = screen.crop((left, text_top, right, text_bottom)).convert("L")
-                    price_box = (left, y0 + int(span * .91), right, y0 + int(span * 1.16))
-                    if columns==2:
-                        price_box = (left+span//4 if arabic_catalog else left,y0+round(span*.94),
-                                     right if arabic_catalog else right-span//4,y0+round(span*1.08))
-                    price_band = screen.crop(price_box)
-                    body_cache = {}
-                    def body_lines(scale):
-                        if scale not in body_cache:
-                            body_cache[scale] = recognize(region, scale, 11)
-                        return body_cache[scale]
-
-                    split_cache=[]
-                    def split_prices():
-                        if not split_cache:
-                            sx=source_width/screen.width
-                            sy=source_height/screen.height
-                            box=(round(left*sx),round((y0+round(span*.92))*sy),
-                                 round(right*sx),round((y0+round(span*1.09))*sy))
-                            split_cache.append(split_native_pair(native_screen,box,percent) if direct_scan else None)
-                        return split_cache[0]
-
-                    if percent is None:
-                        current = separated_current_price(price_band)
-                        previous = independent_old_price(price_band, current) if current else None
-                        if previous is not None:
-                            rate = (previous - current) * 100 / previous
-                            inferred = int(rate + Decimal("0.5"))
-                            full_band_reads = [numeric_prices(price_band.convert("L"), scale, 2) for scale in (3, 5, 6)]
-                            if sum(sorted(read) == [current, previous] for read in full_band_reads) >= 2:
-                                percent = inferred
-                        if percent is None:
-                            fallback=split_prices()
-                            if not fallback:
-                                rejected["badge_unreadable_and_prices_unconfirmed"] += 1
-                                continue
-                            percent=fallback[1]
-                        if percent < minimum_discount:
-                            rejected["calculated_discount_below_threshold"] += 1
-                            continue
-
-                    price_reads = [text_price_pair(numeric_prices(price_band.convert("L"), scale, 2), percent)
-                                   for scale in (3, 6)]
-                    displayed_pair = choose_visible_price_pair(price_reads)
-                    if displayed_pair is None:
-                        price_reads.extend(text_price_pair(numeric_prices(price_band.convert("L"), scale, 2), percent)
-                                           for scale in (4, 5))
-                        displayed_pair = choose_visible_price_pair(price_reads)
-                    if displayed_pair is None:
-                        current = separated_current_price(price_band)
-                        if current:
-                            original_votes = Counter()
-                            for scale in (3, 4, 5, 6):
-                                possible = set()
-                                for y, label in body_lines(scale):
-                                    if not span * .10 <= y <= span * .44:
-                                        continue
-                                    for word in re.findall(r"\d{1,4}\.\d{2}", label):
-                                        previous = Decimal(word)
-                                        if previous > current:
-                                            pair = text_price_pair([current, previous], percent)
-                                            if pair in price_reads:
-                                                possible.add(pair)
-                                if len(possible) == 1:
-                                    original_votes.update(possible)
-                            if len(original_votes) == 1:
-                                pair, votes = next(iter(original_votes.items()))
-                                if votes >= 2:
-                                    displayed_pair = pair
-                    if displayed_pair is None:
-                        current = separated_current_price(price_band)
-                        previous = independent_old_price(price_band, current) if current else None
-                        if previous is not None:
-                            pair = text_price_pair([current, previous], percent)
-                            if pair in price_reads:
-                                displayed_pair = pair
-                    if displayed_pair is None:
-                        identity_box = (left + span // 6, y0 + span // 7,
-                                        right - span // 4, y0 + span * 2 // 3)
-                        second_frame = same_item_in_followup(screen, identity_box)
-                        if second_frame is not None:
-                            if visible_first_order_chip(second_frame, left, right, y0):
-                                rejected["first_order_or_special_chip"] += 1
-                                continue
-                            repeated_price = second_frame.crop(price_box).convert("L")
-                            repeated_reads = [text_price_pair(numeric_prices(repeated_price, scale, 2), percent)
-                                              for scale in (3, 6)]
-                            repeated_pair = choose_visible_price_pair(repeated_reads)
-                            if repeated_pair in price_reads:
-                                displayed_pair = repeated_pair
-                    if not displayed_pair or not displayed_pair[1]:
-                        fallback=split_prices()
-                        if fallback:
-                            displayed_pair,percent=fallback
-                    if displayed_pair is None or not displayed_pair[1]:
-                        rejected["displayed_prices_unconfirmed"] += 1
+                    box = (round(left*sx),round((y0+round(span*.92))*sy),
+                           round(right*sx),round((y0+round(span*1.09))*sy))
+                    displayed_pair = read_price_pair(box,percent)
+                    if not displayed_pair:
+                        rejected["price_badge_mismatch"] += 1
                         continue
-
-                    if any(first_order_pattern.search(label) for scale in (3,4) for _,label in body_lines(scale)):
+                    region = screen.crop((left,y0+int(span*.78),right,photo_bottom)).convert("L")
+                    if any(first_order_pattern.search(label) for scale in (3,4) for _,label in recognize(region,scale,11)):
                         rejected["first_order_label"] += 1
                         continue
                     votes = isolated_title(native_screen,left*source_width//screen.width,
@@ -2267,10 +2078,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         continue
                     offer = (verified_name, *displayed_pair, percent, False)
                     photo_top = max(screen.height * 145 // 640, y0 - max(2, span // 45))
-                    photo_bottom = full_card_bottom(screen, left, right, y0, stop_y)
-                    if photo_bottom is None:
-                        rejected["card_bottom_covered"] += 1
-                    checked[offer] = None if photo_bottom is None else (
+                    checked[offer] = (
                         left * source_width // screen.width, photo_top * source_height // screen.height,
                         right * source_width // screen.width, photo_bottom * source_height // screen.height,
                     )
@@ -2290,86 +2098,6 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             except (OSError, subprocess.SubprocessError, ValueError):
                 if rejections is not None:
                     rejections["ocr_error"] = rejections.get("ocr_error", 0) + 1
-                return set()
-
-        def confirm_visible_ocr_offers(capture, *, card_bounds=None):
-            import csv
-            from concurrent.futures import ThreadPoolExecutor
-
-            def inspect_column(column):
-                with Image.open(io.BytesIO(capture)) as image:
-                    width, height = image.size
-                    left, right = column * width // 3, (column + 1) * width // 3
-                    top, bottom = height * 174 // 640, height * 586 // 640
-                    tile = image.crop((left, top, right, bottom)).convert("L")
-                transcripts = []
-                for scale in (3, 4):
-                    enlarged = tile.resize((tile.width * scale, tile.height * scale), Image.Resampling.LANCZOS)
-                    bitmap = io.BytesIO()
-                    enlarged.save(bitmap, format="PNG")
-                    result = subprocess.run(
-                        ["tesseract", "stdin", "stdout", "--psm", "11", "-l", "ara+eng" if arabic_catalog else "eng", "tsv"],
-                        input=bitmap.getvalue(), capture_output=True, timeout=5, check=True,
-                        env={**os.environ, "OMP_THREAD_LIMIT": "1"},
-                    )
-                    lines = {}
-                    for word in csv.DictReader(io.StringIO(result.stdout.decode(errors="replace")), delimiter="\t"):
-                        if word["level"] != "5" or not word["text"] or float(word["conf"]) < 55:
-                            continue
-                        identity = tuple(word[key] for key in ("block_num", "par_num", "line_num"))
-                        top, labels = lines.setdefault(identity, (int(word["top"]) // scale, []))
-                        labels.append(word["text"].translate(normalized_digits))
-                    labels = sorted((top, " ".join(words).strip("\u200e\u200f\u2066\u2067\u2068\u2069"))
-                                    for top, words in lines.values())
-                    offers = {}
-                    for index, (y, label) in enumerate(labels):
-                        price_strings = re.findall(r"(?<![\d.])\d{1,4}\.\d{2}(?![\d.])", label)
-                        if not price_strings:
-                            continue
-                        # Require the discount close to this price, in this column, with
-                        # no intervening price, title or checkout/marketing banner.
-                        region = [(y, label)]
-                        for yy, line in reversed(labels[max(0, index - 2):index]):
-                            if y - yy > tile.height * 0.075 or re.search(r"\d+\.\d{2}", line):
-                                break
-                            region.append((yy, line))
-                        matches = []
-                        for yy, line in region:
-                            discount = re.search(
-                                rf"(?:(?<!\d)({high_discount_number})\s*[%٪]\s*(?:off\b|خصم)|"
-                                rf"(?:خصم\s*[%٪]?|[-−])\s*({high_discount_number})\s*[%٪])",
-                                line, re.I,
-                            )
-                            if discount and not discount_title_exclusions.search(line):
-                                percent = int(next(group for group in discount.groups() if group))
-                                if percent >= minimum_discount:
-                                    matches.append(percent)
-                        if len(matches) != 1:
-                            continue
-                        pair = text_price_pair([Decimal(price) for price in price_strings], matches[0])
-                        if not pair:
-                            continue
-                        for yy, name in labels[index + 1:index + 4]:
-                            if yy - y > tile.height * 0.095 or re.search(r"[٪%]|\d+\.\d{2}", name):
-                                break
-                            if not discount_title_exclusions.search(name) and re.search(r"[A-Za-z\u0621-\u064a]{4}", name):
-                                prefix = " ".join(line for _, line in labels[index:index + 4])
-                                offer = (name.strip(" .…|"), *pair, matches[0], bool(first_order_pattern.search(prefix)))
-                                offers[offer] = (left, max(top, top + y - (right-left)),
-                                                 right, min(bottom, top + yy + (right-left) // 5))
-                                break
-                    transcripts.append(offers)
-                return {offer: transcripts[0][offer] for offer in transcripts[0].keys() & transcripts[1].keys()}
-
-            try:
-                checked = {}
-                with ThreadPoolExecutor(max_workers=3) as workers:
-                    for column_offers in workers.map(inspect_column, range(3)):
-                        checked.update(column_offers)
-                if card_bounds is not None:
-                    card_bounds.update(checked)
-                return set(checked)
-            except (OSError, subprocess.SubprocessError, ValueError):
                 return set()
 
         def official_product_share(labels):
@@ -2402,7 +2130,17 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             from difflib import SequenceMatcher
             labels = visible_labels(nodes)
             normalized = [label.translate(normalized_digits) for label in labels]
-            prices = {Decimal(match) for line in normalized
+            # Prefer the sticky checkout footer. Recommendation rows can show unrelated prices.
+            footer = []
+            for node in nodes:
+                rect = list(map(int,re.findall(r"\d+",node.get("bounds",""))))
+                if len(rect)==4 and rect[1] >= 0:
+                    footer.append((rect[1],rect[3],caption(node).translate(normalized_digits)))
+            height = max((bottom for _,bottom,_ in footer),default=0)
+            bottom_labels = [text for top,_,text in footer if height and top>=height*.84]
+            anchored = any(re.search(r"السلة|add to cart|add to basket",line,re.I) for line in bottom_labels)
+            price_labels = bottom_labels if anchored and any(re.search(r"\d+\.\d{2}",line) for line in bottom_labels) else normalized
+            prices = {Decimal(match) for line in price_labels
                       for match in re.findall(r"(?<![\d.])\d{1,4}\.\d{2}(?![\d.])", line)}
             expected = arabic_tab_key(offer[0])
             if len(expected)<4 or not {Decimal(offer[1]),Decimal(offer[2])} <= prices:
@@ -2417,9 +2155,11 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 if len(key)<4:
                     continue
                 similarity = SequenceMatcher(None,expected,key).ratio()
-                if len(expected)>=8 and len(key)>len(expected):
+                if len(expected)>=6 and len(key)>len(expected):
                     similarity = max(similarity,SequenceMatcher(None,expected,key[:len(expected)]).ratio())
-                if key==expected or (len(expected)>=6 and similarity>=.82):
+                short_prefix = len(expected)>=4 and key.startswith(expected) and any(
+                    arabic_tab_key(" ".join(label.split()[:i]))==expected for i in range(1,len(label.split())))
+                if key==expected or short_prefix or (len(expected)>=6 and similarity>=.82):
                     titles.append((similarity,len(key),label))
             if not titles:
                 return None
@@ -2645,18 +2385,30 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
 
         def inspect_visible_offer(capture, offer, bounds, category):
             anchor = grid_fingerprint(capture)
+            original_bounds = bounds
+            original_name = offer[0] if offer else ""
             if offer:
                 listing = keeta_ui(compressed_only=True, dump_timeout=5)
                 name = listing_title(listing, bounds)
                 if names_probe:
                     print("- Title check OCR / listing:", offer[0], "/", name, flush=True)
-                    record_issue("title-card-"+str(offer[1]), category, capture)
-                if name:
+                    record_issue("title-card-"+str(offer[1])+"-"+str(bounds[0]), category, capture)
+                if name and "…" not in name and "..." not in name and len(arabic_tab_key(name))>=len(arabic_tab_key(offer[0])):
                     offer = (name, *offer[1:])
             current = capture_scan_screen(timeout=6)
             if not same_grid_content(anchor, grid_fingerprint(current)):
                 nearby = nearby_offer_viewport(anchor, current, category)
-                return None, nearby, current if nearby else None
+                if not nearby:
+                    return None,False,None
+                # Re-locate this card in the same emulator after a shifted return from details.
+                matches = {}
+                read_colored_card_offers(current,card_bounds=matches)
+                boxes = [box for item,box in matches.items() if item[1:]==offer[1:] and
+                         arabic_tab_key(item[0])==arabic_tab_key(original_name)]
+                if len(boxes)!=1:
+                    return None,True,current
+                bounds = boxes[0]
+                anchor = grid_fingerprint(current)
             left, top, right, _ = bounds
             if not try_android_input("tap", str((left + right) // 2), str(top + (right - left) * 42 // 100)):
                 return None, False, None
@@ -2669,7 +2421,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     details = native_product_details(nodes, offer)
                     if names_probe and (details or detail_attempt == 3):
                         print("- Title check detail:", details and details["name"], "labels:", len(visible_labels(nodes)), flush=True)
-                        record_issue("title-detail-"+str(offer[1]), category, capture_scan_screen(timeout=6))
+                        record_issue("title-detail-"+str(offer[1])+"-"+str(bounds[0]), category, capture_scan_screen(timeout=6))
                     if details:
                         break
                     time.sleep(1)
@@ -2747,6 +2499,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     if remaining == 0 and foreground_is_keeta() is False:
                         try_android_input("keyevent", "KEYCODE_BACK")
                     time.sleep(.6)
+            if restored and bounds != original_bounds:
+                aligned_capture = fresh
             return details, restored, aligned_capture
 
         def best_visible_details(capture, offer, bounds, category):
@@ -4003,7 +3757,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                 inspect_frame = any(colored_discount_badges(badge_screen, column,cols)[1] for column in range(cols))
                                 if names_probe:
                                     print("- Layout",category,page,cols,inspect_frame,flush=True)
-                                    if category=="Vegetables":
+                                    if page<8 and category in ("Vegetables","Sauces & Dressings"):
                                         record_issue("layout-"+str(page),category,capture)
                             if inspect_frame:
                                 while queue:
@@ -4636,7 +4390,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     all_names = coverage["planned_categories"]
                     if len(set(all_names)) != 79:
                         raise SystemExit(64)
-                    plan = ["Vegetables","Cheese & Butter","Perfumes","Biscuits & Cookies"] if names_probe else ["Skin & Face Care#head","Skin & Face Care#tail"] if demo else balanced_ribbon_parts(all_names,0)
+                    plan = ["Vegetables","Sauces & Dressings","Perfumes","Fruits & Flowers"] if names_probe else ["Skin & Face Care#head","Skin & Face Care#tail"] if demo else balanced_ribbon_parts(all_names,0)
                     def initialize(groups):
                         if groups:
                             return None
