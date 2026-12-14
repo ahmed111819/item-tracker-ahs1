@@ -3591,7 +3591,7 @@ jobs:
                           chooser = reopened_chooser
                       else:
                           chooser = None
-                      time.sleep(.8)
+                      time.sleep(1.5)
                       share = next((node for node in nodes if re.fullmatch(
                           r"share(?: product| item)?|مشاركة(?: المنتج)?", caption(node), re.I)
                           or re.fullmatch(r"(?:btn_|iv_|ic_|product_)?share(?:_button|_icon|_layout)?",
@@ -6553,12 +6553,40 @@ jobs:
                       "category_link_not_found", "category_input_failed", "category_header_not_verified",
                       "storefront_recovery_failed", "unreadable_screen", "keeta_ui_unavailable", "address_popup_blocked",
                   }
+                  def search_card(nodes, expected):
+                      from difflib import SequenceMatcher
+                      target = arabic_tab_key(expected[0])
+                      matches = {}
+                      for node in nodes:
+                          label = caption(node)
+                          if len(label) < 8:
+                              continue
+                          title = arabic_tab_key(label)
+                          if len(title) < 8 or (not target.startswith(title) and not title.startswith(target)
+                                               and SequenceMatcher(None, title, target).ratio() < .8):
+                              continue
+                          parent = node
+                          for _ in range(6):
+                              parent = node_parents.get(parent)
+                              if parent is None:
+                                  break
+                              coords = tuple(map(int, re.findall(r"\d+", parent.get("bounds", ""))))
+                              if len(coords) != 4:
+                                  continue
+                              left, top, right, bottom = coords
+                              if right-left > width * .45 or bottom-top > height * .55:
+                                  break
+                              labels = visible_labels(list(parent.iter("node")))
+                              if any(first_order_pattern.search(value) for value in labels):
+                                  break
+                              if {Decimal(expected[1]), Decimal(expected[2])} <= set(prices_in(labels)):
+                                  if right-left > width * .17 and top > height * .10 and bottom < height * .97:
+                                      matches[coords] = label
+                                      break
+                      return next(iter(matches)) if len(matches) == 1 else None
+
                   def search_trial(term):
                       start = time.monotonic()
-                      if catalog_clip("query", term) != "ready":
-                          print("- Arabic clipboard initialization failed.", flush=True)
-                          return False
-                      time.sleep(1)
                       record_issue("before-search", "brand")
                       with Image.open(io.BytesIO(capture_scan_screen(timeout=6))) as shot:
                           bar = shot.convert("RGB").resize((320,640))
@@ -6589,7 +6617,7 @@ jobs:
                       time.sleep(.6)
                       try_android_input("tap", str(width // 2), str(height * 50 // 640))
                       time.sleep(.7)
-                      try_android_input("keyevent", "KEYCODE_PASTE")
+                      try_android_input("text", term)
                       time.sleep(1.2)
                       record_issue("search-suggestions", "brand")
                       try_android_input("keyevent", "KEYCODE_ENTER")
@@ -6602,8 +6630,8 @@ jobs:
 
                   if skin_pilot:
                       targets = [
-                          ("سيتافيل", ("سيتافيل كريم ترطيب للبشرة الجافة إلى شديدة الجفاف 453 جرام", "89.05", "197.80", 54, False)),
-                          ("افالون الفا بلس", ("افالون فارما كريم ألفا بلس لتفتيح البشرة 50جرام", "68.20", "220.00", 69, False)),
+                          ("Cetaphil", ("سيتافيل كريم ترطيب للبشرة الجافة إلى شديدة الجفاف 453 جرام", "89.05", "197.80", 54, False)),
+                          ("Avalon%sAlpha%sPlus", ("افالون فارما كريم ألفا بلس لتفتيح البشرة 50جرام", "68.20", "220.00", 69, False)),
                       ]
                       term, expected = targets[ribbon_part]
                       result = search_trial(term)
@@ -6626,12 +6654,19 @@ jobs:
                                       matches.append(col)
                               print("- Search current-price columns", matches, flush=True)
                               return matches
-                      columns = locate_price_pair(result, expected)
-                      if len(columns) != 1:
-                          record_issue("ambiguous-result", "brand", result)
-                          raise SystemExit(64)
-                      x = (2 * columns[0] + 1) * width // 6
-                      try_android_input("tap", str(x), str(height*286//640))
+                      nodes = keeta_ui(compressed_only=False, dump_timeout=7)
+                      box = search_card(nodes, expected)
+                      if box:
+                          left, top, right, bottom = box
+                          x, y = (left + right) // 2, top + (bottom-top)//4
+                          print("- Search result matched the title and both prices on the same card.", flush=True)
+                      else:
+                          columns = locate_price_pair(result, expected)
+                          if len(columns) != 1:
+                              record_issue("ambiguous-result", "brand", result)
+                              raise SystemExit(64)
+                          x, y = (2 * columns[0] + 1) * width // 6, height*286//640
+                      try_android_input("tap", str(x), str(y))
                       time.sleep(2)
                       record_issue("candidate-details", "brand")
                       current = keeta_ui(compressed_only=True, dump_timeout=7)
@@ -7173,7 +7208,7 @@ jobs:
           retry_delay=180
           if [[ "$KEEMART_SKU_ALERTS" == true ]]; then retry_delay=120; fi
           scan_budget_minutes=320
-          if [[ "$KEEMART_SKIN_SPLIT" == true ]]; then scan_budget_minutes=65; fi
+          if [[ "$KEEMART_SKIN_SPLIT" == true ]]; then scan_budget_minutes=24; fi
           scan_deadline=$((SECONDS + scan_budget_minutes * 60))
           while true; do
             remaining=$((scan_deadline - SECONDS))
