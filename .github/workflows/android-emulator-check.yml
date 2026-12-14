@@ -260,7 +260,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Validate split Keemart skincare coverage and links' && '[2,3]' || github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || github.event.head_commit.message == 'Validate split Keemart skincare coverage and links') && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
+        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Validate split Keemart skincare coverage and links' && '[0]' || github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || github.event.head_commit.message == 'Validate split Keemart skincare coverage and links') && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
     steps:
       - name: Restore shared encrypted installer
         if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
@@ -4610,9 +4610,34 @@ jobs:
                               time.sleep(.5)
                       return False
 
-                  def position_digest(capture):
-                      from hashlib import sha256
-                      return sha256(grid_fingerprint(capture)).hexdigest()
+                  def position_anchor(capture):
+                      from base64 import b64encode
+                      from zlib import compress
+                      with Image.open(io.BytesIO(capture)) as shot:
+                          w, h = shot.size
+                          grid = shot.crop((w // 25, h * 220 // 640, w * 24 // 25, h * 566 // 640))
+                          grid = grid.convert("L").resize((36, 56), Image.Resampling.BILINEAR)
+                          return b64encode(compress(grid.tobytes(), 3)).decode("ascii")
+
+                  def matches_position(expected, current):
+                      if expected == current:
+                          return True
+                      from base64 import b64decode
+                      from zlib import decompress
+                      before, after = (decompress(b64decode(point)) for point in (expected, current))
+                      # Ignore small vertical settling differences, but require matching product
+                      # detail in every third of the viewport before reusing previous reads.
+                      for dy in (0, -1, 1, -2, 2):
+                          bands = []
+                          for y0, y1 in ((2, 19), (19, 37), (37, 54)):
+                              delta = [abs(before[y * 36 + x] - after[(y + dy) * 36 + x])
+                                       for y in range(y0, y1) for x in range(36)
+                                       if min(before[y * 36 + x], after[(y + dy) * 36 + x]) < 225]
+                              bands.append(len(delta) >= 50 and sum(delta) <= 20 * len(delta)
+                                           and sum(d > 26 for d in delta) <= .20 * len(delta))
+                          if all(bands):
+                              return True
+                      return False
 
                   def scan_product_grid(category, category_started, *, entered_from_strip, retry=False, grid_deadline, position_checkpoint=None):
                       global ocr_card_count, skipped_badges
@@ -4707,7 +4732,16 @@ jobs:
                       if remember_position and previous_trace:
                           for index, (digest, gesture, old_rows) in enumerate(previous_trace):
                               fresh = capture_scan_screen(timeout=6)
-                              if position_digest(fresh) != digest or not try_android_input(*gesture):
+                              matched = matches_position(digest, position_anchor(fresh))
+                              if not matched:
+                                  for _ in range(2):
+                                      time.sleep(.35)
+                                      fresh = capture_scan_screen(timeout=6)
+                                      if matches_position(digest, position_anchor(fresh)):
+                                          matched = True
+                                          break
+                              if not matched or not try_android_input(*gesture):
+                                  record_issue("saved-position-mismatch", category, fresh)
                                   pending_capture = fresh
                                   break
                               category_cards.update((name, tuple(prices)) for name, prices in old_rows)
@@ -5024,6 +5058,9 @@ jobs:
                                       if rows_before_first_more is None:
                                           rows_before_first_more = set(category_cards)
                                       print(f"- Grid {category}: selected Show more ({expansions}).", flush=True)
+                                      if remember_position:
+                                          trace.append((page + 1, position_anchor(capture), ("tap", str(x), str(y))))
+                                          save_position()
                                       if ten_category_pilot:
                                           previous_frame = None
                                           unchanged = 0
@@ -5077,7 +5114,9 @@ jobs:
                                   record_issue("grid-swipe-failed", category, capture)
                                   break
                               if remember_position:
-                                  trace.append((page + 1, position_digest(capture), gesture))
+                                  if skin_pilot and ribbon_part == 0 and not trace:
+                                      record_issue("initial-saved-position", category, capture)
+                                  trace.append((page + 1, position_anchor(capture), gesture))
                                   save_position()
                               if optimize_grid:
                                   pending_capture, seconds, early = wait_for_grid_to_settle(frame)
@@ -5344,14 +5383,14 @@ jobs:
                               with self.urlopen(req, timeout=8) as response:
                                   item = json.load(response)
                               state = json.loads(self.b64decode(item["content"]))
-                              if state.get("version") == 1 and state.get("category") == category:
+                              if state.get("version") == 2 and state.get("category") == category:
                                   return state["steps"], item["sha"]
                               return [], item["sha"]
                           except (OSError, ValueError, KeyError):
                               return [], None
 
                       def write_position(self, category, trace, sha):
-                          state = {"version": 1, "category": category, "steps": trace}
+                          state = {"version": 2, "category": category, "steps": trace}
                           data = self.b64encode(json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode()).decode()
                           payload = {"message": "Save Keemart category position", "branch": self.branch, "content": data}
                           if sha:
