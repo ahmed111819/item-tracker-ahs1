@@ -3568,7 +3568,8 @@ jobs:
                       package = "local.catalog.clip"
                       def device(*args):
                           return subprocess.run(["adb", *args], timeout=8, capture_output=True, check=False)
-                      device("shell", "run-as", package, "rm", "-f", "files/result")
+                      if device("shell", "run-as", package, "rm", "-f", "files/result").returncode:
+                          return ""
                       command = ["shell", "am", "start", "-n", package + "/.CatalogClip", "--es", "mode", mode]
                       if mode == "query":
                           command += ["--es", "term", urlsafe_b64encode(term.encode()).decode()]
@@ -3577,8 +3578,16 @@ jobs:
                       for _ in range(20):
                           time.sleep(.15)
                           data = device("exec-out", "run-as", package, "cat", "files/result")
-                          if not data.returncode and data.stdout and foreground_is_keeta() is True:
-                              return data.stdout.decode("utf-8", errors="replace").strip()
+                          value = data.stdout.decode("utf-8", errors="replace").strip()
+                          if data.returncode or not value:
+                              continue
+                          if mode == "product":
+                              if "https://" not in value and value != "empty":
+                                  continue
+                          elif value != {"query": "ready", "clear": "cleared"}[mode]:
+                              continue
+                          if foreground_is_keeta() is True:
+                              return value
                       return ""
 
                   def read_copied_product_link(category):
@@ -3618,7 +3627,9 @@ jobs:
                               copied, copied_id = read_copied_product_link(category)
                               time.sleep(.5)
                               returned = capture_scan_screen(timeout=6)
-                              if detail_copy_icon(returned):
+                              with Image.open(io.BytesIO(returned)) as shot:
+                                  dark_header = shot.convert("L").resize((32,64)).getpixel((16,4)) < 160
+                              if detail_copy_icon(returned) or dark_header:
                                   try_android_input("keyevent", "KEYCODE_BACK")
                                   time.sleep(.7)
                               return copied, copied_id, True, True
@@ -6587,6 +6598,10 @@ jobs:
 
                   def search_trial(term):
                       start = time.monotonic()
+                      if not term.isascii():
+                          if catalog_clip("query", term) != "ready":
+                              return False
+                          time.sleep(1)
                       record_issue("before-search", "brand")
                       with Image.open(io.BytesIO(capture_scan_screen(timeout=6))) as shot:
                           bar = shot.convert("RGB").resize((320,640))
@@ -6617,7 +6632,10 @@ jobs:
                       time.sleep(.6)
                       try_android_input("tap", str(width // 2), str(height * 50 // 640))
                       time.sleep(.7)
-                      try_android_input("text", term)
+                      if term.isascii():
+                          try_android_input("text", term)
+                      else:
+                          try_android_input("keyevent", "KEYCODE_PASTE")
                       time.sleep(1.2)
                       record_issue("search-suggestions", "brand")
                       try_android_input("keyevent", "KEYCODE_ENTER")
@@ -6631,7 +6649,7 @@ jobs:
                   if skin_pilot:
                       targets = [
                           ("Cetaphil", ("سيتافيل كريم ترطيب للبشرة الجافة إلى شديدة الجفاف 453 جرام", "89.05", "197.80", 54, False)),
-                          ("Avalon%sAlpha%sPlus", ("افالون فارما كريم ألفا بلس لتفتيح البشرة 50جرام", "68.20", "220.00", 69, False)),
+                          ("افالون الفا بلس", ("افالون فارما كريم ألفا بلس لتفتيح البشرة 50جرام", "68.20", "220.00", 69, False)),
                       ]
                       term, expected = targets[ribbon_part]
                       result = search_trial(term)
@@ -6642,17 +6660,35 @@ jobs:
                               width, height = shot.size
                               matches = []
                               for col in range(3):
-                                  panel = shot.crop((col*width//3 + width*17//100, height*339//640, (col+1)*width//3, height*362//640))
-                                  panel = panel.convert("RGB").getchannel("G").point(lambda p: 0 if p < 170 else 255)
-                                  buf = io.BytesIO()
-                                  panel.resize((panel.width*2, panel.height*2)).save(buf,format="PNG")
-                                  raw = subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm","7","-c",
-                                                        "tessedit_char_whitelist=0123456789."],input=buf.getvalue(),
-                                                       timeout=6,capture_output=True).stdout.decode()
-                                  digits = re.sub("[^0-9]", "", raw)
-                                  if offer[1].replace(".","") in digits:
-                                      matches.append(col)
-                              print("- Search current-price columns", matches, flush=True)
+                                  left = col * width // 3 + width * 17 // 100
+                                  right = (col+1) * width // 3
+                                  panel = shot.crop((left, 0, right, height)).convert("RGB")
+                                  pixels = panel.load()
+                                  rows = []
+                                  for y in range(height*26//100, height*83//100, 2):
+                                      count = 0
+                                      for x in range(0, panel.width, 2):
+                                          r,g,b = pixels[x,y]
+                                          if r > 190 and 38 <= g < 153 and r-g > 78 and b < 105:
+                                              count += 1
+                                      if count >= 4:
+                                          if not rows or y - rows[-1][-1] > 6:
+                                              rows.append([])
+                                          rows[-1].append(y)
+                                  for group in rows:
+                                      if not height*.009 < group[-1]-group[0] < height*.024:
+                                          continue
+                                      y = (group[0]+group[-1])//2
+                                      tile = panel.crop((0,y-height//65,panel.width,y+height//65))
+                                      tile = tile.getchannel("G").point(lambda p: 0 if p < 170 else 255)
+                                      buf = io.BytesIO()
+                                      tile.resize((tile.width*2,tile.height*2)).save(buf,format="PNG")
+                                      raw = subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm","7","-c",
+                                                            "tessedit_char_whitelist=0123456789."],input=buf.getvalue(),
+                                                           timeout=6,capture_output=True).stdout.decode()
+                                      if re.sub("[^0-9]", "", raw) == offer[1].replace(".",""):
+                                          matches.append(((2*col+1)*width//6, y-width//6))
+                              print("- Search price locations", matches, flush=True)
                               return matches
                       nodes = keeta_ui(compressed_only=False, dump_timeout=7)
                       box = search_card(nodes, expected)
@@ -6665,7 +6701,7 @@ jobs:
                           if len(columns) != 1:
                               record_issue("ambiguous-result", "brand", result)
                               raise SystemExit(64)
-                          x, y = (2 * columns[0] + 1) * width // 6, height*286//640
+                          x, y = columns[0]
                       try_android_input("tap", str(x), str(y))
                       time.sleep(2)
                       record_issue("candidate-details", "brand")
