@@ -35,7 +35,8 @@ detail_pilot = os.environ.get("KEEMART_DETAIL_PILOT") == "true"
 product_link_probe = os.environ.get("KEEMART_LINK_PROBE") == "true"
 sku_alert_scan = os.environ.get("KEEMART_SKU_ALERTS") == "true"
 skin_pilot = os.environ.get("KEEMART_SKIN_SPLIT") == "true"
-coverage_only = skin_pilot and ribbon_part < 8
+direct_scan = skin_pilot and os.environ.get("KEEMART_QUEUE_MODE") == "direct"
+coverage_only = skin_pilot and (direct_scan or ribbon_part < 8)
 recovery_groups = json.loads(os.environ.get("KEEMART_RECOVERY_GROUPS", "[]"))
 fast_grid = speed_validation and ribbon_part % 2 == 1
 use_fast_controls = speed_validation and not paired_validation
@@ -2482,6 +2483,17 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 if details and (product_link_probe or sku_alert_scan or not details["share_link"]):
                     link_started = time.monotonic()
                     link, product_id, opened, copied = inspect_product_share(nodes, category)
+                    if direct_scan:
+                        initial = details.get("product_id") or ""
+                        if not link and not details.get("share_link"):
+                            latest = capture_scan_screen(timeout=6)
+                            chooser = latest if detail_copy_icon(latest) else None
+                            if chooser or detail_share_icon(latest):
+                                link, product_id, opened, copied = inspect_product_share(nodes, category, reopened_chooser=chooser)
+                        if initial.startswith("sku:") and product_id and product_id != initial:
+                            print("- Rejected conflicting product ID.",flush=True)
+                            link, product_id = None, None
+                            details.update(product_id=None,share_link=None)
                     details.update(share_link=link or details["share_link"], product_id=product_id or details["product_id"],
                                    share_control_opened=opened, copy_link_pressed=copied,
                                    link_seconds=round(time.monotonic() - link_started, 2))
@@ -3477,7 +3489,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             def save_position(force=False):
                 nonlocal position_sha, saved_actions, save_time
                 if not remember_position or not trace or (not force and
-                        (len(trace) - saved_actions < 24 or time.monotonic() - save_time < 40)):
+                        (len(trace) - saved_actions < (40 if direct_scan else 24) or time.monotonic() - save_time < 40)):
                     return
                 ready = []
                 for page_id, digest, gesture in trace:
@@ -3590,7 +3602,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 if full_alerts:
                     collect_visible_alerts(capture, eligible, card_bounds, followup=followup,
                                            rejections=alert_rejections)
-                if coverage_only and eligible:
+                if coverage_only and not direct_scan and eligible:
                     submit_cards(capture, eligible, card_bounds)
                 return rows, observed, eligible, skipped, time.monotonic() - began
 
@@ -3632,9 +3644,9 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             with (ThreadPoolExecutor(max_workers=1) if full_queue_scan else nullcontext()) as price_reader:
                 for page in pages:
                     if coverage_only and time.monotonic() >= position_checkpoint.renew_at:
-                        if not queue_api.settle("categories",*position_checkpoint.current_job,renew=True):
+                        if not queue_api.settle("categories",*position_checkpoint.current_job,renew=True,seconds=600):
                             raise SystemExit(75)
-                        position_checkpoint.renew_at = time.monotonic()+95
+                        position_checkpoint.renew_at = time.monotonic()+(245 if direct_scan else 95)
                     if time.monotonic() >= grid_deadline:
                         stop_reason = "job_time_budget"
                         break
@@ -3738,7 +3750,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                 rows_by_page[page + 1] = []
                         else:
                             inspect_frame = detail_pilot
-                            if sku_alert_scan and not coverage_only and not inspect_frame:
+                            if sku_alert_scan and (direct_scan or not coverage_only) and not inspect_frame:
                                 with Image.open(io.BytesIO(capture)) as source:
                                     badge_screen = card_analysis_image(source.convert("RGB"))
                                 inspect_frame = any(colored_discount_badges(badge_screen, column)[1] for column in range(3))
@@ -3770,12 +3782,15 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                                      and detail_retries.get(offer, 0) < (1 if detail_pilot else 2)),
                                                     key=lambda item: (-item[3], item))
                                 aligned_capture = None
+                                restored = True
                                 for offer in candidates:
                                     if detail_pilot and (completed_detail_checks >= 3 or len(detail_attempted) >= 6):
                                         break
                                     detail_attempted.add(offer)
                                     detail_retries[offer] = detail_retries.get(offer, 0) + 1
                                     save_alert_photos(capture, {offer}, native_boxes)
+                                    if direct_scan and not new_direct_offer(offer):
+                                        continue
                                     signature = linked_card_signature(offer) if sku_alert_scan else None
                                     if signature and signature in remembered_links:
                                         print("- Previously verified card skipped while restoring this category.", flush=True)
@@ -3793,7 +3808,14 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                     detail_link_seconds += details.get("link_seconds", 0) if details else 0
                                     linked = bool(details and details["share_link"] and re.fullmatch(r"sku:[0-9]{5,20}", details["product_id"] or ""))
                                     detail_links += int(linked)
-                                    if details and offer in verified_alert_photos and (linked or not sku_alert_scan):
+                                    if direct_scan and not linked:
+                                        # Keep any confirmed title even when Android could not copy the link.
+                                        if details:
+                                            verified_alert_details[offer] = dict(details, share_link=None, product_id=None, photo=None)
+                                        verified_alerts.add(offer)
+                                        publish_verified_alerts()
+                                        print("- Direct detail unavailable, using original card",flush=True)
+                                    elif details and offer in verified_alert_photos and (linked or not sku_alert_scan):
                                         completed_detail_checks += 1
                                         verified_alert_details[offer] = details
                                         verified_alerts.add(offer)
@@ -4097,7 +4119,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 "Deli delights": 349,
                 "Ready to Eat": 247,
                 "Seafood": 94,
-                "Imports": 159,
+                "Imports": 1260,
                 "Frozen Food": 1690,
                 "Frozen Poultry & Meat": 353,
                 "Pasta, Rice & Grains": 678,
@@ -4141,7 +4163,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 "Supplements": 206,
                 "المستلزمات الطبية": 219,
                 "First Aid": 178,
-                "Medical Devices": 56,
+                "Medical Devices": 680,
                 "Family Care & Planning": 179,
                 "Sports & Nutrition": 214,
                 "Elderly Care": 78,
@@ -4187,7 +4209,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
 
                 repo = os.environ["GITHUB_REPOSITORY"]
                 run = os.environ["GITHUB_RUN_ID"]
-                if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not run.isdecimal() or not 0 <= part < (10 if skin_pilot else int(os.environ.get("KEETA_RIBBON_PART_COUNT", "2"))):
+                if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not run.isdecimal() or not 0 <= part < (16 if direct_scan else 10 if skin_pilot else int(os.environ.get("KEETA_RIBBON_PART_COUNT", "2"))):
                     raise RuntimeError("Invalid checkpoint identifier")
                 self.request, self.urlopen, self.http_error = Request, urlopen, HTTPError
                 self.b64decode, self.b64encode = b64decode, b64encode
@@ -4320,6 +4342,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
 
         def sequential_ribbon_trial(storefront_nodes):
             trial_started = time.monotonic()
+            global consecutive_failures
             phase = ("-fast" if fast_grid else "-baseline") if paired_validation else ""
             checkpoint = ScanCheckpoint(ribbon_part, phase) if full_queue_scan else None
             trial_stop = deadline if ten_category_pilot or full_queue_scan else min(deadline, trial_started + 24 * 60)
@@ -4379,7 +4402,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     checkpoint.current_job = (selected,lease["attempts"])
                     selected = selected.split("#")[0]
                     coverage["planned_categories"] = [selected]
-                    checkpoint.renew_at = time.monotonic()+95
+                    checkpoint.renew_at = time.monotonic()+(245 if direct_scan else 95)
                     print("- Assigned category",selected,"attempt",lease["attempts"],flush=True)
                 elif recovery_groups:
                     if ribbon_part >= len(recovery_groups):
@@ -4999,9 +5022,9 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 while category is not None and time.monotonic() < trial_stop:
                     lost_grid = False
                     if coverage_only and time.monotonic() >= checkpoint.renew_at:
-                        if not queue_api.settle("categories",*checkpoint.current_job,renew=True):
+                        if not queue_api.settle("categories",*checkpoint.current_job,renew=True,seconds=600):
                             return
-                        checkpoint.renew_at = time.monotonic()+95
+                        checkpoint.renew_at = time.monotonic()+(245 if direct_scan else 95)
                     if (category not in passed
                             and (not full_queue_scan or category in coverage["planned_categories"])
                             and (category != "Fruits & Flowers" or not full_queue_scan
@@ -5134,8 +5157,15 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     print("- Category lease",selected,state,flush=True)
                     if state != "done":
                         record_issue("category-retry",selected)
+                        if direct_scan:
+                            consecutive_failures += 1
+                            if consecutive_failures >= 2 or not storefront_nodes:
+                                print("- Restarting unhealthy reader after releasing category.",flush=True)
+                                raise SystemExit(75)
                         time.sleep(5)
                         return
+                    if direct_scan:
+                        consecutive_failures = 0
                 coverage["categories_with_incomplete_reads"] = [
                     name for name in coverage["planned_categories"]
                     if (coverage["categories"].get(name, {}).get("status") != "no_screen_movement"
@@ -5679,11 +5709,28 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             verified_alert_fingerprints[item] = data["visual"]
             verified_alert_colors[item] = data["colors"]
 
+        def new_direct_offer(offer):
+            name, current, old, percent, first = offer
+            if first or not old or percent < minimum_discount or offer not in verified_alert_photos:
+                return False
+            if Decimal(old) <= Decimal(current) or abs(100 - Decimal(current)*100/Decimal(old) - percent)>1:
+                return False
+            work = {"item":list(offer), "visual":verified_alert_fingerprints.get(offer),
+                    "colors":verified_alert_colors.get(offer)}
+            from scripts.keemart_work import same_card
+            if offer in queued_cards or any(same_card(prev, work) for prev in direct_seen):
+                return False
+            if sent_before(work):
+                queued_cards.add(offer)
+                print("- Previous alert skipped before opening product",flush=True)
+                return False
+            direct_seen.append(work)
+            queued_cards.add(offer)
+            return True
+
         def sent_before(work):
             import hashlib
             from scripts.keemart_work import same_card
-            if not work.get("visual") or not work.get("colors"):
-                return False
             io = queue_api.io
             base = io.url.split("/contents/scans/")[0]+"/contents/"
             def read_ledger(path):
@@ -5698,14 +5745,36 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             price = ":".join(str(int(Decimal(value)*100)) for value in work["item"][1:3])
             try:
                 if not hasattr(queue_api, "old_photos"):
-                    queue_api.old_photos = read_ledger("previous-photo-deliveries").get("profiles",{})
+                    old_history = read_ledger("previous-photo-deliveries")
+                    queue_api.old_photos = old_history.get("profiles",{})
+                    queue_api.old_keys = set(old_history.get("keys",[]))
+                if direct_scan:
+                    import unicodedata
+                    label = unicodedata.normalize("NFKC",work["item"][0]).lower().translate(arabic_letters)
+                    label = re.sub(r"[\u064b-\u065f\u0670]", "",label)
+                    label = "".join(ch for ch in label if ch.isalnum())
+                    parts = [int(v) for v in price.split(":")]+[work["item"][3]]
+                    data = ["card-image-v1",work["visual"],*parts] if work.get("visual") else [label,*parts]
+                    def key_for(data):
+                        return hashlib.sha256(json.dumps(data,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+                    if key_for(data) in queue_api.old_keys:
+                        return True
+                    if not work.get("visual") or not work.get("colors"):
+                        for key in {key_for(data),key_for([label,*parts])}:
+                            if read_ledger("delivered/"+key[:2]+"/"+key):
+                                return True
+                        return False
                 bucket = hashlib.sha256(price.encode()).hexdigest()
                 if not hasattr(queue_api,"prior_buckets"):
                     queue_api.prior_buckets = {}
-                if bucket not in queue_api.prior_buckets:
+                if direct_scan or bucket not in queue_api.prior_buckets:
                     queue_api.prior_buckets[bucket] = read_ledger("visual-offers/"+bucket)
                 rows = queue_api.old_photos.get(price,[])+queue_api.prior_buckets[bucket]
-                return any(not row.get("product_key") and same_card(work, {
+                if direct_scan and not rows:
+                    key = key_for(data)
+                    if read_ledger("delivered/"+key[:2]+"/"+key):
+                        return True
+                return any(same_card(work, {
                     "item":work["item"],"visual":row["hash"],"colors":row["colors"]}) for row in rows)
             except (OSError,ValueError,KeyError,TypeError,AttributeError):
                 # Final Telegram reservation still performs the authoritative checks.
@@ -5769,6 +5838,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             demo = os.environ["KEEMART_QUEUE_MODE"] == "pilot"
             queue_api = CatalogWork(ScanCheckpoint(ribbon_part),ribbon_part)
             queued_cards = set()
+            direct_seen = []
+            consecutive_failures = 0
             if not coverage_only:
                 process_offers()
                 raise SystemExit(0)
