@@ -4625,17 +4625,22 @@ jobs:
                       from base64 import b64decode
                       from zlib import decompress
                       before, after = (decompress(b64decode(point)) for point in (expected, current))
-                      # Ignore small vertical settling differences, but require matching product
-                      # detail in every third of the viewport before reusing previous reads.
-                      for dy in (0, -1, 1, -2, 2):
-                          bands = []
-                          for y0, y1 in ((2, 19), (19, 37), (37, 54)):
+                      # Compare the visible cards below the sticky category strip.
+                      # After a cold start the app may lay the strip out several pixels higher.
+                      for dy in (0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5):
+                          scores = []
+                          for y0, y1 in ((20, 36), (36, 48)):
                               delta = [abs(before[y * 36 + x] - after[(y + dy) * 36 + x])
                                        for y in range(y0, y1) for x in range(36)
                                        if min(before[y * 36 + x], after[(y + dy) * 36 + x]) < 225]
-                              bands.append(len(delta) >= 50 and sum(delta) <= 20 * len(delta)
-                                           and sum(d > 26 for d in delta) <= .20 * len(delta))
-                          if all(bands):
+                              if len(delta) < 70:
+                                  break
+                              mean = sum(delta) / len(delta)
+                              outliers = sum(d > 26 for d in delta) / len(delta)
+                              if mean > 18 or outliers > .19:
+                                  break
+                              scores.append(mean)
+                          if len(scores) == 2:
                               return True
                       return False
 
@@ -7054,7 +7059,7 @@ jobs:
             fi
             echo "- Emulator attempt failed (status $status); restarting this part in $retry_delay seconds." | tee -a "$GITHUB_STEP_SUMMARY"
             export KEETA_PREVIOUS_STATUS="$status"
-            sleep "$retry_delay"
+            if [[ "$KEEMART_SKIN_SPLIT" == true && "$status" == 75 ]]; then sleep 10; else sleep "$retry_delay"; fi
             KEETA_SCAN_ATTEMPT=$((KEETA_SCAN_ATTEMPT + 1))
           done
 
