@@ -5849,7 +5849,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             raise SystemExit(75)
 
         if skin_pilot:
-            demo = os.environ["KEEMART_QUEUE_MODE"] == "pilot"
+            demo = os.environ.get("KEEMART_QUEUE_MODE","direct") == "pilot"
             queue_api = CatalogWork(ScanCheckpoint(ribbon_part),ribbon_part)
             queued_cards = set()
             direct_seen = []
