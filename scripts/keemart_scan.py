@@ -3380,31 +3380,6 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 grid = grid.convert("L").resize((36, 56), Image.Resampling.BILINEAR)
                 return b64encode(compress(grid.tobytes(), 3)).decode("ascii")
 
-        def matches_position(expected, current):
-            if expected == current:
-                return True
-            from base64 import b64decode
-            from zlib import decompress
-            before, after = (decompress(b64decode(point)) for point in (expected, current))
-            # Compare the visible cards below the sticky category strip.
-            # After a cold start the app may lay the strip out several pixels higher.
-            for dy in (0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5):
-                scores = []
-                for y0, y1 in ((20, 36), (36, 48)):
-                    delta = [abs(before[y * 36 + x] - after[(y + dy) * 36 + x])
-                             for y in range(y0, y1) for x in range(36)
-                             if min(before[y * 36 + x], after[(y + dy) * 36 + x]) < 225]
-                    if len(delta) < 70:
-                        break
-                    mean = sum(delta) / len(delta)
-                    outliers = sum(d > 26 for d in delta) / len(delta)
-                    if mean > 18 or outliers > .19:
-                        break
-                    scores.append(mean)
-                if len(scores) == 2:
-                    return True
-            return False
-
         def scan_product_grid(category, category_started, *, entered_from_strip, retry=False, grid_deadline, position_checkpoint=None):
             global ocr_card_count, skipped_badges
             grid_started = time.monotonic()
@@ -5497,8 +5472,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 nodes = keeta_ui(compressed_only=False, dump_timeout=7)
                 if not search_card(nodes,expected):
                     break
-            if not verified:
-                print("- Detail did not verify title and price pair.", flush=True)
+            if not verified or any(first_order_pattern.search(value) for value in visible_labels(current)):
+                print("- Detail did not verify title and price pair or showed a first order condition.", flush=True)
                 return None
             print("- Matched detail", verified["name"], verified["size"], expected[1:3], flush=True)
             photo = save_detail_photo(capture_scan_screen(timeout=6))
@@ -5509,7 +5484,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 print("- Fresh share proof " + json.dumps([trial, sku, bool(url), opened, copied,
                       round(time.monotonic() - began, 1)]), flush=True)
                 record_issue("after-copy-" + str(trial), term)
-                if not (url and sku and copied):
+                if not (url and sku and copied and re.fullmatch(r"sku:[0-9]{5,20}",sku)):
                     break
                 ids.append(sku)
                 time.sleep(1)
@@ -5552,10 +5527,10 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                 colors=verified_alert_colors.get(item))
                     return True
                 queue_api.update("cards/" + key, upload)
-                batch[key] = list(item)
+                batch[key] = {"item":list(item), "visual":visual, "colors":verified_alert_colors.get(item)}
             if batch:
                 queue_api.enqueue(batch)
-                queued_cards.update(tuple(item) for item in batch.values())
+                queued_cards.update(tuple(card["item"]) for card in batch.values())
                 print("- Submitted eligible cards:",len(batch),"total",len(queued_cards),flush=True)
 
         def restore_card(key, item):
@@ -5597,14 +5572,26 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 expected = tuple(work["item"])
                 restore_card(key,expected)
                 words = re.findall(r"[A-Za-z\u0621-\u064a0-9]+",expected[0])
-                term = " ".join(words[:3 if work["attempts"] == 1 else 2])
+                brand_terms = {"سيتافيل":"Cetaphil", "بيوديرما":"Bioderma", "سيلينز":"Celenes",
+                               "افالون":"Avalon", "لاروش":"La Roche", "سيرافي":"Cerave"}
+                brand = brand_terms.get(arabic_tab_key(words[0])) if words else None
+                term = (brand if brand and work["attempts"] == 1 else
+                        " ".join(words[:3 if work["attempts"] == 1 else 2]))
                 if term.isascii():
                     term = term.replace(" ","%s")
                 result = None
                 started = time.monotonic()
                 try:
-                    if processed or not storefront_search_row(capture_scan_screen(timeout=6)):
-                        recover_storefront(sizes)
+                    if not storefront_search_row(capture_scan_screen(timeout=6)):
+                        for _ in range(3):
+                            if foreground_is_keeta() is not True:
+                                break
+                            try_android_input("keyevent","KEYCODE_BACK")
+                            time.sleep(.8)
+                            if storefront_search_row(capture_scan_screen(timeout=6)):
+                                break
+                        if not storefront_search_row(capture_scan_screen(timeout=6)):
+                            open_storefront([],sizes)
                     if term:
                         result = verify_search_item(term,expected)
                 except (OSError,subprocess.SubprocessError):
@@ -5624,6 +5611,21 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             demo = os.environ["KEEMART_QUEUE_MODE"] == "pilot"
             queue_api = CatalogWork(ScanCheckpoint(ribbon_part),ribbon_part)
             queued_cards = set()
+            if os.environ["KEEMART_QUEUE_MODE"] == "replay":
+                source = CatalogWork(ScanCheckpoint(ribbon_part),ribbon_part)
+                source.root = source.root.rsplit("/",1)[0] + "/49240949454"
+                historical, _ = source.read("offers")
+                batch = {}
+                for key in ["4af4d10a7247f43e2cb05daf659b0aace9a582265fedda1abe2106e7e29b3a8d","85100f321d66229c5dfb1da6bef16cff5816564552d3fd9ce11eff6d98ca6620","5188f2893b1e1f8beb22e2a2f7d801231e5dc0b8bc5f833d5f5136c3b58fc59f","7937dca17758b167ea83524480a2212fb348c49b2453833daec6468c01cb69bb","ea1326f1875a1d89b32ce7f437dd7d7e6dd5eadf5ea80667570c070eeb693413"]:
+                    card, _ = source.read("cards/" + key)
+                    item = historical[key]["item"]
+                    if key != identity(*item[:3], card["visual"] or ""):
+                        raise SystemExit(64)
+                    queue_api.update("cards/" + key, lambda data: data.update(card) or True if not data else None)
+                    batch[key] = {"item":item,"visual":card["visual"],"colors":card["colors"]}
+                queue_api.enqueue(batch)
+                queue_api.update("categories",lambda data: data.update({"Skin & Face Care":{"state":"done"}}) or True)
+                demo = True
             if not coverage_only:
                 process_offers()
                 raise SystemExit(0)
