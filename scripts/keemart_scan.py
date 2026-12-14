@@ -572,7 +572,41 @@ if mode == "locale-probe":
         raise SystemExit(0)
 
 arabic_selected = probe_arabic
-if mode == "catalog-alerts" and not arabic_selected:
+def launch_arabic_home():
+    subprocess.run(["adb","shell","am","force-stop",app],timeout=8,check=True)
+    subprocess.run(["adb","shell","cmd","locale","set-app-locales",app,"--user","0","--locales","ar-SA"],
+                   timeout=8,check=False,capture_output=True)
+    subprocess.run(["adb","shell","monkey","-p",app,"-c","android.intent.category.LAUNCHER","1"],
+                   timeout=15,check=True,capture_output=True)
+    time.sleep(4)
+
+def prefer_arabic_home():
+    for attempt in range(1,4):
+        print(f"- Keeta Arabic home attempt {attempt}/3",flush=True)
+        try:
+            if attempt > 1:
+                launch_arabic_home()
+            used = set()
+            for step in range(4):
+                current = snapshot(compressed_only=step<2,dump_timeout=6)
+                if recover_keeta_dialog(current,used,"language settings"):
+                    continue
+                nodes = [node for node in current if node.get("package")==app]
+                if complete_keeta_address(nodes,used):
+                    continue
+                if any(re.search(r"homepage address bar|homepage header searchbar|search for stores or items|^(?:my account|account|حسابي|الحساب|الرئيسية|الطلبات)$",caption(n),re.I) for n in nodes):
+                    if set_keeta_arabic(nodes):
+                        return True
+                    break
+                time.sleep(1.5)
+        except (subprocess.SubprocessError,OSError):
+            print("- Arabic app launch interrupted.",flush=True)
+    return False
+
+if direct_scan and not arabic_selected:
+    arabic_selected = prefer_arabic_home()
+    print("- Verified Arabic home:",arabic_selected,flush=True)
+elif mode == "catalog-alerts" and not arabic_selected:
     for attempt in range(4):
         language_snapshot = snapshot()
         if recover_keeta_dialog(language_snapshot, actions, "language settings"):
@@ -1006,6 +1040,8 @@ def storefront_has_arabic_ui(nodes):
             phrases.add("delivery_eta")
         if re.search(r"توصيل مجاني|التوصيل مجاني", label):
             phrases.add("free_delivery")
+        if re.search(r"الفواكه والورود|المنتجات الطازجة|المتاجر المميزة|ابحث عن كل ما تحتاج",label):
+            phrases.add("arabic_catalog")
         if re.search(r"اكتشف المزيد|تسوق|العروض|^الكل$|^الموقع الحالي$", label):
             phrases.add("navigation")
     return len(phrases) >= 2
@@ -1098,7 +1134,16 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
     arabic_catalog = any(re.search(r"توصيل|تسوق|العروض", label) for label in visible_labels(storefront))
     if sequential_ribbon_check:
         arabic_catalog = storefront_has_arabic_ui(storefront)
-        if optimize_grid and not arabic_catalog:
+        if direct_scan and not arabic_catalog:
+            for _ in range(2):
+                time.sleep(1)
+                fresh = keeta_ui(compressed_only=True,dump_timeout=6)
+                if storefront_has_arabic_ui(fresh):
+                    storefront, arabic_catalog = fresh, True
+                    break
+            if not arabic_catalog:
+                record_issue("arabic-storefront-fallback")
+        elif optimize_grid and not arabic_catalog:
             storefront = prepare_pilot_language(storefront, sizes)
             arabic_catalog = storefront_has_arabic_ui(storefront)
         elif not arabic_catalog:
@@ -2218,17 +2263,19 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             normalized = [label.translate(normalized_digits) for label in labels]
             prices = {Decimal(match) for line in normalized
                       for match in re.findall(r"(?<![\d.])\d{1,4}\.\d{2}(?![\d.])", line)}
-            expected = category_key(offer[0])
+            expected = arabic_tab_key(offer[0])
             if len(expected) < 8 or not {Decimal(offer[1]), Decimal(offer[2])} <= prices:
                 return None
             titles = []
             for position, label in enumerate(labels):
                 if not 8 <= len(label) <= 140 or "…" in label or "..." in label or re.search(r"https?://", label, re.I):
                     continue
-                key = category_key(label)
+                key = arabic_tab_key(label)
                 if len(key) < 8:
                     continue
                 similarity = SequenceMatcher(None, expected, key).ratio()
+                if len(expected)>=12 and len(key)>len(expected):
+                    similarity = max(similarity,SequenceMatcher(None,expected,key[:len(expected)]).ratio() if key[:5]==expected[:5] and SequenceMatcher(None,expected,key[:len(expected)]).ratio()>=.91 else 0)
                 if key == expected or key.startswith(expected):
                     similarity = 1.0
                 if similarity >= .79:
@@ -2468,8 +2515,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             details = None
             nodes = []
             try:
-                for _ in range(3):
-                    nodes = keeta_ui(compressed_only=True, dump_timeout=6)
+                for detail_attempt in range(4 if direct_scan else 3):
+                    nodes = keeta_ui(compressed_only=detail_attempt<2, dump_timeout=6)
                     details = native_product_details(nodes, offer)
                     if details:
                         break
@@ -2480,16 +2527,28 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         record_issue("verified-product-details", category, detail_screen)
                     if sku_alert_scan:
                         details["photo"] = save_detail_photo(detail_screen)
+                        if direct_scan and not details["photo"]:
+                            for _ in range(2):
+                                time.sleep(.7)
+                                details["photo"] = save_detail_photo(capture_scan_screen(timeout=6))
+                                if details["photo"]:
+                                    break
                 if details and (product_link_probe or sku_alert_scan or not details["share_link"]):
                     link_started = time.monotonic()
-                    link, product_id, opened, copied = inspect_product_share(nodes, category)
+                    try:
+                        link, product_id, opened, copied = inspect_product_share(nodes, category)
+                    except (subprocess.SubprocessError,OSError,ValueError):
+                        link, product_id, opened, copied = None,None,False,False
                     if direct_scan:
                         initial = details.get("product_id") or ""
                         if not link and not details.get("share_link"):
-                            latest = capture_scan_screen(timeout=6)
-                            chooser = latest if detail_copy_icon(latest) else None
-                            if chooser or detail_share_icon(latest):
-                                link, product_id, opened, copied = inspect_product_share(nodes, category, reopened_chooser=chooser)
+                            try:
+                                latest = capture_scan_screen(timeout=6)
+                                chooser = latest if detail_copy_icon(latest) else None
+                                if chooser or detail_share_icon(latest):
+                                    link, product_id, opened, copied = inspect_product_share(nodes, category, reopened_chooser=chooser)
+                            except (subprocess.SubprocessError,OSError,ValueError):
+                                print("- Copy unavailable, retaining verified detail image.",flush=True)
                         if initial.startswith("sku:") and product_id and product_id != initial:
                             print("- Rejected conflicting product ID.",flush=True)
                             link, product_id = None, None
@@ -3644,9 +3703,9 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             with (ThreadPoolExecutor(max_workers=1) if full_queue_scan else nullcontext()) as price_reader:
                 for page in pages:
                     if coverage_only and time.monotonic() >= position_checkpoint.renew_at:
-                        if not queue_api.settle("categories",*position_checkpoint.current_job,renew=True,seconds=600):
+                        if not queue_api.settle("categories",*position_checkpoint.current_job,renew=True,seconds=420):
                             raise SystemExit(75)
-                        position_checkpoint.renew_at = time.monotonic()+(245 if direct_scan else 95)
+                        position_checkpoint.renew_at = time.monotonic()+(165 if direct_scan else 95)
                     if time.monotonic() >= grid_deadline:
                         stop_reason = "job_time_budget"
                         break
@@ -3811,10 +3870,10 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                     if direct_scan and not linked:
                                         # Keep any confirmed title even when Android could not copy the link.
                                         if details:
-                                            verified_alert_details[offer] = dict(details, share_link=None, product_id=None, photo=None)
+                                            verified_alert_details[offer] = dict(details, share_link=None, product_id=None)
                                         verified_alerts.add(offer)
                                         publish_verified_alerts()
-                                        print("- Direct detail unavailable, using original card",flush=True)
+                                        print("- No link, photo source:", "detail" if details and details.get("photo") else "card",flush=True)
                                     elif details and offer in verified_alert_photos and (linked or not sku_alert_scan):
                                         completed_detail_checks += 1
                                         verified_alert_details[offer] = details
@@ -4107,89 +4166,90 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
 
         def balanced_ribbon_parts(names, workers=4):
             # Planning estimates in seconds from prior scan timings and saved card counts.
+            # Wall seconds including navigation and all attempts in run 49283555259.
             category_seconds = {
-                "Fruits & Flowers": 503,
-                "Vegetables": 442,
-                "Poultry": 383,
-                "Beef&Lamb": 190,
-                "Milk": 495,
-                "Dairy & Eggs": 652,
-                "Cheese & Butter": 1411,
-                "Bread & Bakery": 369,
-                "Deli delights": 349,
-                "Ready to Eat": 247,
-                "Seafood": 94,
-                "Imports": 1260,
-                "Frozen Food": 1690,
-                "Frozen Poultry & Meat": 353,
-                "Pasta, Rice & Grains": 678,
-                "Cooking Needs": 1457,
-                "Sauces & Dressings": 512,
-                "Spices & Seasoning": 855,
-                "Spread, Honey & Jam": 508,
-                "Flour & Baking Needs": 434,
-                "Canned Food": 824,
-                "Instant Foods": 477,
-                "Breakfast": 1696,
-                "Organic & Healthy Food": 722,
-                "Water & lce": 245,
-                "Juices": 580,
-                "Soft Drinks": 862,
-                "Energy Drinks & Malt": 328,
-                "Specialty Coffee": 471,
-                "Coffee": 1045,
-                "Tea": 436,
-                "Healthy Drinks": 325,
-                "Chocolate": 1489,
-                "Biscuits & Cookies": 1316,
-                "Cake&Bread": 762,
-                "Candies & Gums": 1551,
-                "Sweets": 380,
-                "Ice Cream": 642,
-                "Salty Snacks": 1725,
-                "Nuts & Dried Fruits": 426,
-                "Korean Beauty": 293,
-                "Makeup": 1718,
-                "Lenses": 318,
-                "Makeup Tools & Accessories": 189,
-                "Skin & Face Care": 2798,
-                "Perfumes": 273,
-                "Hair Care": 403,
-                "Body & Shower": 1637,
-                "Deodorants": 395,
-                "Oral Care": 298,
-                "Shaving Care": 152,
-                "Feminine Care": 461,
-                "Supplements": 206,
-                "المستلزمات الطبية": 219,
-                "First Aid": 178,
-                "Medical Devices": 680,
-                "Family Care & Planning": 179,
-                "Sports & Nutrition": 214,
-                "Elderly Care": 78,
-                "Pain Relief": 111,
-                "Formula": 341,
-                "Baby Food": 279,
-                "Diapers & Wipes": 714,
-                "Toiletries & Accessories": 592,
-                "Laundry": 698,
-                "Cleaning": 1190,
-                "Tissues & Rolls": 264,
-                "Disposables": 528,
-                "Household Care": 99,
-                "Kitchen Tools": 206,
-                "Outdoor": 77,
-                "Stationery": 276,
-                "Pet Food": 1134,
-                "Pet Treat": 104,
-                "Pet Supplies": 108,
-                "Mobile & Computer Accessories": 385,
-                "Headphones & Speakers": 112,
-                "Kitchen Appliances": 305,
-                "Home Appliances": 321,
+                "Body & Shower": 4010,
+                "Cooking Needs": 2866,
+                "Sauces & Dressings": 2479,
+                "Skin & Face Care": 2181,
+                "Biscuits & Cookies": 2167,
+                "Perfumes": 2157,
+                "Breakfast": 2057,
+                "Salty Snacks": 1942,
+                "Makeup": 1845,
+                "Hair Care": 1671,
+                "Chocolate": 1445,
+                "Frozen Food": 1272,
+                "Pet Food": 1259,
+                "Imports": 1205,
+                "Candies & Gums": 1204,
+                "Cleaning": 953,
+                "Nuts & Dried Fruits": 901,
+                "Diapers & Wipes": 901,
+                "Cheese & Butter": 865,
+                "Coffee": 808,
+                "Bread & Bakery": 787,
+                "Sweets": 786,
+                "Healthy Drinks": 765,
+                "Canned Food": 759,
+                "Deodorants": 737,
+                "Oral Care": 734,
+                "Juices": 718,
+                "Soft Drinks": 704,
+                "Milk": 696,
+                "Laundry": 691,
+                "Spices & Seasoning": 668,
+                "Baby Food": 656,
+                "Pasta, Rice & Grains": 646,
+                "Disposables": 609,
+                "Dairy & Eggs": 597,
+                "Flour & Baking Needs": 566,
+                "Pet Supplies": 563,
+                "Cake&Bread": 551,
+                "Formula": 548,
+                "Organic & Healthy Food": 544,
+                "Toiletries & Accessories": 539,
+                "Ice Cream": 518,
+                "Specialty Coffee": 509,
+                "Spread, Honey & Jam": 493,
+                "Mobile & Computer Accessories": 481,
+                "Korean Beauty": 476,
+                "Fruits & Flowers": 471,
+                "Feminine Care": 457,
+                "Vegetables": 437,
+                "المستلزمات الطبية": 432,
+                "Lenses": 427,
+                "Tea": 413,
+                "Stationery": 392,
+                "Kitchen Appliances": 382,
+                "Instant Foods": 379,
+                "Deli delights": 359,
+                "Elderly Care": 353,
+                "Water & lce": 336,
+                "Tissues & Rolls": 335,
+                "Frozen Poultry & Meat": 322,
+                "Energy Drinks & Malt": 314,
+                "Home Appliances": 297,
+                "Poultry": 290,
+                "Supplements": 290,
+                "Makeup Tools & Accessories": 277,
+                "First Aid": 267,
+                "Ready to Eat": 265,
+                "Sports & Nutrition": 254,
+                "Outdoor": 246,
+                "Kitchen Tools": 243,
+                "Household Care": 221,
+                "Family Care & Planning": 218,
+                "Pain Relief": 218,
+                "Shaving Care": 215,
+                "Headphones & Speakers": 198,
+                "Pet Treat": 191,
+                "Beef&Lamb": 185,
+                "Seafood": 117,
+                "Medical Devices": 116,
             }
             if not workers:
-                return sorted(names, key=lambda name: -category_seconds.get(name,150))
+                return sorted(names, key=lambda name: (name != "Perfumes", -category_seconds.get(name,150)))
             groups = [[] for _ in range(workers)]
             workload = [0] * workers
             part_size, extra = divmod(len(names), len(groups))
@@ -4383,13 +4443,13 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         groups.update({name: {"state":"ready","attempts":0} for name in plan})
                         return True
                     queue_api.update("categories", initialize)
-                    job = queue_api.claim("categories",seconds=600)
+                    job = queue_api.claim("categories",seconds=420)
                     if not job:
                         groups,_ = queue_api.read("categories")
                         if all(task["state"]=="done" for task in groups.values()):
                             raise SystemExit(0)
                         while time.monotonic() < deadline:
-                            time.sleep(90)
+                            time.sleep(30 if direct_scan else 90)
                             groups,_ = queue_api.read("categories")
                             if all(task["state"]=="done" for task in groups.values()):
                                 raise SystemExit(0)
@@ -4402,7 +4462,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     checkpoint.current_job = (selected,lease["attempts"])
                     selected = selected.split("#")[0]
                     coverage["planned_categories"] = [selected]
-                    checkpoint.renew_at = time.monotonic()+(245 if direct_scan else 95)
+                    checkpoint.renew_at = time.monotonic()+(165 if direct_scan else 95)
                     print("- Assigned category",selected,"attempt",lease["attempts"],flush=True)
                 elif recovery_groups:
                     if ribbon_part >= len(recovery_groups):
@@ -5022,9 +5082,9 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 while category is not None and time.monotonic() < trial_stop:
                     lost_grid = False
                     if coverage_only and time.monotonic() >= checkpoint.renew_at:
-                        if not queue_api.settle("categories",*checkpoint.current_job,renew=True,seconds=600):
+                        if not queue_api.settle("categories",*checkpoint.current_job,renew=True,seconds=420):
                             return
-                        checkpoint.renew_at = time.monotonic()+(245 if direct_scan else 95)
+                        checkpoint.renew_at = time.monotonic()+(165 if direct_scan else 95)
                     if (category not in passed
                             and (not full_queue_scan or category in coverage["planned_categories"])
                             and (category != "Fruits & Flowers" or not full_queue_scan
