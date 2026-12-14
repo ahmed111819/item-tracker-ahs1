@@ -4242,7 +4242,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 from base64 import b64decode, b64encode
 
                 repo = os.environ["GITHUB_REPOSITORY"]
-                run = os.environ["GITHUB_RUN_ID"]
+                run = os.environ.get("KEEMART_PARENT_SCAN") or os.environ["GITHUB_RUN_ID"]
                 if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not run.isdecimal() or not 0 <= part < (16 if direct_scan else 10 if skin_pilot else int(os.environ.get("KEETA_RIBBON_PART_COUNT", "2"))):
                     raise RuntimeError("Invalid checkpoint identifier")
                 self.request, self.urlopen, self.http_error = Request, urlopen, HTTPError
