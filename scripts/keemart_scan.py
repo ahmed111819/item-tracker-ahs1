@@ -36,7 +36,8 @@ detail_pilot = os.environ.get("KEEMART_DETAIL_PILOT") == "true"
 product_link_probe = os.environ.get("KEEMART_LINK_PROBE") == "true"
 sku_alert_scan = os.environ.get("KEEMART_SKU_ALERTS") == "true"
 skin_pilot = os.environ.get("KEEMART_SKIN_SPLIT") == "true"
-direct_scan = skin_pilot and os.environ.get("KEEMART_QUEUE_MODE") == "direct"
+# The scanner that sees a live offer owns its tap, photo and share link.
+direct_scan = skin_pilot
 coverage_only = skin_pilot and (direct_scan or ribbon_part < 8)
 recovery_groups = json.loads(os.environ.get("KEEMART_RECOVERY_GROUPS", "[]"))
 fast_grid = speed_validation and ribbon_part % 2 == 1
@@ -1283,7 +1284,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             if names_probe:
                 return
             pending = alert_report.with_suffix(".tmp")
-            rows = [{"name": item[0], "current": item[1], "original": item[2] or None,
+            rows = [{"name": (verified_alert_details.get(item,{}).get("name") or item[0]), "current": item[1], "original": item[2] or None,
                      "percent": item[3], "first_order": item[4], "photo": verified_alert_photos.get(item),
                      "visual": verified_alert_fingerprints.get(item), "visual_colors": verified_alert_colors.get(item),
                      "details": verified_alert_details.get(item), "link_required": sku_alert_scan and not skin_pilot}
@@ -1829,22 +1830,6 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     break
             return votes
 
-        def listing_title(nodes, box):
-            x,y,right,bottom = box
-            span = right-x
-            found = {}
-            for n in nodes:
-                rect = list(map(int,re.findall(r"\d+",n.get("bounds",""))))
-                if len(rect)!=4:
-                    continue
-                l,t,r,b = rect
-                if l<x-4 or r>right+4 or t<y+span*1.11 or b>bottom+4 or b<=t:
-                    continue
-                label = title_line(caption(n))
-                if len(arabic_tab_key(label))>=4 and not re.search(r"\d+[.٫]\d{2}|ريال|SAR",label,re.I):
-                    found[label]=t
-            return next(iter(found)) if len(found)==1 else None
-
         def visible_first_order_chip(screen, left, right, badge_y):
             span = right - left
             pixels = screen.load()
@@ -2068,14 +2053,20 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     if any(first_order_pattern.search(label) for scale in (3,4) for _,label in recognize(region,scale,11)):
                         rejected["first_order_label"] += 1
                         continue
-                    votes = isolated_title(native_screen,left*source_width//screen.width,
-                                           right*source_width//screen.width,y0*source_height//screen.height,
-                                           stop_y*source_height//screen.height)
-                    counts = Counter(map(arabic_tab_key,votes))
-                    verified_name = max(votes,key=lambda name:(counts[arabic_tab_key(name)],len(name)),default=None)
-                    if not verified_name:
-                        rejected["product_name_unconfirmed"] += 1
-                        continue
+                    if direct_scan:
+                        # This is an internal identity only. Do not search for or display it.
+                        import hashlib
+                        thumb = screen.crop((left+span//5,y0+span//5,right-span//5,y0+span*4//5))
+                        verified_name = "card-" + hashlib.sha256(thumb.resize((16,16)).tobytes()).hexdigest()[:20]
+                    else:
+                        votes = isolated_title(native_screen,left*source_width//screen.width,
+                                               right*source_width//screen.width,y0*source_height//screen.height,
+                                               stop_y*source_height//screen.height)
+                        counts = Counter(map(arabic_tab_key,votes))
+                        verified_name = max(votes,key=lambda name:(counts[arabic_tab_key(name)],len(name)),default=None)
+                        if not verified_name:
+                            rejected["product_name_unconfirmed"] += 1
+                            continue
                     offer = (verified_name, *displayed_pair, percent, False)
                     photo_top = max(screen.height * 145 // 640, y0 - max(2, span // 45))
                     checked[offer] = (
@@ -2143,12 +2134,29 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             prices = {Decimal(match) for line in price_labels
                       for match in re.findall(r"(?<![\d.])\d{1,4}\.\d{2}(?![\d.])", line)}
             expected = arabic_tab_key(offer[0])
-            if len(expected)<4 or not {Decimal(offer[1]),Decimal(offer[2])} <= prices:
+            if not {Decimal(offer[1]),Decimal(offer[2])} <= prices:
                 return None
             if not any(re.search(r"أضف إلى السلة|إضافة إلى السلة|أضف للسلة|اضف الى السلة|add to cart|add to basket",x,re.I) for x in labels):
                 return None
             titles = []
-            for label in labels:
+            if direct_scan:
+                # Only the prominent title inside the opened product page is a name source.
+                width = max((int(m[1]) for n in nodes if (m:=re.search(r"\]\[(\d+),",n.get("bounds","")))),default=0)
+                for n in nodes:
+                    label = caption(n)
+                    rect = list(map(int,re.findall(r"\d+",n.get("bounds",""))))
+                    if not width or not height or len(rect)!=4 or not title_line(label):
+                        continue
+                    left,top,right,bottom = rect
+                    if not (.38*height <= top < .81*height and bottom<=.865*height
+                            and .028*height <= bottom-top <= .21*height and right-left>=width*.34):
+                        continue
+                    if (len(label)>240 or "…" in label or "..." in label or
+                        re.search(r"https?://|٪|%|التوصيل|الدقائق|ضمان|الوقت المحدد|عروض مميزة|تقييم|التفاصيل|إرشادات التخزين|بلد المنشأ|قد يختلف شكل العبوة$|guarantee|delivery|on.time|super deals|details|origin|storage|\d+\.\d\d\s*(?:SAR|ريال)",label,re.I)):
+                        continue
+                    if len(arabic_tab_key(label))>=3:
+                        titles.append(((right-left)*(bottom-top),-top,label))
+            for label in ([] if direct_scan else labels):
                 if len(label)>240 or "…" in label or "..." in label or re.search(r"https?://",label,re.I):
                     continue
                 key = arabic_tab_key(title_line(label))
@@ -2386,15 +2394,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
         def inspect_visible_offer(capture, offer, bounds, category):
             anchor = grid_fingerprint(capture)
             original_bounds = bounds
-            original_name = offer[0] if offer else ""
-            if offer:
-                listing = keeta_ui(compressed_only=True, dump_timeout=5)
-                name = listing_title(listing, bounds)
-                if names_probe:
-                    print("- Title check OCR / listing:", offer[0], "/", name, flush=True)
-                    record_issue("title-card-"+str(offer[1])+"-"+str(bounds[0]), category, capture)
-                if name and "…" not in name and "..." not in name and len(arabic_tab_key(name))>=len(arabic_tab_key(offer[0])):
-                    offer = (name, *offer[1:])
+            if names_probe and offer:
+                record_issue("title-card-"+str(offer[1])+"-"+str(bounds[0]), category, capture)
             current = capture_scan_screen(timeout=6)
             if not same_grid_content(anchor, grid_fingerprint(current)):
                 nearby = nearby_offer_viewport(anchor, current, category)
@@ -2403,8 +2404,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 # Re-locate this card in the same emulator after a shifted return from details.
                 matches = {}
                 read_colored_card_offers(current,card_bounds=matches)
-                boxes = [box for item,box in matches.items() if item[1:]==offer[1:] and
-                         arabic_tab_key(item[0])==arabic_tab_key(original_name)]
+                boxes = [box for item,box in matches.items() if item == offer]
                 if len(boxes)!=1:
                     return None,True,current
                 bounds = boxes[0]
@@ -4390,7 +4390,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     all_names = coverage["planned_categories"]
                     if len(set(all_names)) != 79:
                         raise SystemExit(64)
-                    plan = ["Vegetables","Sauces & Dressings","Perfumes","Fruits & Flowers"] if names_probe else ["Skin & Face Care#head","Skin & Face Care#tail"] if demo else balanced_ribbon_parts(all_names,0)
+                    plan = ["Vegetables","Perfumes"] if names_probe else ["Skin & Face Care#head","Skin & Face Care#tail"] if demo else balanced_ribbon_parts(all_names,0)
                     def initialize(groups):
                         if groups:
                             return None
@@ -5854,7 +5854,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             queued_cards = set()
             direct_seen = []
             consecutive_failures = 0
-            if not coverage_only:
+            if not direct_scan and not coverage_only:
                 process_offers()
                 raise SystemExit(0)
 
