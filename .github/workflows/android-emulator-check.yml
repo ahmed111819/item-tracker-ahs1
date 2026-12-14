@@ -1,5 +1,5 @@
 name: Android emulator check
-run-name: ${{ github.event.head_commit.message == 'Verify Keemart product titles without delivery' && 'Keemart same-emulator product photos and links without delivery' || github.event.head_commit.message == 'Verify Keemart eligible product details' && 'Keemart native product details test' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Verify Keemart product titles without delivery"]'), github.event.head_commit.message)) && 'Keemart · 79 categories · 16 readers · three detail attempts' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Verify Keemart product titles without delivery","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
+run-name: ${{ github.event.head_commit.message == 'Verify Keemart product titles without delivery' && 'Keemart same-emulator product photos and links without delivery' || github.event.head_commit.message == 'Verify Keemart eligible product details' && 'Keemart native product details test' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Verify Keemart product titles without delivery"]'), github.event.head_commit.message)) && 'Keemart · 79 categories · 16 readers · direct product alerts' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Verify Keemart product titles without delivery","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
 
 on:
   push:
@@ -350,6 +350,7 @@ jobs:
           KEEMART_TELEGRAM_BOT_TOKEN: ${{ secrets.KEEMART_TELEGRAM_BOT_TOKEN }}
           KEEMART_TELEGRAM_TOPIC_ID: "45295"
           KEEMART_LEDGER_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEETA_SCREEN_PUBLIC_KEY: MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9WuqhkadqSumbrJHZpxY+0LgrsjsmaZdQjS2eJENkHnZqP5ZOdcOGfJddUkwK075J5b2TvpWdskORoJbyF3gb46F9pSGfUlhL2HIleB4sxFscjbOXOm+J7wYjm4iqKMdV9xbCZe9RKltwfRb/M+M7BKBhKPEJmaaE0dteWNwwskjA52onnxuMZdgKdNrCaTo7iiynJNoIcJwCBMcEo2wcHiwk2jmzbcPgBUs+HgixFMY+/f103kz80GCjoAxlTda0JCROvcFnlgyTlsRQf6RmR2P/Y4zuOq6YpplloAkcq2137iHvjOe/XWN50mQuIwSLg+yL2TVKvrP59qQMwylLOa4n3kpEldW5W6V6jSb11k9aCjdB5XXy38LgifXVJLe+g+tnRdmv5beui2PBTAZbxDMhGfI1A8K68YkBOEQaUBLWKaUShYCIraVADKaupvTknyWAkq6yhi5bKFTv5eLilIsQ/qlKmyFeDtMKUNIPKBY1t/xxHUUE4e42KU0E25XAgMBAAE=
         run: |
           umask 077
           cat >"$RUNNER_TEMP/keeta-alert-worker.cjs" <<'JS'
@@ -632,6 +633,7 @@ jobs:
                   throw error;
                 }
                 const received = photo ? result.result.caption : result.result.text;
+                captionMatched = received === caption;
                 console.log(received === caption ? "Keemart Telegram message text confirmed intact."
                   : "Keemart Telegram accepted the message, but returned different caption text.");
                 if (photo) {
@@ -669,6 +671,32 @@ jobs:
               }
             }
             return { messageId: await send(caption), mode: "text" };
+          }
+
+          let receiptDone = false, captionMatched = false;
+          async function saveFirstReceipt(row, caption, photoName, messageId) {
+            if (receiptDone || !captionMatched || !photoName || photoName !== row.details?.photo) return;
+            const path = ledgerBase + "/contents/scans/" + process.env.GITHUB_RUN_ID + "/first-detail.enc.json";
+            const options = { headers: ledgerHeaders, signal: AbortSignal.timeout(9000) };
+            const prior = await fetch(path+"?ref="+ledgerBranch,options);
+            if (prior.ok) { receiptDone=true; return; }
+            if (prior.status!==404) return;
+            const crypto = require("node:crypto");
+            const key = crypto.randomBytes(32), nonce = crypto.randomBytes(12);
+            const cipher = crypto.createCipheriv("aes-256-gcm",key,nonce);
+            const photo = await readFile(file("keeta-alert-previews/"+photoName));
+            if (createHash("sha256").update(photo).digest("hex")+".png" !== photoName) return;
+            const proof = { caption, messageId, sku:row.details.product_id, name:row.details.name,
+              current:row.current, original:row.original, percent:row.percent, photoName };
+            const preview = require("node:child_process").execFileSync("/usr/bin/python3",
+              ["-c","from PIL import Image;import sys,io;im=Image.open(io.BytesIO(sys.stdin.buffer.read()));im.thumbnail((480,875));im.convert('RGB').save(sys.stdout.buffer,'JPEG',quality=90)"],{input:photo});
+            const ciphertext = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(proof)+"\n")),cipher.update(preview),cipher.final()]);
+            const recipient = crypto.createPublicKey({ key:Buffer.from(process.env.KEETA_SCREEN_PUBLIC_KEY,"base64"), format:"der",type:"spki" });
+            const wrapped = crypto.publicEncrypt({key:recipient,oaepHash:"sha256",padding:crypto.constants.RSA_PKCS1_OAEP_PADDING},key);
+            const data = {key:wrapped.toString("base64"),nonce:nonce.toString("base64"),tag:cipher.getAuthTag().toString("base64"),ciphertext:ciphertext.toString("base64")};
+            const saved = await fetch(path,{method:"PUT",headers:ledgerHeaders,signal:AbortSignal.timeout(12000),
+              body:JSON.stringify({message:"Record encrypted Keemart delivery check",branch:ledgerBranch,content:Buffer.from(JSON.stringify(data)).toString("base64")})});
+            receiptDone = saved.ok || saved.status===422;
           }
 
           async function poll() {
@@ -765,6 +793,7 @@ jobs:
                   if (mode === "photo" && previewId) console.log("Keemart alert preview: " + previewId + ".");
                   try {
                     await confirmLedgerDelivery(key, reservation);
+                    if (product) await saveFirstReceipt(row,caption,photoName,messageId).catch(()=>console.warn("Optional delivery check unavailable."));
                   } catch {
                     console.warn("Keemart alert was delivered; its durable reservation still prevents repeats.");
                   }
