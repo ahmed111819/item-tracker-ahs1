@@ -2352,10 +2352,20 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             split = urlsplit(url)
             return urlunsplit((split.scheme, split.netloc, split.path, "", ""))
 
-        def save_detail_photo(capture):
+        def save_detail_photo(capture, verified=False):
             import hashlib
             if not detail_share_icon(capture):
-                return None
+                if not verified:
+                    return None
+                # A dark product image can obscure the share glyph. Check the detail footer instead.
+                with Image.open(io.BytesIO(capture)) as original:
+                    small=card_analysis_image(original.convert("RGB"))
+                    if small.size!=(320,640):
+                        return None
+                    greens=[sum(g>115 and g>r+55 and g>b+40 for r,g,b in
+                                small.crop((x,565,x+130,600)).getdata()) for x in (15,175)]
+                    if max(greens)<2200:
+                        return None
             with Image.open(io.BytesIO(capture)) as source:
                 photo = source.crop((0, source.height * 9 // 192, source.width,
                                      source.height * 184 // 192)).convert("RGB")
@@ -2405,7 +2415,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             if names_probe and offer:
                 record_issue("title-card-"+str(offer[1])+"-"+str(bounds[0]), category, capture)
             current = capture_scan_screen(timeout=6)
-            if not same_grid_content(anchor, grid_fingerprint(current)):
+            if not same_offer_viewport(anchor, grid_fingerprint(current)):
                 nearby = nearby_offer_viewport(anchor, current, category)
                 if not nearby:
                     return None,False,None
@@ -2427,6 +2437,10 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 for detail_attempt in range(4 if direct_scan else 3):
                     nodes = keeta_ui(compressed_only=detail_attempt<2, dump_timeout=6)
                     details = native_product_details(nodes, offer)
+                    if not details and detail_attempt==3 and offer:
+                        footer_text = " ".join(visible_labels(nodes)).translate(normalized_digits)
+                        print("- Detail verification failed: cart",bool(re.search(r"السلة|add to cart|add to basket",footer_text,re.I)),
+                              "current",offer[1] in footer_text,"old",offer[2] in footer_text,flush=True)
                     if names_probe and (details or detail_attempt == 3):
                         print("- Title check detail:", details and details["name"], "labels:", len(visible_labels(nodes)), flush=True)
                         record_issue("title-detail-"+str(offer[1])+"-"+str(bounds[0]), category, capture_scan_screen(timeout=6))
@@ -2438,11 +2452,11 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     if detail_pilot:
                         record_issue("verified-product-details", category, detail_screen)
                     if sku_alert_scan:
-                        details["photo"] = save_detail_photo(detail_screen)
+                        details["photo"] = save_detail_photo(detail_screen, verified=True)
                         if direct_scan and not details["photo"]:
                             for _ in range(2):
                                 time.sleep(.7)
-                                details["photo"] = save_detail_photo(capture_scan_screen(timeout=6))
+                                details["photo"] = save_detail_photo(capture_scan_screen(timeout=6), verified=True)
                                 if details["photo"]:
                                     break
                 if details and (product_link_probe or sku_alert_scan or not details["share_link"]):
@@ -3592,7 +3606,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
 
             if optimize_grid:
                 from itertools import count
-                pages = range(36 if category=="Vegetables" else 24) if names_probe else count()
+                pages = range(35) if names_probe else count()
             else:
                 pages = range(4 if speed_check else 70 if full_scan else 28)
             from collections import deque
@@ -3763,7 +3777,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                 inspect_frame = any(colored_discount_badges(badge_screen, column,cols)[1] for column in range(cols))
                                 if names_probe:
                                     print("- Layout",category,page,cols,inspect_frame,flush=True)
-                                    if page<8 and category in ("Vegetables","Sauces & Dressings"):
+                                    if page<3:
                                         record_issue("layout-"+str(page),category,capture)
                             if inspect_frame:
                                 while queue:
@@ -4396,7 +4410,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     all_names = coverage["planned_categories"]
                     if len(set(all_names)) != 79:
                         raise SystemExit(64)
-                    plan = ["Vegetables","Perfumes"] if names_probe else ["Skin & Face Care#head","Skin & Face Care#tail"] if demo else balanced_ribbon_parts(all_names,0)
+                    plan = ["Skin & Face Care","Body & Shower","Perfumes"] if names_probe else ["Skin & Face Care#head","Skin & Face Care#tail"] if demo else balanced_ribbon_parts(all_names,0)
                     def initialize(groups):
                         if groups:
                             return None
@@ -5509,6 +5523,24 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             queued_cards.add(offer)
             return True
 
+        def same_packaging(first,second):
+            # Compare only the center, excluding RTL/LTR badges and the add button.
+            from base64 import b64decode
+            if not first or not second:
+                return False
+            a,b = b64decode(first),b64decode(second)
+            if len(a)!=432 or len(b)!=432:
+                return False
+            outer = inner = 0
+            for y in range(1,11):
+                for x in range(2,10):
+                    i = (12*y+x)*3
+                    diff = sum(abs(a[i+k]-b[i+k]) for k in range(3))
+                    outer += diff
+                    if 3<=x<9:
+                        inner += diff
+            return outer<=240*3.6 and inner<=180*2.5
+
         def sent_before(work):
             import hashlib
             from scripts.keemart_work import same_card
@@ -5551,6 +5583,18 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 if direct_scan or bucket not in queue_api.prior_buckets:
                     queue_api.prior_buckets[bucket] = read_ledger("visual-offers/"+bucket)
                 rows = queue_api.old_photos.get(price,[])+queue_api.prior_buckets[bucket]
+                if direct_scan and not names_probe:
+                    if any(not row.get("product_key") and same_packaging(work.get("colors"),row.get("colors")) for row in rows):
+                        return True
+                    # Strike-through OCR sometimes changes only the final cent digit.
+                    if not rows and work.get("visual") and work.get("colors"):
+                        now,old = map(int,price.split(":"))
+                        if old%10 not in (0,5):
+                            nearby = str(now)+":"+str(old//10*10)
+                            alias = hashlib.sha256(nearby.encode()).hexdigest()
+                            previous=read_ledger("visual-offers/"+alias)
+                            if any(row.get("hash")==work["visual"] and same_packaging(work["colors"],row.get("colors")) for row in previous):
+                                return True
                 if direct_scan and not rows:
                     key = key_for(data)
                     if read_ledger("delivered/"+key[:2]+"/"+key):
