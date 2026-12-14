@@ -1,5 +1,5 @@
 name: Android emulator check
-run-name: ${{ github.event.head_commit.message == 'Verify Keemart eligible product details' && 'Keemart native product details test' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips"]'), github.event.head_commit.message)) && 'Keemart full scan · balanced cached runners' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
+run-name: ${{ github.event.head_commit.message == 'Verify Keemart eligible product details' && 'Keemart native product details test' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message)) && 'Keemart full scan · balanced cached runners' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
 
 on:
   push:
@@ -136,7 +136,7 @@ jobs:
 
   prepare-keeta-bundle:
     name: Prepare one encrypted Keeta installer
-    if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
+    if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -254,22 +254,22 @@ jobs:
     needs: prepare-keeta-bundle
     if: ${{ !cancelled() && (needs.prepare-keeta-bundle.result == 'success' || needs.prepare-keeta-bundle.result == 'skipped') && !(github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Send one Keemart Telegram delivery test') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
+    timeout-minutes: ${{ github.event.head_commit.message == 'Validate split Keemart skincare coverage and links' && 75 || 350 }}
     permissions:
       contents: write
     strategy:
       fail-fast: false
       matrix:
-        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || github.event.head_commit.message == 'Discover Keemart Skin section chips') && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
+        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Validate split Keemart skincare coverage and links' && '[0,1,2,3,4]' || github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || github.event.head_commit.message == 'Validate split Keemart skincare coverage and links') && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
     steps:
       - name: Restore shared encrypted installer
-        if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
+        if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: ${{ runner.temp }}/keeta-resume-bundle.enc
           key: keeta-verified-encrypted-8cab64bc-v1
       - name: Decrypt and verify the shared installer
-        if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
+        if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
         shell: bash
         env:
           KEETA_ORACLE_DOWNLOAD: ${{ secrets.KEETA_ORACLE_DOWNLOAD }}
@@ -343,7 +343,7 @@ jobs:
           fi
 
       - name: Start Telegram alert worker
-        if: ${{ github.event.head_commit.message != 'Discover Keemart Skin section chips' && github.event.head_commit.message != 'Verify Keemart product share control' && github.event.head_commit.message != 'Benchmark fast Keemart on Makeup and Cookies' && github.event.head_commit.message != 'Benchmark Arabic Keemart Makeup baseline' && github.event.head_commit.message != 'Validate Keemart speed on the same emulator' && (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' || (github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts))) || (github.event_name == 'push' && contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message))) }}
+        if: ${{ github.event.head_commit.message != 'Validate split Keemart skincare coverage and links' && github.event.head_commit.message != 'Verify Keemart product share control' && github.event.head_commit.message != 'Benchmark fast Keemart on Makeup and Cookies' && github.event.head_commit.message != 'Benchmark Arabic Keemart Makeup baseline' && github.event.head_commit.message != 'Validate Keemart speed on the same emulator' && (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' || (github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts))) || (github.event_name == 'push' && contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message))) }}
         shell: bash
         env:
           KEEMART_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
@@ -761,7 +761,7 @@ jobs:
           nohup node "$RUNNER_TEMP/keeta-alert-worker.cjs" >"$RUNNER_TEMP/keeta-alert-worker.log" 2>&1 </dev/null &
 
       - name: Install the verified card OCR engine
-        if: ${{ github.event_name == 'push' && (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) }}
+        if: ${{ github.event_name == 'push' && (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) }}
         shell: bash
         run: |
           ocr="$RUNNER_TEMP/keeta-card-ocr"
@@ -819,20 +819,20 @@ jobs:
           KEETA_CHECK_MODE: ${{ (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan' && 'catalog-alerts') || (github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu' && 'locale-probe') || (github.event_name == 'push' && github.event.head_commit.message == 'Verify the Arabic Keemart flower grid from Account language settings' && 'catalog-alerts') || ((github.event.head_commit.message == 'Start the timed full Keemart category scan' || github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || inputs.check_mode == 'full-catalog') && 'catalog-alerts') || (inputs.check_mode == 'arabic-flower-check' && 'catalog-alerts') || inputs.check_mode || 'catalog-benchmark' }}
           KEETA_SWIPE_PROBE: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify the Keemart top category strip' }}
           KEETA_TAB_THEME_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' }}
-          KEETA_SEQUENTIAL_RIBBON_CHECK: ${{ inputs.check_mode == 'sequential-ribbon-check' || (github.event_name == 'push' && contains(fromJSON('["Test sequential Keemart ribbon browsing","Verify Keemart mobile accessories tab","Capture the complete Keemart category strip","Run ten Keemart categories with Telegram alerts","Benchmark Keemart product readers","Benchmark queued Keemart readers","Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators","Resume Keemart full scan first half","Resume Keemart first half from poultry"]'), github.event.head_commit.message)) }}
-          KEETA_FULL_QUEUE_SCAN: ${{ github.event_name == 'push' && (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) }}
-          KEEMART_CHECKPOINT_TOKEN: ${{ github.event_name == 'push' && (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry') && secrets.GITHUB_TOKEN || '' }}
-          KEEMART_DISCOVER_SKIN: ${{ github.event.head_commit.message == 'Discover Keemart Skin section chips' }}
-          KEEMART_RECOVERY_GROUPS: ${{ (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || github.event.head_commit.message == 'Discover Keemart Skin section chips') && '[["Skin & Face Care"]]' || '[]' }}
+          KEETA_SEQUENTIAL_RIBBON_CHECK: ${{ inputs.check_mode == 'sequential-ribbon-check' || (github.event_name == 'push' && contains(fromJSON('["Test sequential Keemart ribbon browsing","Verify Keemart mobile accessories tab","Capture the complete Keemart category strip","Run ten Keemart categories with Telegram alerts","Benchmark Keemart product readers","Benchmark queued Keemart readers","Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators","Resume Keemart full scan first half","Resume Keemart first half from poultry"]'), github.event.head_commit.message)) }}
+          KEETA_FULL_QUEUE_SCAN: ${{ github.event_name == 'push' && (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) }}
+          KEEMART_CHECKPOINT_TOKEN: ${{ github.event_name == 'push' && (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry') && secrets.GITHUB_TOKEN || '' }}
+          KEEMART_SKIN_SPLIT: ${{ github.event.head_commit.message == 'Validate split Keemart skincare coverage and links' }}
+          KEEMART_RECOVERY_GROUPS: ${{ (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || github.event.head_commit.message == 'Validate split Keemart skincare coverage and links') && '[["Skin & Face Care"]]' || '[]' }}
           KEEMART_RESUME_RUN: ${{ github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '49122130606' || github.event.head_commit.message == 'Continue both Keemart parts past blocked categories' && '48577824437' || github.event.head_commit.message == 'Resume both Keemart scan parts from checkpoint' && '48554902529' || '' }}
           KEEMART_SPEED_VALIDATION: ${{ contains(fromJSON('["Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator"]'), github.event.head_commit.message) }}
           KEEMART_PAIRED_VALIDATION: ${{ github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
           KEEMART_DETAIL_PILOT: ${{ contains(fromJSON('["Verify Keemart eligible product details","Verify Keemart product share control"]'), github.event.head_commit.message) }}
           KEEMART_LINK_PROBE: ${{ github.event.head_commit.message == 'Verify Keemart product share control' }}
-          KEEMART_SKU_ALERTS: ${{ github.event.head_commit.message == 'Verify Keemart eligible product details' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips"]'), github.event.head_commit.message)) }}
+          KEEMART_SKU_ALERTS: ${{ github.event.head_commit.message == 'Verify Keemart eligible product details' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message)) }}
           KEEMART_ALERT_PROBE: ${{ contains(fromJSON('["Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) }}
           KEETA_RIBBON_PART: ${{ matrix.ribbon_part }}
-          KEETA_RIBBON_PART_COUNT: ${{ (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips"]'), github.event.head_commit.message)) && '8' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '4' || '2' }}
+          KEETA_RIBBON_PART_COUNT: ${{ (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message)) && '8' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '4' || '2' }}
           KEETA_RIBBON_RESUME_OFFSET: ${{ github.event.head_commit.message == 'Resume Keemart first half from poultry' && '2' || '0' }}
           KEETA_QUEUE_BENCHMARK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Benchmark queued Keemart readers' }}
           KEETA_READER_BENCHMARK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Benchmark Keemart product readers' }}
@@ -844,7 +844,7 @@ jobs:
           KEETA_FLOWER_CHECK: ${{ (github.event_name == 'push' && github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader') || inputs.check_mode == 'arabic-flower-check' }}
           KEETA_SPEED_CHECK: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Measure Keemart category navigation recovery' }}
           KEETA_FULL_SCAN: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' }}
-          KEETA_FULL_ALERTS: ${{ (github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) || (github.event_name == 'push' && contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message))) }}
+          KEETA_FULL_ALERTS: ${{ (github.run_attempt == '1' && ((github.event_name == 'push' && ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts')) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) || (github.event_name == 'push' && contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message))) }}
           KEETA_SCREEN_PUBLIC_KEY: MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9WuqhkadqSumbrJHZpxY+0LgrsjsmaZdQjS2eJENkHnZqP5ZOdcOGfJddUkwK075J5b2TvpWdskORoJbyF3gb46F9pSGfUlhL2HIleB4sxFscjbOXOm+J7wYjm4iqKMdV9xbCZe9RKltwfRb/M+M7BKBhKPEJmaaE0dteWNwwskjA52onnxuMZdgKdNrCaTo7iiynJNoIcJwCBMcEo2wcHiwk2jmzbcPgBUs+HgixFMY+/f103kz80GCjoAxlTda0JCROvcFnlgyTlsRQf6RmR2P/Y4zuOq6YpplloAkcq2137iHvjOe/XWN50mQuIwSLg+yL2TVKvrP59qQMwylLOa4n3kpEldW5W6V6jSb11k9aCjdB5XXy38LgifXVJLe+g+tnRdmv5beui2PBTAZbxDMhGfI1A8K68YkBOEQaUBLWKaUShYCIraVADKaupvTknyWAkq6yhi5bKFTv5eLilIsQ/qlKmyFeDtMKUNIPKBY1t/xxHUUE4e42KU0E25XAgMBAAE=
         run: |
           operation="$RUNNER_TEMP/keeta-scan-attempt.sh"
@@ -1233,6 +1233,8 @@ jobs:
           detail_pilot = os.environ.get("KEEMART_DETAIL_PILOT") == "true"
           product_link_probe = os.environ.get("KEEMART_LINK_PROBE") == "true"
           sku_alert_scan = os.environ.get("KEEMART_SKU_ALERTS") == "true"
+          skin_pilot = os.environ.get("KEEMART_SKIN_SPLIT") == "true"
+          coverage_only = skin_pilot and ribbon_part % 2 == 0
           recovery_groups = json.loads(os.environ.get("KEEMART_RECOVERY_GROUPS", "[]"))
           fast_grid = speed_validation and ribbon_part % 2 == 1
           use_fast_controls = speed_validation and not paired_validation
@@ -4495,23 +4497,111 @@ jobs:
                       coverage["queue_reader_benchmark"] = benchmark
                       save_progress()
 
-                  def scan_product_grid(category, category_started, *, entered_from_strip, retry=False, grid_deadline):
+                  skin_section_labels = [("لوشنات وكريمات", "لوشنات و كريمات", "lotions & creams", "lotions and creams")]
+
+                  def visible_skin_sections(capture):
+                      import csv
+                      from collections import defaultdict
+                      with Image.open(io.BytesIO(capture)) as shot:
+                          sw, sh = shot.size
+                          strip = shot.crop((0, sh * 129 // 640, sw, sh * 166 // 640)).convert("RGB")
+
+                      def read_words(tile, psm):
+                          scaled = tile.convert("L").resize((tile.width * 2, tile.height * 2), Image.Resampling.LANCZOS)
+                          bitmap = io.BytesIO()
+                          scaled.save(bitmap, format="PNG")
+                          try:
+                              result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", str(psm), "-l", "ara+eng", "tsv"],
+                                                      input=bitmap.getvalue(), capture_output=True, timeout=6, check=True)
+                          except subprocess.SubprocessError:
+                              return []
+                          return [word for word in csv.DictReader(io.StringIO(result.stdout.decode(errors="replace")), delimiter="\t")
+                                  if word["level"] == "5" and arabic_tab_key(word["text"])]
+
+                      alternatives = {arabic_tab_key(text): slot for slot, labels in enumerate(skin_section_labels) for text in labels}
+                      matches = {}
+                      lines = defaultdict(list)
+                      for word in read_words(strip, 11):
+                          lines[tuple(word[k] for k in ("block_num", "par_num", "line_num"))].append(word)
+                      for words in lines.values():
+                          words.sort(key=lambda w: int(w["left"]), reverse=arabic_catalog)
+                          for i in range(len(words)):
+                              for count in range(1, min(4, len(words) - i) + 1):
+                                  label_words = words[i:i + count]
+                                  key = arabic_tab_key(" ".join(w["text"] for w in label_words))
+                                  if key in alternatives:
+                                      x0 = min(int(w["left"]) for w in label_words)
+                                      x1 = max(int(w["left"]) + int(w["width"]) for w in label_words)
+                                      slot = alternatives[key]
+                                      matches[slot] = (slot, (x0 + x1) // 4, sh * 149 // 640, False)
+
+                      # Isolate the selected chip's text from its green border.
+                      borders = []
+                      for y0, y1 in ((1, strip.height // 3), (strip.height * 2 // 3, strip.height - 1)):
+                          best = (0, 0, 0, 0)
+                          for y in range(y0, y1):
+                              start = None
+                              for x in range(sw + 1):
+                                  red, green, blue = strip.getpixel((x, y)) if x < sw else (0, 0, 0)
+                                  is_border = green >= 95 and green - red >= 40 and green - blue >= 20
+                                  if is_border and start is None:
+                                      start = x
+                                  if not is_border and start is not None:
+                                      if x - start > best[0]:
+                                          best = (x - start, start, x, y)
+                                      start = None
+                          borders.append(best)
+                      top, bottom = borders
+                      overlap = min(top[2], bottom[2]) - max(top[1], bottom[1])
+                      if overlap >= sw * .065:
+                          left, right = max(0, min(top[1], bottom[1]) - sw * 3 // 100), min(sw, max(top[2], bottom[2]) + sw * 3 // 100)
+                          margin = max(2, strip.height // 9)
+                          tile = strip.crop((left, top[3] + margin, right, bottom[3] - margin))
+                          words = sorted(read_words(tile, 7), key=lambda w: int(w["left"]), reverse=arabic_catalog)
+                          key = arabic_tab_key(" ".join(w["text"] for w in words))
+                          if key in alternatives:
+                              slot = alternatives[key]
+                              matches[slot] = (slot, (left + right) // 2, sh * 149 // 640, True)
+                      return list(matches.values())
+
+                  def open_skin_section(slot):
+                      if slot is None:
+                          return True
+                      for attempt in range(12):
+                          screen = capture_scan_screen(timeout=6)
+                          tabs = visible_skin_sections(screen)
+                          target = next((tab for tab in tabs if tab[0] == slot), None)
+                          if target:
+                              if target[3]:
+                                  return True
+                              if try_android_input("tap", str(target[1]), str(target[2])):
+                                  time.sleep(1.2)
+                                  screen = capture_scan_screen(timeout=6)
+                                  if any(tab[0] == slot and tab[3] for tab in visible_skin_sections(screen)):
+                                      return True
+                          else:
+                              # Sweep toward hidden chips, then reverse once.
+                              forward = attempt < 6
+                              left, right = width * 17 // 100, width * 83 // 100
+                              x0, x1 = (left, right) if forward == arabic_catalog else (right, left)
+                              y = height * 149 // 640
+                              if not try_android_input("swipe", str(x0), str(y), str(x1), str(y), "420"):
+                                  break
+                              time.sleep(.5)
+                      return False
+
+                  def position_digest(capture):
+                      from hashlib import sha256
+                      return sha256(grid_fingerprint(capture)).hexdigest()
+
+                  def scan_product_grid(category, category_started, *, entered_from_strip, retry=False, grid_deadline, position_checkpoint=None):
                       global ocr_card_count, skipped_badges
-                      if os.environ.get("KEEMART_DISCOVER_SKIN") == "true" and category == "Skin & Face Care":
-                          for index in range(9):
-                              shot = capture_scan_screen(timeout=6)
-                              record_issue(f"skin-section-choices-{index}", category, shot)
-                              print("- Skin section labels: " + " | ".join(visible_labels(keeta_ui(compressed_only=False, dump_timeout=6))[:55]), flush=True)
-                              if index == 8:
-                                  break
-                              left, right = width * 15 // 100, width * 85 // 100
-                              x0, x1 = (left, right) if (index < 4) == arabic_catalog else (right, left)
-                              y = height * 150 // 640
-                              if not try_android_input("swipe", str(x0), str(y), str(x1), str(y), "400"):
-                                  break
-                              time.sleep(1)
-                          raise SystemExit(0)
                       grid_started = time.monotonic()
+                      if skin_pilot and category == "Skin & Face Care" and ribbon_part in (2, 3) and not open_skin_section(0):
+                          record_issue("skin-middle-chip-not-verified", category)
+                          raise SystemExit("Could not verify the lotions and creams section before scanning.")
+                      section_probe = {}
+                      stop_at_middle = skin_pilot and category == "Skin & Face Care" and ribbon_part in (0, 1)
                       category_cards = set()
                       previous_frame = None
                       previous_expansion = None
@@ -4562,6 +4652,59 @@ jobs:
                       benchmark_samples = []
                       guarded_swipes = 0
                       guarded_backfills = 0
+                      remember_position = position_checkpoint is not None and coverage_only
+                      position_key = category
+                      trace = []
+                      rows_by_page = {}
+                      candidates_seen = set()
+                      previous_trace, position_sha = position_checkpoint.load_position(position_key) if remember_position else ([], None)
+                      replayed_actions = 0
+                      saved_actions = len(previous_trace)
+                      save_time = time.monotonic()
+
+                      def save_position(force=False):
+                          nonlocal position_sha, saved_actions, save_time
+                          if not remember_position or not trace or (not force and
+                                  (len(trace) - saved_actions < 24 or time.monotonic() - save_time < 40)):
+                              return
+                          ready = []
+                          for page_id, digest, gesture in trace:
+                              if page_id not in rows_by_page:
+                                  break
+                              ready.append([digest, list(gesture), rows_by_page[page_id]])
+                          if len(ready) <= saved_actions:
+                              return
+                          updated = position_checkpoint.write_position(position_key, ready, position_sha)
+                          if updated:
+                              position_sha, saved_actions, save_time = updated, len(ready), time.monotonic()
+                              if skin_pilot and ribbon_part == 0 and not force and saved_actions >= 24:
+                                  proof = alert_report.parent / "keeta-position-restart-pilot"
+                                  if not proof.exists():
+                                      proof.touch()
+                                      print("- Pilot restart after saving a verified category position.", flush=True)
+                                      raise SystemExit(75)
+
+                      if remember_position and previous_trace:
+                          for index, (digest, gesture, old_rows) in enumerate(previous_trace):
+                              fresh = capture_scan_screen(timeout=6)
+                              if position_digest(fresh) != digest or not try_android_input(*gesture):
+                                  pending_capture = fresh
+                                  break
+                              category_cards.update((name, tuple(prices)) for name, prices in old_rows)
+                              trace.append((index - len(previous_trace), digest, gesture))
+                              rows_by_page[index - len(previous_trace)] = old_rows
+                              if gesture[0] == "tap":
+                                  expansions += 1
+                                  time.sleep(4)
+                              else:
+                                  time.sleep(.65)
+                              replayed_actions += 1
+                          if replayed_actions:
+                              print(f"- Restored {replayed_actions} verified viewport movements for {category}.", flush=True)
+                          if replayed_actions < len(previous_trace):
+                              print("- Saved viewport no longer matches; continuing from the last verified position.", flush=True)
+                              saved_actions = replayed_actions
+
                       if optimize_grid:
                           from itertools import count
                           pages = count()
@@ -4612,6 +4755,10 @@ jobs:
                           if after_more:
                               more_result_rows += len(new_rows)
                           category_cards.update(rows)
+                          if remember_position:
+                              rows_by_page[page_number] = sorted(new_rows)
+                          if skin_pilot:
+                              candidates_seen.update(eligible)
                           print(f"- Grid {category} page {page_number}: {len(new_rows)} new price cards.", flush=True)
                           return eligible
 
@@ -4682,9 +4829,11 @@ jobs:
                                   duplicate = read_cache["hits"] > cache_hits
                                   if duplicate:
                                       queue_metrics["duplicate_frames_skipped"] += 1
+                                      if remember_position:
+                                          rows_by_page[page + 1] = []
                                   else:
                                       inspect_frame = detail_pilot
-                                      if sku_alert_scan and not inspect_frame:
+                                      if sku_alert_scan and not coverage_only and not inspect_frame:
                                           with Image.open(io.BytesIO(capture)) as source:
                                               badge_screen = card_analysis_image(source.convert("RGB"))
                                           inspect_frame = any(colored_discount_badges(badge_screen, column)[1] for column in range(3))
@@ -4752,7 +4901,7 @@ jobs:
                                                   print("- Keemart detail trial result: " + json.dumps({
                                                       "name": details["name"], "size": details["size"],
                                                       "product_id_exposed": bool(details["product_id"]),
-                                                      "product_id": details["product_id"] if product_link_probe else None,
+                                                      "product_id": details["product_id"] if product_link_probe or skin_pilot else None,
                                                       "official_link_exposed": bool(details["share_link"]),
                                                       "share_control_opened": details.get("share_control_opened", False),
                                                       "copy_link_pressed": details.get("copy_link_pressed", False),
@@ -4860,6 +5009,16 @@ jobs:
                                           unchanged = 0
                                       time.sleep(4)
                                       continue
+                              if stop_at_middle:
+                                  with Image.open(io.BytesIO(capture)) as shot:
+                                      band = shot.crop((0, height * 129 // 640, width, height * 166 // 640))
+                                      band = band.convert("RGB").resize((64, 12)).tobytes()
+                                  if band not in section_probe:
+                                      section_probe[band] = any(tab[0] == 0 and tab[3] for tab in visible_skin_sections(capture))
+                                  if section_probe[band]:
+                                      stop_reason = "skin_middle_boundary"
+                                      record_issue("skin-middle-boundary", category, capture)
+                                      break
                               if unchanged >= 2:
                                   stop_reason = "no_screen_movement"
                                   print(f"- Grid {category}: no screen movement after two scrolls.", flush=True)
@@ -4897,6 +5056,9 @@ jobs:
                                   stop_reason = "swipe_failed"
                                   record_issue("grid-swipe-failed", category, capture)
                                   break
+                              if remember_position:
+                                  trace.append((page + 1, position_digest(capture), gesture))
+                                  save_position()
                               if optimize_grid:
                                   pending_capture, seconds, early = wait_for_grid_to_settle(frame)
                                   settle_times.append((round(seconds, 4), early))
@@ -4932,6 +5094,15 @@ jobs:
                           while queue:
                               collect_queued_frame()
                           queue_metrics["final_drain_seconds"] = round(time.monotonic() - drain_started, 3)
+                      save_position(force=True)
+                      if skin_pilot:
+                          print("- Skin lane result: " + json.dumps({
+                              "role": "coverage" if coverage_only else "links", "worker": ribbon_part,
+                              "state": stop_reason, "cards": len(category_cards), "more": expansions,
+                              "candidates": len(candidates_seen), "verified_links": detail_links,
+                              "resumed_movements": replayed_actions, "saved_movements": saved_actions,
+                              "seconds": round(time.monotonic() - grid_started, 1),
+                          }), flush=True)
                       if category == "Fruits & Flowers" and last_flowers >= 0 and not expansions and not speed_check:
                           record_issue("more-not-found", category)
                       print(f"- Grid {category}: {expansions} Show more buttons selected.", flush=True)
@@ -4949,6 +5120,8 @@ jobs:
                               "possible_high_discount_viewports": high_discount_views,
                               "verified_alert_count": len(verified_category_alerts),
                               "alert_rejections": alert_rejections,
+                              "resumed_movements": replayed_actions,
+                              "saved_movements": saved_actions,
                               "detail_checks": completed_detail_checks,
                               "detail_attempts": len(detail_attempted),
                               "detail_links": detail_links,
@@ -5140,9 +5313,41 @@ jobs:
                                   return {}, None
                               raise
 
+                      def position_url(self, category):
+                          from hashlib import sha256
+                          key = sha256(category.encode()).hexdigest()[:16]
+                          return self.url.removesuffix(".json") + f"-positions/{key}.json"
+
+                      def load_position(self, category):
+                          try:
+                              req = self.request(self.position_url(category) + "?ref=" + self.branch, headers=self.headers)
+                              with self.urlopen(req, timeout=8) as response:
+                                  item = json.load(response)
+                              state = json.loads(self.b64decode(item["content"]))
+                              if state.get("version") == 1 and state.get("category") == category:
+                                  return state["steps"], item["sha"]
+                              return [], item["sha"]
+                          except (OSError, ValueError, KeyError):
+                              return [], None
+
+                      def write_position(self, category, trace, sha):
+                          state = {"version": 1, "category": category, "steps": trace}
+                          data = self.b64encode(json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode()).decode()
+                          payload = {"message": "Save Keemart category position", "branch": self.branch, "content": data}
+                          if sha:
+                              payload["sha"] = sha
+                          try:
+                              req = self.request(self.position_url(category), method="PUT", headers=self.headers,
+                                                 data=json.dumps(payload).encode())
+                              with self.urlopen(req, timeout=8) as response:
+                                  return json.load(response)["content"]["sha"]
+                          except (OSError, ValueError, KeyError):
+                              print("- The category position could not be saved on this attempt.", flush=True)
+                              return None
+
                       def mark_complete(self, category, row):
                           self.completed[category] = {
-                              "status": "no_screen_movement",
+                              "status": row.get("status", "no_screen_movement"),
                               "products_visible": bool(row.get("products_visible")),
                               "card_reads": len(row.get("cards", [])),
                               "more_presses": row.get("more_presses", 0),
@@ -5232,7 +5437,7 @@ jobs:
                               for source_run, source_part in (("49122130606", 0), ("49142155964", 0)):
                                   completed, _ = checkpoint.read(f"{parent}/scans/{source_run}/part-{source_part}.json")
                                   for category, row in completed.items():
-                                      if category in assigned and category not in checkpoint.completed and os.environ.get("KEEMART_DISCOVER_SKIN") != "true":
+                                      if category in assigned and category not in checkpoint.completed and not skin_pilot:
                                           checkpoint.completed[category] = row
                                           checkpoint.dirty = True
                           elif detail_pilot:
@@ -5270,7 +5475,7 @@ jobs:
                       if checkpoint:
                           for name in coverage["planned_categories"]:
                               row = checkpoint.completed.get(name)
-                              if isinstance(row, dict) and row.get("status") == "no_screen_movement":
+                              if isinstance(row, dict) and row.get("status") in ("no_screen_movement", "skin_middle_boundary"):
                                   passed.append(name)
                                   coverage["categories"][name] = dict(row, restored_from_checkpoint=True)
                           coverage["restored_completed_categories"] = list(passed)
@@ -5848,14 +6053,14 @@ jobs:
                                   appeared.add(category)
                                   if ten_category_pilot or full_queue_scan:
                                       scan_product_grid(category, time.monotonic(), entered_from_strip=category != "Fruits & Flowers",
-                                                        grid_deadline=trial_stop)
+                                                        grid_deadline=trial_stop, position_checkpoint=checkpoint)
                                       row = coverage["categories"][category]
                                       if full_queue_scan:
                                           row["ribbon_pass"] = pass_number
                                       lost_grid = row["status"] in {"returned_to_storefront", "swipe_failed", "unreadable_screen",
                                                                       "address_popup_blocked"}
                                       if checkpoint:
-                                          finished = row["status"] == "no_screen_movement" and not row["reader_queue"]["errors"]
+                                          finished = (row["status"] == "no_screen_movement" or (skin_pilot and row["status"] == "skin_middle_boundary")) and not row["reader_queue"]["errors"]
                                           if finished:
                                               checkpoint.mark_complete(category, row)
                                           elif not (detail_pilot and row["status"] == "detail_pilot_complete"):
@@ -5963,6 +6168,7 @@ jobs:
                           coverage["categories_with_incomplete_reads"] = [
                               name for name in coverage["planned_categories"]
                               if (coverage["categories"].get(name, {}).get("status") != "no_screen_movement"
+                                  and not (skin_pilot and coverage["categories"].get(name, {}).get("status") == "skin_middle_boundary")
                                   and not (detail_pilot and coverage["categories"].get(name, {}).get("status") == "detail_pilot_complete"))
                                  or coverage["categories"].get(name, {}).get("reader_queue", {}).get("errors")
                           ]
@@ -6772,7 +6978,9 @@ jobs:
 
           retry_delay=180
           if [[ "$KEEMART_SKU_ALERTS" == true ]]; then retry_delay=120; fi
-          scan_deadline=$((SECONDS + 320 * 60))
+          scan_budget_minutes=320
+          if [[ "$KEEMART_SKIN_SPLIT" == true ]]; then scan_budget_minutes=65; fi
+          scan_deadline=$((SECONDS + scan_budget_minutes * 60))
           while true; do
             remaining=$((scan_deadline - SECONDS))
             if (( remaining <= 0 )); then exit 124; fi
@@ -6792,7 +7000,7 @@ jobs:
           done
 
       - name: Drain and report Telegram alerts
-        if: ${{ github.event.head_commit.message != 'Verify Keemart product share control' && github.event.head_commit.message != 'Benchmark fast Keemart on Makeup and Cookies' && github.event.head_commit.message != 'Benchmark Arabic Keemart Makeup baseline' && github.event.head_commit.message != 'Validate Keemart speed on the same emulator' && always() && (github.run_attempt == '1' && ((github.event_name == 'push' && (github.event.head_commit.message == 'Run one verified Keemart deal scan' || ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts'))) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) || (github.event_name == 'push' && contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message))) }}
+        if: ${{ github.event.head_commit.message != 'Validate split Keemart skincare coverage and links' && github.event.head_commit.message != 'Verify Keemart product share control' && github.event.head_commit.message != 'Benchmark fast Keemart on Makeup and Cookies' && github.event.head_commit.message != 'Benchmark Arabic Keemart Makeup baseline' && github.event.head_commit.message != 'Validate Keemart speed on the same emulator' && always() && (github.run_attempt == '1' && ((github.event_name == 'push' && (github.event.head_commit.message == 'Run one verified Keemart deal scan' || ((github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts' || (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry'))) || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts'))) || (inputs.check_mode == 'full-catalog' && inputs.send_full_alerts)) || (github.event_name == 'push' && contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message))) }}
         shell: bash
         run: |
           touch "$RUNNER_TEMP/keeta-alerts-done"
@@ -6830,10 +7038,10 @@ jobs:
           retention-days: 2
 
       - name: Save full catalog timing and coverage
-        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check' || github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' || github.event.head_commit.message == 'Test sequential Keemart ribbon browsing' || github.event.head_commit.message == 'Verify Keemart mobile accessories tab' || github.event.head_commit.message == 'Capture the complete Keemart category strip' || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts' || github.event.head_commit.message == 'Benchmark Keemart product readers' || github.event.head_commit.message == 'Benchmark queued Keemart readers' || (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) || inputs.check_mode == 'sequential-ribbon-check') }}
+        if: ${{ always() && (github.event.head_commit.message == 'Start the timed full Keemart category scan' || (github.event_name == 'push' && github.event.head_commit.message == 'Run full Keemart scan with verified Telegram alerts') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'arabic-flower-check' || github.event.head_commit.message == 'Fix and verify the Arabic Keemart category reader' || github.event.head_commit.message == 'Measure Keemart category navigation recovery' || github.event.head_commit.message == 'Verify all Keemart category tabs without OCR' || inputs.check_mode == 'category-navigation-check' || github.event.head_commit.message == 'Verify Arabic Keemart tabs across category themes' || github.event.head_commit.message == 'Test sequential Keemart ribbon browsing' || github.event.head_commit.message == 'Verify Keemart mobile accessories tab' || github.event.head_commit.message == 'Capture the complete Keemart category strip' || github.event.head_commit.message == 'Run ten Keemart categories with Telegram alerts' || github.event.head_commit.message == 'Benchmark Keemart product readers' || github.event.head_commit.message == 'Benchmark queued Keemart readers' || (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) || inputs.check_mode == 'sequential-ribbon-check') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ${{ (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) && format('keeta-full-scan-{0}', matrix.ribbon_part) || 'keeta-full-scan' }}
+          name: ${{ (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) && format('keeta-full-scan-{0}', matrix.ribbon_part) || 'keeta-full-scan' }}
           path: ${{ runner.temp }}/keeta-full-scan.json
           if-no-files-found: warn
           retention-days: 2
@@ -6861,7 +7069,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ${{ (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Discover Keemart Skin section chips","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) && format('keeta-screen-encrypted-{0}', matrix.ribbon_part) || 'keeta-screen-encrypted' }}
+          name: ${{ (contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) || (github.event.head_commit.message == 'Resume Keemart full scan first half' || github.event.head_commit.message == 'Resume Keemart first half from poultry')) && format('keeta-screen-encrypted-{0}', matrix.ribbon_part) || 'keeta-screen-encrypted' }}
           path: |
             ${{ runner.temp }}/keeta-screen.encrypted.json
             ${{ runner.temp }}/keeta-encrypted-issues/*.encrypted.json
