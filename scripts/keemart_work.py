@@ -95,13 +95,13 @@ class CatalogWork:
                 return key, task
         return self.update(path, select)
 
-    def settle(self, path, key, generation, result=None, renew=False):
+    def settle(self, path, key, generation, result=None, renew=False, seconds=240):
         def apply(data):
             task = data[key]
             if task.get("owner") != self.worker or task["attempts"] != generation or task["state"] != "active":
                 return None
             if renew:
-                task["until"] = int(time.time()) + 240
+                task["until"] = int(time.time()) + seconds
             elif result is not None:
                 task.update(state="done", result=result, until=0)
             else:
