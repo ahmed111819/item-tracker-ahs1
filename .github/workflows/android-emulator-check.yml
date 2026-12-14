@@ -1,5 +1,5 @@
 name: Android emulator check
-run-name: ${{ github.event.head_commit.message == 'Verify Keemart product titles without delivery' && 'Keemart title check without delivery' || github.event.head_commit.message == 'Verify Keemart eligible product details' && 'Keemart native product details test' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Verify Keemart product titles without delivery"]'), github.event.head_commit.message)) && 'Keemart · 79 categories · 16 readers · verified details' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Verify Keemart product titles without delivery","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
+run-name: ${{ github.event.head_commit.message == 'Verify Keemart product titles without delivery' && 'Keemart title check without delivery' || github.event.head_commit.message == 'Verify Keemart eligible product details' && 'Keemart native product details test' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Verify Keemart product titles without delivery"]'), github.event.head_commit.message)) && 'Keemart · 79 categories · 16 readers · three detail attempts' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Verify Keemart product titles without delivery","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
 
 on:
   push:
@@ -668,7 +668,7 @@ jobs:
                 }
               }
             }
-            throw Object.assign(new Error("Verified details photo unavailable"), { rejected: true });
+            return { messageId: await send(caption), mode: "text" };
           }
 
           async function poll() {
@@ -701,7 +701,7 @@ jobs:
                 const previousKey = alertKey(row.name, current, original, row.percent);
                 const cardKey = visualAlertKey(row.visual, current, original, row.percent) || previousKey;
                 const product = linkedProduct(row.details);
-                if (!product || !row.details?.name?.trim() || !row.details?.photo) continue;
+                if (row.link_required && !product) continue;
                 const key = product?.key || cardKey;
                 if (attempted.has(key)) continue;
                 if (previousPhotos.keys.has(cardKey)) {
@@ -756,7 +756,7 @@ jobs:
                   ...(product ? ["", "🔗 " + product.link] : []),
                 ].join("\n");
                 try {
-                  const { messageId, mode, photoName } = await deliver(caption, [row.details.photo]);
+                  const { messageId, mode, photoName } = await deliver(caption, [row.details?.photo, row.photo]);
                   delivered.add(key);
                   deliveryTypes[mode]++;
                   const previewId = photoName || null;
