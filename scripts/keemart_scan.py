@@ -1800,7 +1800,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
         def full_card_bottom(screen, left, right, badge_top, next_badge):
             span = right - left
             footer = screen.height * 541 // 640
-            expected = badge_top + span * 200 // 100
+            expected = badge_top + span * 220 // 100
             stop = min(next_badge - 2, expected)
             # A pale thumbnail immediately below the text marks the next card.
             pixels = screen.load()
@@ -1813,7 +1813,18 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 pale_rows = pale_rows + 1 if pale >= span * .55 else 0
                 if pale_rows >= 3:
                     return y - 2
-            return stop if stop <= footer else None
+            # Keep the weight line without the next row. Short cards often end before the floating banner.
+            if stop > footer:
+                if footer < badge_top + span * 198 // 100:
+                    return None
+                gap = 0
+                for y in range(footer-1,badge_top + span * 197 // 100,-1):
+                    blank = all(min(pixels[x,y]) > 228 for x in range(left+5,right-5,2))
+                    gap = gap+1 if blank else 0
+                    if gap >= max(4,span//40):
+                        return y+gap
+                return None
+            return stop
 
         def read_colored_card_offers(capture, *, card_bounds=None, followup=None, rejections=None):
             import csv
@@ -3438,7 +3449,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             benchmark_samples = []
             guarded_swipes = 0
             guarded_backfills = 0
-            remember_position = position_checkpoint is not None and coverage_only and not from_middle
+            remember_position = position_checkpoint is not None and coverage_only
             def ribbon_signature(png):
                 with Image.open(io.BytesIO(png)) as shot:
                     w,h = shot.size
@@ -3454,7 +3465,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             after_tap = False
             blocked_buttons = set()
             boundary_seen = False
-            position_key = category
+            position_key = category + ("#tail" if from_middle else "")
             trace = []
             rows_by_page = {}
             candidates_seen = set()
@@ -3542,6 +3553,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         trace.append((page_id, digest, action))
                         rows_by_page[page_id] = old_rows
                         category_cards.update((name, tuple(prices)) for name, prices in old_rows)
+                        if from_middle and category_cards:
+                            seeking_middle = False
                         cursor += 1
                         replayed_actions = cursor
                     attempts += 1
@@ -3713,6 +3726,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         if seeking_middle and active_section == 0:
                             seeking_middle = False
                             print("- Reached the lotions and creams section by vertical scrolling.", flush=True)
+                    if seeking_middle and remember_position:
+                        rows_by_page[page + 1] = []
                     if full_queue_scan and not seeking_middle:
                         while queue and queue[0][0].done():
                             collect_queued_frame()
@@ -4983,6 +4998,10 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 pass_number = 1
                 while category is not None and time.monotonic() < trial_stop:
                     lost_grid = False
+                    if coverage_only and time.monotonic() >= checkpoint.renew_at:
+                        if not queue_api.settle("categories",*checkpoint.current_job,renew=True):
+                            return
+                        checkpoint.renew_at = time.monotonic()+95
                     if (category not in passed
                             and (not full_queue_scan or category in coverage["planned_categories"])
                             and (category != "Fruits & Flowers" or not full_queue_scan
@@ -4998,13 +5017,15 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                             if full_queue_scan:
                                 row["ribbon_pass"] = pass_number
                             lost_grid = row["status"] in {"returned_to_storefront", "swipe_failed", "unreadable_screen",
-                                                            "address_popup_blocked"}
+                                                            "address_popup_blocked", "active_category_changed"}
                             if checkpoint:
                                 finished = (row["status"] == "no_screen_movement" or (skin_pilot and row["status"] == "skin_middle_boundary")) and not row["reader_queue"]["errors"]
                                 if finished:
                                     checkpoint.mark_complete(category, row)
                                 elif not (detail_pilot and row["status"] == "detail_pilot_complete"):
                                     passed.pop()
+                                    if coverage_only:
+                                        break
                                     print(f"- Deferring incomplete category {category}; continuing the ribbon.", flush=True)
                             elif lost_grid:
                                 passed.pop()
@@ -5112,7 +5133,9 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     state = queue_api.settle("categories", *checkpoint.current_job, result=summary)
                     print("- Category lease",selected,state,flush=True)
                     if state != "done":
-                        raise SystemExit(75)
+                        record_issue("category-retry",selected)
+                        time.sleep(5)
+                        return
                 coverage["categories_with_incomplete_reads"] = [
                     name for name in coverage["planned_categories"]
                     if (coverage["categories"].get(name, {}).get("status") != "no_screen_movement"
@@ -5615,6 +5638,11 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     continue
                 visual = verified_alert_fingerprints.get(item)
                 key = identity(name,current,old,visual or "")
+                entry = {"item":list(item),"visual":visual,"colors":verified_alert_colors.get(item)}
+                if not demo and sent_before(entry):
+                    print("- Matched previously delivered card before enqueue",key[:10],flush=True)
+                    queued_cards.add(item)
+                    continue
                 image_data = (alert_report.parent / "keeta-alert-images" / photo).read_bytes()
                 if len(image_data) > 600000:
                     continue
@@ -5625,7 +5653,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                 colors=verified_alert_colors.get(item))
                     return True
                 queue_api.update("cards/" + key, upload)
-                batch[key] = {"item":list(item), "visual":visual, "colors":verified_alert_colors.get(item)}
+                batch[key] = entry
             if batch:
                 queue_api.enqueue(batch)
                 queued_cards.update(tuple(card["item"]) for card in batch.values())
@@ -5651,6 +5679,38 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             verified_alert_fingerprints[item] = data["visual"]
             verified_alert_colors[item] = data["colors"]
 
+        def sent_before(work):
+            import hashlib
+            from scripts.keemart_work import same_card
+            if not work.get("visual") or not work.get("colors"):
+                return False
+            io = queue_api.io
+            base = io.url.split("/contents/scans/")[0]+"/contents/"
+            def read_ledger(path):
+                req = io.request(base+path+".json?ref="+io.branch,headers=io.headers)
+                try:
+                    with io.urlopen(req,timeout=8) as response:
+                        return json.loads(io.b64decode(json.load(response)["content"]))
+                except io.http_error as error:
+                    if error.code == 404:
+                        return []
+                    raise
+            price = ":".join(str(int(Decimal(value)*100)) for value in work["item"][1:3])
+            try:
+                if not hasattr(queue_api, "old_photos"):
+                    queue_api.old_photos = read_ledger("previous-photo-deliveries").get("profiles",{})
+                bucket = hashlib.sha256(price.encode()).hexdigest()
+                if not hasattr(queue_api,"prior_buckets"):
+                    queue_api.prior_buckets = {}
+                if bucket not in queue_api.prior_buckets:
+                    queue_api.prior_buckets[bucket] = read_ledger("visual-offers/"+bucket)
+                rows = queue_api.old_photos.get(price,[])+queue_api.prior_buckets[bucket]
+                return any(not row.get("product_key") and same_card(work, {
+                    "item":work["item"],"visual":row["hash"],"colors":row["colors"]}) for row in rows)
+            except (OSError,ValueError,KeyError,TypeError,AttributeError):
+                # Final Telegram reservation still performs the authoritative checks.
+                return False
+
         def process_offers():
             processed = 0
             while time.monotonic() < deadline:
@@ -5660,7 +5720,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     if groups and all(group["state"] == "done" for group in groups.values()):
                         tasks, _ = queue_api.read("offers")
                         if all(task["state"] in ("done","fallback") for task in tasks.values()):
-                            print("- Final offer tally",len(tasks),"verified",sum(task["state"]=="done" for task in tasks.values()),flush=True)
+                            print("- Final offer tally",len(tasks),"verified",sum(bool(task.get("result",{}).get("product_id")) for task in tasks.values()),flush=True)
                             if demo and not any(task["state"]=="done" for task in tasks.values()):
                                 raise SystemExit(64)
                             return
