@@ -17,6 +17,18 @@ def identity(name, current, previous, fingerprint):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def same_card(left, right):
+    if left["item"][1:3] != right["item"][1:3]:
+        return False
+    if not all(row.get("visual") and row.get("colors") for row in (left, right)):
+        return False
+    from base64 import b64decode
+    a, b = (b64decode(row["colors"], validate=True) for row in (left, right))
+    distance = (int(left["visual"], 16) ^ int(right["visual"], 16)).bit_count()
+    return (distance <= 4 and len(a) == len(b) == 432
+            and sum(abs(x-y) for x, y in zip(a, b)) <= len(a)*6)
+
+
 class CatalogWork:
     """Share category and offer leases using optimistic GitHub contents updates."""
 
@@ -64,10 +76,11 @@ class CatalogWork:
     def enqueue(self, entries):
         def add(data):
             added = 0
-            for key, item in entries.items():
-                if key not in data:
-                    data[key] = {"item": item, "state": "ready", "attempts": 0}
-                    added += 1
+            for key, card in entries.items():
+                if key in data or any(same_card(existing, card) for existing in data.values()):
+                    continue
+                data[key] = dict(card, state="ready", attempts=0)
+                added += 1
             return added or None
         return self.update("offers", add)
 
