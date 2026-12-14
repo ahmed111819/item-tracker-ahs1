@@ -5108,6 +5108,12 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                             else:
                                 print("- Retrying category navigation after Android responded.", flush=True)
                                 category, state = next_tab(previous_category, target=next_target)
+                            if direct_scan and state in {"ribbon_swipe_failed", "ribbon_device_unavailable"}:
+                                # Return the lease before starting a fresh emulator, keeping saved positions.
+                                queue_api.settle("categories", *checkpoint.current_job, result=None)
+                                print("- Released stalled ribbon task for another reader.",flush=True)
+                                record_issue("stalled-ribbon",checkpoint.current_job[0])
+                                raise SystemExit(75)
                     retry_missing = bool(full_queue_scan and state == "ribbon_scroll_stopped"
                                          and len(passed) < len(coverage["planned_categories"])
                                          and not retried_missing_tabs)
