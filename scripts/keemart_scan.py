@@ -2024,6 +2024,47 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 values = re.findall(r"\d{1,4}\.\d{2}", text)
                 return [Decimal(value) for value in values] if len(values) == count else []
 
+            def split_native_pair(image,box,percent):
+                # Strike-through can hide the decimal point. Require two reads per region;
+                # exact decimals must also be present on the native detail page before delivery.
+                from PIL import ImageOps
+                tile = image.crop(box)
+                px = tile.load()
+                red = [x for x in range(tile.width) if any(
+                    (p:=px[x,y])[0]>170 and p[0]-p[1]>55 and p[0]-p[2]>55 for y in range(tile.height))]
+                if not red:
+                    return None
+                start,end=min(red),max(red)+1
+                if start>tile.width-end:
+                    old = tile.crop((0,0,start,tile.height))
+                else:
+                    old = tile.crop((end,0,tile.width,tile.height))
+                if old.width<tile.width*.14:
+                    return None
+                now = tile.crop((start,0,end,tile.height))
+                def amount(part,previous):
+                    tile2 = ImageOps.expand(ImageOps.autocontrast(part.convert("L")),border=9,fill=255)
+                    votes=Counter()
+                    for scale in (1,3,2):
+                        raw = "".join(label for _,label in recognize(tile2,scale,7,numeric="price")).strip()
+                        if previous and re.fullmatch(r"\d{3,6}",raw):
+                            raw=raw[:-2]+"."+raw[-2:]
+                        if re.fullmatch(r"\d{1,4}\.\d{2}",raw):
+                            votes[Decimal(raw)]+=1
+                            if votes[Decimal(raw)]>=2:
+                                return Decimal(raw)
+                    return None
+                current=amount(now,False)
+                previous=amount(old,True) if current else None
+                if not previous or previous<=current:
+                    return None
+                rate=(previous-current)*100/previous
+                if percent is None:
+                    percent=int(rate+Decimal("0.5"))
+                if not minimum_discount<=percent<=99 or abs(rate-percent)>1:
+                    return None
+                return (str(current),str(previous)),percent
+
             def separated_current_price(band):
                 from PIL import ImageOps
 
@@ -2089,6 +2130,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 checked = {}
                 rejected = Counter()
                 for x0, y0, x1, y1 in badges:
+                    if columns==2 and min(x0-left,right-x1)>span*.09:
+                        continue
                     if visible_first_order_chip(screen, left, right, y0):
                         rejected["first_order_or_special_chip"] += 1
                         continue
@@ -2115,12 +2158,25 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         continue
                     region = screen.crop((left, text_top, right, text_bottom)).convert("L")
                     price_box = (left, y0 + int(span * .91), right, y0 + int(span * 1.16))
+                    if columns==2:
+                        price_box = (left+span//4 if arabic_catalog else left,y0+round(span*.94),
+                                     right if arabic_catalog else right-span//4,y0+round(span*1.08))
                     price_band = screen.crop(price_box)
                     body_cache = {}
                     def body_lines(scale):
                         if scale not in body_cache:
                             body_cache[scale] = recognize(region, scale, 11)
                         return body_cache[scale]
+
+                    split_cache=[]
+                    def split_prices():
+                        if not split_cache:
+                            sx=source_width/screen.width
+                            sy=source_height/screen.height
+                            box=(round(left*sx),round((y0+round(span*.92))*sy),
+                                 round(right*sx),round((y0+round(span*1.09))*sy))
+                            split_cache.append(split_native_pair(native_screen,box,percent) if direct_scan else None)
+                        return split_cache[0]
 
                     if percent is None:
                         current = separated_current_price(price_band)
@@ -2132,8 +2188,11 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                             if sum(sorted(read) == [current, previous] for read in full_band_reads) >= 2:
                                 percent = inferred
                         if percent is None:
-                            rejected["badge_unreadable_and_prices_unconfirmed"] += 1
-                            continue
+                            fallback=split_prices()
+                            if not fallback:
+                                rejected["badge_unreadable_and_prices_unconfirmed"] += 1
+                                continue
+                            percent=fallback[1]
                         if percent < minimum_discount:
                             rejected["calculated_discount_below_threshold"] += 1
                             continue
@@ -2187,6 +2246,10 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                             repeated_pair = choose_visible_price_pair(repeated_reads)
                             if repeated_pair in price_reads:
                                 displayed_pair = repeated_pair
+                    if not displayed_pair or not displayed_pair[1]:
+                        fallback=split_prices()
+                        if fallback:
+                            displayed_pair,percent=fallback
                     if displayed_pair is None or not displayed_pair[1]:
                         rejected["displayed_prices_unconfirmed"] += 1
                         continue
@@ -3970,6 +4033,11 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                     if names_probe:
                                         print("- Complete alert",category,linked, bool(details and details.get("photo")),flush=True)
                                     if direct_scan and (not linked or not details.get("photo")):
+                                        # Only the local preflight claim exists here. No Telegram reservation was made.
+                                        if restored and detail_retries[offer]<2:
+                                            queued_cards.discard(offer)
+                                            direct_seen[:] = [row for row in direct_seen if tuple(row["item"])!=offer]
+                                            aligned_capture = aligned_capture or capture_scan_screen(timeout=6)
                                         print("- Withheld incomplete alert",category,flush=True)
                                     elif details and offer in verified_alert_photos and (linked or not sku_alert_scan):
                                         completed_detail_checks += 1
