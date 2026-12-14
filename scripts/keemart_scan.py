@@ -398,8 +398,8 @@ for page in range(24 if mode in {"locale-probe", "catalog-alerts"} else 17):
                    prefer_last=True, pause=15):
                 continue
     if legal.search(screen):
-        known_privacy_screen = re.search(r"welcome to keeta|مرحبًا بك في كيتا", screen, re.I)
-        if known_privacy_screen and re.search(r"privacy policy|سياسة الخصوصية", screen, re.I):
+        known_privacy_screen = re.search(r"welcome to keeta|(?:مرحب[ًا]*|أهل[اً]*) بك في (?:كيتا|Keeta)", screen, re.I)
+        if known_privacy_screen and re.search(r"privacy policy|سياسة الخصوصية|سياسة خصوصية", screen, re.I):
             if tap(nodes, r"continue|استمرار|متابعة", actions, "approved Keeta privacy acknowledgement"):
                 continue
         print("- Stopped at a different legal or consent prompt.")
@@ -592,6 +592,10 @@ def prefer_arabic_home():
                 if recover_keeta_dialog(current,used,"language settings"):
                     continue
                 nodes = [node for node in current if node.get("package")==app]
+                greeting = " ".join(caption(n) for n in nodes)
+                if re.search(r"welcome to keeta|(?:مرحب[ًا]*|أهل[اً]*) بك في (?:كيتا|Keeta)",greeting,re.I) and re.search(r"privacy policy|سياسة الخصوصية|سياسة خصوصية",greeting,re.I):
+                    if tap(nodes,r"continue|استمرار|متابعة",used,"approved Keeta privacy acknowledgement"):
+                        continue
                 if complete_keeta_address(nodes,used):
                     continue
                 if any(re.search(r"homepage address bar|homepage header searchbar|search for stores or items|^(?:my account|account|حسابي|الحساب|الرئيسية|الطلبات)$",caption(n),re.I) for n in nodes):
