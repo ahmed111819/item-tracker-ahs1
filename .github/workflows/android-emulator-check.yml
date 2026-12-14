@@ -37,7 +37,7 @@ jobs:
   build-reader:
     if: ${{ github.event.head_commit.message == 'Build and verify Keemart OCR cache' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 19
     outputs:
       digest: ${{ steps.pack.outputs.digest }}
     steps:
@@ -49,7 +49,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ocr-debs/partial"
           opts=(-o Acquire::Retries=2 -o Acquire::https::Timeout=15 -o Acquire::http::Timeout=15)
           sudo timeout 130s apt-get "${opts[@]}" update -qq || true
-          sudo timeout 210s apt-get "${opts[@]}" -o Dir::Cache::archives="$RUNNER_TEMP/ocr-debs" --download-only -y --no-install-recommends install tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng python3-pil python3-numpy
+          # Keep apt signature and checksum validation, use Ubuntu's HTTPS archive for the bundle.
+          printf '%s\n' 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble main universe' 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble-updates main universe' > "$RUNNER_TEMP/ocr.list"
+          mirror=(-o Dir::Etc::sourcelist="$RUNNER_TEMP/ocr.list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0)
+          packages=(tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng python3-pil python3-numpy)
+          download=(-o Dir::Cache::archives="$RUNNER_TEMP/ocr-debs" --download-only -y --no-install-recommends install)
+          if ! sudo timeout 90s apt-get "${opts[@]}" "${mirror[@]}" update -qq ||
+             ! sudo timeout 160s apt-get "${opts[@]}" "${mirror[@]}" "${download[@]}" "${packages[@]}"; then
+            sudo timeout 530s apt-get "${opts[@]}" "${download[@]}" "${packages[@]}"
+          fi
           ocr="$RUNNER_TEMP/keeta-card-ocr"
           mkdir -p "$ocr/models"
           npm install --prefix "$ocr" --no-audit --no-fund --fetch-retries=2 tesseract.js@7.0.0
