@@ -1754,7 +1754,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             value = " ".join(value.translate(normalized_digits).replace("\u200f","").replace("\u200e","").split()).strip(" .…|»«<>")
             if (not value or first_order_pattern.search(value) or discount_title_exclusions.search(value)
                     or re.search(r"خصم|[٪%]|العرض ينتهي|ينتهي اليوم|عرض خاص|عروض الكومبو|وفر الآن|(?:14|30)\s*(?:يوم|days?)|(?:أقل|اقل|آقل)\s+(?:سعر|[a-z]{2,4})|(?:day|days?)\s+(?:low|lowest)|deal ends|flash sale|special offer|كوبون|أضف للسلة|توصيل مجاني|إضافة للسلة|نفد المخزون",value,re.I)
-                    or re.fullmatch(r"[\d\s.,×x-]+(?:مل|جرام|غرام|جم|حبة|كجم|لتر|غ|kg|g|ml|l|pcs?)?",value,re.I)):
+                    or re.fullmatch(r"[\d\s.,×x-]+(?:مل|جرام|غرام(?:ًا|ا)?|جم|حبة|كجم|لتر|غ|kg|g|ml|l|pcs?)?",value,re.I)):
                 return ""
             return value if re.search(r"[^\W\d_]{2}",value) else ""
 
@@ -1802,6 +1802,10 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 buf=io.BytesIO()
                 crop.resize((crop.width*scale,crop.height*scale),Image.Resampling.LANCZOS).save(buf,format="PNG")
                 raw = recognize_card_bitmap(buf.getvalue(),lang,6,"")
+                if raw is None:
+                    raw = subprocess.run(["tesseract","stdin","stdout","--psm","6","-l",lang,"tsv"],
+                                         input=buf.getvalue(),capture_output=True,check=True,timeout=6,
+                                         env={**os.environ,"OMP_THREAD_LIMIT":"1"}).stdout.decode(errors="replace")
                 if not raw:
                     continue
                 grouped = {}
@@ -2720,7 +2724,9 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
 
         def read_grid_price_column(tile):
             import csv
-            tile = tile.convert("L").resize((tile.width * 3, tile.height * 3), Image.Resampling.LANCZOS)
+            tile = tile.convert("L")
+            if tile.width < 200:
+                tile = tile.resize((tile.width * 3, tile.height * 3), Image.Resampling.LANCZOS)
             buffer = io.BytesIO()
             tile.save(buffer, format="PNG")
             try:
@@ -2736,7 +2742,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             from concurrent.futures import ThreadPoolExecutor
 
             with Image.open(io.BytesIO(capture)) as source:
-                image = card_analysis_image(source)
+                # Preserve native glyphs instead of downsampling and enlarging the same text.
+                image = source if source.size == (960,1920) else card_analysis_image(source)
                 w, h = image.size
                 tiles = [image.crop((i * w // 3, h * 230 // 640,
                                      (i + 1) * w // 3, h * 560 // 640))
