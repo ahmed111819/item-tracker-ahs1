@@ -88,6 +88,8 @@ class CatalogWork:
         def select(data):
             now = int(time.time())
             for key, task in data.items():
+                if path=="categories" and task.get("last_failed")==self.worker and task.get("avoid_until",0)>now:
+                    continue
                 if task["state"] in ("done", "fallback") or task.get("until", 0) > now:
                     continue
                 task.update(state="active", until=now+seconds, owner=self.worker,
@@ -107,6 +109,8 @@ class CatalogWork:
             else:
                 state = "fallback" if path == "offers" and generation >= 2 else "ready"
                 task.update(state=state, until=0)
+                if path=="categories":
+                    task.update(last_failed=self.worker,avoid_until=int(time.time())+75)
             return task["state"]
         return self.update(path, apply)
 
