@@ -1,5 +1,5 @@
 name: Android emulator check
-run-name: ${{ github.event.head_commit.message == 'Build and verify Keemart OCR cache' && 'Prepare and test cached Arabic OCR' || github.event.head_commit.message == 'Recover Keemart reader 12 for scan 49396914613' && 'Keemart · replacement reader 12 · scan 49396914613' || github.event.head_commit.message == 'Verify Keemart product titles without delivery' && 'Keemart Arabic and cross-language duplicate checks without delivery' || github.event.head_commit.message == 'Verify Keemart eligible product details' && 'Keemart native product details test' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery"]'), github.event.head_commit.message)) && 'Keemart · 79 categories · 16 readers · Arabic and duplicate checks' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
+run-name: ${{ github.event.head_commit.message == 'Check stored Keemart reader offline' && 'Test stored Keemart reader offline' || github.event.head_commit.message == 'Build and verify Keemart OCR cache' && 'Prepare and test cached Arabic OCR' || github.event.head_commit.message == 'Recover Keemart reader 12 for scan 49396914613' && 'Keemart · replacement reader 12 · scan 49396914613' || github.event.head_commit.message == 'Verify Keemart product titles without delivery' && 'Keemart Arabic and cross-language duplicate checks without delivery' || github.event.head_commit.message == 'Verify Keemart eligible product details' && 'Keemart native product details test' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery"]'), github.event.head_commit.message)) && 'Keemart · 79 categories · 16 readers · Arabic and duplicate checks' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
 
 on:
   push:
@@ -34,6 +34,43 @@ env:
   KEEMART_MIN_DISCOUNT: "50"
 
 jobs:
+  check-offline:
+    if: ${{ github.event.head_commit.message == 'Check stored Keemart reader offline' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - name: Restore prepared Keemart OCR
+        id: reader-restore
+        continue-on-error: true
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/keemart-ocr.tar.zst
+          key: keemart-ocr-noble-x64-49400683655
+      - name: Install verified OCR from GitHub
+        id: reader-local
+        if: steps.reader-restore.outputs.cache-hit == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          EXPECTED: 53b61f590f0aa6fb71fb7560759cca3297d815678cceb992a6978dbf7a356c15
+        run: |
+          archive="$RUNNER_TEMP/keemart-ocr.tar.zst"
+          echo "$EXPECTED  $archive" | sha256sum -c -
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
+          if compgen -G "$RUNNER_TEMP/ocr-debs/*.deb" >/dev/null; then
+            sudo timeout 130s dpkg -i "$RUNNER_TEMP"/ocr-debs/*.deb
+          fi
+          /usr/bin/python3 -c 'import PIL.Image, numpy, ctypes; ctypes.CDLL("libtesseract.so.5")'
+          tesseract --list-langs | grep -Fxq ara
+          tesseract --list-langs | grep -Fxq eng
+          cd "$RUNNER_TEMP/keeta-card-ocr"
+          node -e 'const t=require("tesseract.js"); (async()=>{const w=await t.createWorker("ara+eng",1,{langPath:process.cwd()+"/models",cacheMethod:"none",gzip:false});await w.terminate()})().catch(e=>{console.error(e.message);process.exit(1)})'
+          echo "Verified Arabic and English OCR locally"
+      - name: Require a successful offline install
+        if: steps.reader-local.outcome != 'success'
+        run: exit 1
+
   build-reader:
     if: ${{ github.event.head_commit.message == 'Build and verify Keemart OCR cache' }}
     runs-on: ubuntu-24.04
@@ -106,7 +143,7 @@ jobs:
           echo "$EXPECTED  $archive" | sha256sum -c -
           tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
           if compgen -G "$RUNNER_TEMP/ocr-debs/*.deb" >/dev/null; then
-            sudo timeout 130s apt-get install -y --no-download --no-install-recommends "$RUNNER_TEMP"/ocr-debs/*.deb
+            sudo timeout 130s dpkg -i "$RUNNER_TEMP"/ocr-debs/*.deb
           fi
           /usr/bin/python3 -c 'import PIL.Image, numpy, ctypes; ctypes.CDLL("libtesseract.so.5")'
           tesseract --list-langs | grep -Fxq ara
@@ -117,7 +154,7 @@ jobs:
 
   check-telegram-destination:
     name: Check Keemart Telegram destination
-    if: ${{ github.event.head_commit.message != 'Build and verify Keemart OCR cache' && !(github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu') && inputs.check_mode != 'locale-probe' }}
+    if: ${{ github.event.head_commit.message != 'Check stored Keemart reader offline' && github.event.head_commit.message != 'Build and verify Keemart OCR cache' && !(github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu') && inputs.check_mode != 'locale-probe' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -333,7 +370,7 @@ jobs:
 
   boot-android:
     needs: prepare-keeta-bundle
-    if: ${{ github.event.head_commit.message != 'Build and verify Keemart OCR cache' && !cancelled() && (needs.prepare-keeta-bundle.result == 'success' || needs.prepare-keeta-bundle.result == 'skipped') && !(github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Send one Keemart Telegram delivery test') }}
+    if: ${{ github.event.head_commit.message != 'Check stored Keemart reader offline' && github.event.head_commit.message != 'Build and verify Keemart OCR cache' && !cancelled() && (needs.prepare-keeta-bundle.result == 'success' || needs.prepare-keeta-bundle.result == 'skipped') && !(github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Send one Keemart Telegram delivery test') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     permissions:
@@ -409,8 +446,36 @@ jobs:
           echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >>"$GITHUB_ENV"
           echo "$ANDROID_HOME/platform-tools" >>"$GITHUB_PATH"
 
+      - name: Restore prepared Keemart OCR
+        id: reader-restore
+        continue-on-error: true
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/keemart-ocr.tar.zst
+          key: keemart-ocr-noble-x64-49400683655
+      - name: Install verified OCR from GitHub
+        id: reader-local
+        if: steps.reader-restore.outputs.cache-hit == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          EXPECTED: 53b61f590f0aa6fb71fb7560759cca3297d815678cceb992a6978dbf7a356c15
+        run: |
+          archive="$RUNNER_TEMP/keemart-ocr.tar.zst"
+          echo "$EXPECTED  $archive" | sha256sum -c -
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
+          if compgen -G "$RUNNER_TEMP/ocr-debs/*.deb" >/dev/null; then
+            sudo timeout 130s dpkg -i "$RUNNER_TEMP"/ocr-debs/*.deb
+          fi
+          /usr/bin/python3 -c 'import PIL.Image, numpy, ctypes; ctypes.CDLL("libtesseract.so.5")'
+          tesseract --list-langs | grep -Fxq ara
+          tesseract --list-langs | grep -Fxq eng
+          cd "$RUNNER_TEMP/keeta-card-ocr"
+          node -e 'const t=require("tesseract.js"); (async()=>{const w=await t.createWorker("ara+eng",1,{langPath:process.cwd()+"/models",cacheMethod:"none",gzip:false});await w.terminate()})().catch(e=>{console.error(e.message);process.exit(1)})'
+          echo "Verified Arabic and English OCR locally"
       - name: Prepare category screen reader
-        if: ${{ inputs.check_mode == 'arabic-flower-check' || (inputs.check_mode || 'catalog-benchmark') == 'catalog-benchmark' || (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'category-navigation-check' || inputs.check_mode == 'sequential-ribbon-check' }}
+        if: ${{ steps.reader-local.outcome != 'success' && (inputs.check_mode == 'arabic-flower-check' || (inputs.check_mode || 'catalog-benchmark') == 'catalog-benchmark' || (github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Run one verified Keemart deal scan') || inputs.check_mode == 'full-catalog' || inputs.check_mode == 'category-navigation-check' || inputs.check_mode == 'sequential-ribbon-check') }}
         timeout-minutes: 11
         shell: bash
         run: |
@@ -935,6 +1000,9 @@ jobs:
         shell: bash
         run: |
           ocr="$RUNNER_TEMP/keeta-card-ocr"
+          if [[ "${{ steps.reader-local.outcome }}" != "success" ]]; then
+            if [[ -d "$ocr" ]]; then mv "$ocr" "$RUNNER_TEMP/keeta-ocr-incomplete-$GITHUB_RUN_ID"; fi
+          ocr="$RUNNER_TEMP/keeta-card-ocr"
           mkdir -p "$ocr/models"
           npm install --prefix "$ocr" --no-audit --no-fund --fetch-retries=2 tesseract.js@7.0.0
           curl --fail --silent --show-error --retry 3 --max-time 40 \
@@ -950,6 +1018,7 @@ jobs:
           5dc5d8d640a212c9d6184921ba103b186f50e0fed9ee716c53e6b312b400d747  eng.traineddata
           SHA
           )
+          fi
           cat >"$ocr/reader.cjs" <<'JS'
           const readline = require("node:readline");
           const path = require("node:path");
