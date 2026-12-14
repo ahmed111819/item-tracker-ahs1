@@ -260,7 +260,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Validate split Keemart skincare coverage and links' && '[0,1]' || github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || github.event.head_commit.message == 'Validate split Keemart skincare coverage and links') && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
+        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Validate split Keemart skincare coverage and links' && '[0]' || github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || github.event.head_commit.message == 'Validate split Keemart skincare coverage and links') && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
     steps:
       - name: Restore shared encrypted installer
         if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
@@ -1147,6 +1147,72 @@ jobs:
           for index in "${!splits[@]}"; do
             splits[index]="$transfer/${splits[index]}"
           done
+          if [[ "$KEEMART_SKIN_SPLIT" == true ]]; then
+            helper="$transfer/catalog-helper"
+            mkdir -p "$helper/classes"
+            buildtools="$(dirname "$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)")"
+            sdkjar="$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -n 1)"
+            cat > "$helper/AndroidManifest.xml" <<'MANIFEST'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.catalog.clip">
+            <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
+            <application android:debuggable="true" android:allowBackup="false">
+              <activity android:name=".CatalogClip" android:exported="true" android:excludeFromRecents="true" android:theme="@android:style/Theme.Material.Light.NoActionBar"/>
+            </application>
+          </manifest>
+          MANIFEST
+            cat > "$helper/CatalogClip.java" <<'JAVA'
+          package local.catalog.clip;
+          import android.app.Activity;
+          import android.content.ClipboardManager;
+          import android.content.ClipData;
+          import android.util.Base64;
+          import java.io.FileOutputStream;
+          import java.nio.charset.StandardCharsets;
+          
+          public class CatalogClip extends Activity {
+              private boolean handled;
+          
+              @Override public void onWindowFocusChanged(boolean focused) {
+                  super.onWindowFocusChanged(focused);
+                  if (!focused || handled) return;
+                  handled = true;
+                  ClipboardManager manager = getSystemService(ClipboardManager.class);
+                  String mode = getIntent().getStringExtra("mode");
+                  String result = "empty";
+                  if ("query".equals(mode)) {
+                      String encoded = getIntent().getStringExtra("term");
+                      String term = new String(Base64.decode(encoded, Base64.URL_SAFE), StandardCharsets.UTF_8);
+                      manager.setPrimaryClip(ClipData.newPlainText("search", term));
+                      result = "ready";
+                  } else if ("clear".equals(mode)) {
+                      manager.clearPrimaryClip();
+                      result = "cleared";
+                  } else if ("product".equals(mode)) {
+                      ClipData data = manager.getPrimaryClip();
+                      if (data != null && data.getItemCount() == 1 && data.getItemAt(0).getText() != null) {
+                          String text = data.getItemAt(0).getText().toString();
+                          if (text.length() < 8192 && text.contains("https://")) result = text;
+                      }
+                      manager.clearPrimaryClip();
+                  }
+                  try (FileOutputStream out = openFileOutput("result", MODE_PRIVATE)) {
+                      out.write(result.getBytes(StandardCharsets.UTF_8));
+                  } catch (java.io.IOException e) {
+                      deleteFile("result");
+                  }
+                  finish();
+              }
+          }
+          JAVA
+            javac --release 8 -classpath "$sdkjar" -d "$helper/classes" "$helper/CatalogClip.java"
+            "$buildtools/d8" --lib "$sdkjar" --min-api 28 --output "$helper" "$helper/classes/local/catalog/clip/CatalogClip.class"
+            "$buildtools/aapt" package -f -M "$helper/AndroidManifest.xml" -I "$sdkjar" -F "$helper/base.apk"
+            (cd "$helper" && "$buildtools/aapt" add base.apk classes.dex)
+            keytool -genkeypair -keyalg RSA -keystore "$helper/test.p12" -alias sample -storepass android -dname CN=Catalog -validity 2
+            "$buildtools/apksigner" sign --ks "$helper/test.p12" --ks-pass pass:android "$helper/base.apk"
+            adb uninstall local.catalog.clip >/dev/null 2>&1 || true
+            adb install "$helper/base.apk"
+          fi
           install_start=$SECONDS
           adb install-multiple -r "${splits[@]}"
           echo "- Timing: installed Keeta splits in $((SECONDS - install_start))s" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -3495,66 +3561,32 @@ jobs:
                                   return x * width // 960, y * height // 1920
                       return None
 
+                  def catalog_clip(mode, term=""):
+                      from base64 import urlsafe_b64encode
+                      if mode not in ("clear", "product", "query"):
+                          raise ValueError("Invalid clipboard action")
+                      package = "local.catalog.clip"
+                      def device(*args):
+                          return subprocess.run(["adb", *args], timeout=8, capture_output=True, check=False)
+                      device("shell", "run-as", package, "rm", "-f", "files/result")
+                      command = ["shell", "am", "start", "-n", package + "/.CatalogClip", "--es", "mode", mode]
+                      if mode == "query":
+                          command += ["--es", "term", urlsafe_b64encode(term.encode()).decode()]
+                      if device(*command).returncode:
+                          return ""
+                      for _ in range(20):
+                          time.sleep(.15)
+                          data = device("exec-out", "run-as", package, "cat", "files/result")
+                          if not data.returncode and data.stdout and foreground_is_keeta() is True:
+                              return data.stdout.decode("utf-8", errors="replace").strip()
+                      return ""
+
                   def read_copied_product_link(category):
-                      # Read the Android clipboard through a local Settings text field; never navigate to the pasted URL.
-                      link = official_product_share(visible_labels(snapshot(compressed_only=True, dump_timeout=6)))
-                      if link[0]:
-                          return link
-                      opened = subprocess.run(["adb", "shell", "am", "start", "-a", "android.settings.SETTINGS"],
-                                              timeout=10, capture_output=True, check=False)
-                      if opened.returncode:
-                          return None, None
-                      try:
-                          time.sleep(1.4)
-                          settings = snapshot(compressed_only=True, dump_timeout=6)
-                          settings_packages = {"com.android.settings", "com.android.settings.intelligence", "com.google.android.settings.intelligence"}
-                          search = next((node for node in settings if node.get("package") in settings_packages
-                                         and (re.search(r"search|بحث", caption(node), re.I)
-                                              or "/search" in node.get("resource-id", ""))), None)
-                          if search is None or not tap_node_center(search):
-                              print("- Clipboard probe could not open the Settings search field.", flush=True)
-                              return None, None
-                          time.sleep(1.2)
-                          settings = snapshot(compressed_only=False, dump_timeout=8)
-                          field = next((node for node in settings if node.get("class", "").endswith("EditText")
-                                        and node.get("package") in settings_packages), None)
-                          if field is None:
-                              print("- Clipboard probe could not find the active Settings text field.", flush=True)
-                              return None, None
-                          tap_node_center(field)
-                          try_android_input("keyevent", "KEYCODE_PASTE")
-                          time.sleep(.8)
-                          labels = visible_labels(snapshot(compressed_only=False, dump_timeout=6))
-                          link = official_product_share(labels)
-                          if link[0]:
-                              try_android_input("keyevent", "KEYCODE_BACK")
-                              time.sleep(.5)
-                              record_issue("verified-product-paste", category)
-                              return link
-                          bounds = [int(value) for value in re.findall(r"\d+", field.get("bounds", ""))]
-                          if len(bounds) != 4:
-                              return None, None
-                          x, y = str((bounds[0] + bounds[2]) // 2), str((bounds[1] + bounds[3]) // 2)
-                          try_android_input("swipe", x, y, x, y, "750")
-                          menu = snapshot(compressed_only=False, dump_timeout=6)
-                          paste = next((node for node in menu if re.fullmatch(r"paste|لصق", caption(node), re.I)), None)
-                          if paste is None or not tap_node_center(paste):
-                              record_issue("verified-product-paste", category)
-                              return None, None
-                          time.sleep(.8)
-                          link = official_product_share(visible_labels(snapshot(compressed_only=False, dump_timeout=6)))
-                          try_android_input("keyevent", "KEYCODE_BACK")
-                          time.sleep(.5)
-                          record_issue("verified-product-paste", category)
-                          return link
-                      finally:
-                          for _ in range(4):
-                              if foreground_is_keeta() is True:
-                                  break
-                              try_android_input("keyevent", "KEYCODE_BACK")
-                              time.sleep(.65)
+                      return official_product_share([catalog_clip("product")])
 
                   def inspect_product_share(nodes, category, reopened_chooser=None):
+                      if not reopened_chooser and catalog_clip("clear") != "cleared":
+                          return None, None, False, False
                       if reopened_chooser:
                           chooser = reopened_chooser
                       else:
@@ -6529,7 +6561,12 @@ jobs:
                       elif not any(re.search("بحث|ابحث|search", caption(n), re.I) for n in nodes):
                           print("- Search field not verified.", flush=True)
                           return False
-                      try_android_input("text", term)
+                      if catalog_clip("query", term) != "ready":
+                          print("- Arabic query clipboard not ready.", flush=True)
+                          return False
+                      if field:
+                          tap_node_center(field)
+                      try_android_input("keyevent", "KEYCODE_PASTE")
                       time.sleep(1.2)
                       record_issue("search-suggestions", term)
                       try_android_input("keyevent", "KEYCODE_ENTER")
@@ -6542,8 +6579,24 @@ jobs:
                       return True
 
                   if skin_pilot:
-                      term = ["Cetaphil", "Avalon"][ribbon_part]
+                      term = ["سيتافيل كريم ترطيب", "افالون كريم الفا بلس"][ribbon_part]
                       search_trial(term)
+                      subprocess.run(["adb", "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
+                                      "-c", "android.intent.category.BROWSABLE", "-d", link],
+                                     timeout=35, capture_output=True)
+                      time.sleep(4)
+                      detail_nodes = wait_for_shared_item(snapshot())
+                      if product_is_visible(detail_nodes):
+                          for trial in range(2):
+                              began = time.monotonic()
+                              url, sku, opened, copied = inspect_product_share(detail_nodes, "control")
+                              print("- Fresh share proof " + json.dumps([trial, sku, bool(url), opened, copied,
+                                    round(time.monotonic() - began, 1)]), flush=True)
+                              if not product_is_visible(keeta_ui()):
+                                  record_issue("share-return", "control")
+                                  break
+                      else:
+                          record_issue("control-unavailable", "control")
                       raise SystemExit(0)
 
                   if sequential_ribbon_check:
