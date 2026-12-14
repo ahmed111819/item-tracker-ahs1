@@ -260,7 +260,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Validate split Keemart skincare coverage and links' && '[0]' || github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || github.event.head_commit.message == 'Validate split Keemart skincare coverage and links') && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
+        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Validate split Keemart skincare coverage and links' && '[0,1]' || github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || github.event.head_commit.message == 'Validate split Keemart skincare coverage and links') && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
     steps:
       - name: Restore shared encrypted installer
         if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Validate split Keemart skincare coverage and links"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
@@ -335,7 +335,7 @@ jobs:
         run: |
           if ! command -v tesseract >/dev/null || ! /usr/bin/python3 -c 'import PIL' 2>/dev/null || ! tesseract --list-langs 2>/dev/null | grep -Fxq ara; then
             apt_options=(-o Acquire::Retries=1 -o Acquire::http::Timeout=12 -o Acquire::https::Timeout=12 -o DPkg::Lock::Timeout=15)
-            packages=(tesseract-ocr tesseract-ocr-ara python3-pil python3-numpy)
+            packages=(tesseract-ocr tesseract-ocr-ara python3-pil)
             if ! sudo timeout 65s apt-get "${apt_options[@]}" install -y -qq --no-install-recommends "${packages[@]}"; then
               sudo timeout 65s apt-get "${apt_options[@]}" update -qq
               sudo timeout 65s apt-get "${apt_options[@]}" install -y -qq --no-install-recommends "${packages[@]}"
@@ -1147,6 +1147,72 @@ jobs:
           for index in "${!splits[@]}"; do
             splits[index]="$transfer/${splits[index]}"
           done
+          if [[ "$KEEMART_SKIN_SPLIT" == true ]]; then
+            helper="$transfer/catalog-helper"
+            mkdir -p "$helper/classes"
+            buildtools="$(dirname "$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)")"
+            sdkjar="$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -n 1)"
+            cat > "$helper/AndroidManifest.xml" <<'MANIFEST'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.catalog.clip">
+            <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
+            <application android:debuggable="true" android:allowBackup="false">
+              <activity android:name=".CatalogClip" android:exported="true" android:excludeFromRecents="true" android:theme="@android:style/Theme.Material.Light.NoActionBar"/>
+            </application>
+          </manifest>
+          MANIFEST
+            cat > "$helper/CatalogClip.java" <<'JAVA'
+          package local.catalog.clip;
+          import android.app.Activity;
+          import android.content.ClipboardManager;
+          import android.content.ClipData;
+          import android.util.Base64;
+          import java.io.FileOutputStream;
+          import java.nio.charset.StandardCharsets;
+          
+          public class CatalogClip extends Activity {
+              private boolean handled;
+          
+              @Override public void onWindowFocusChanged(boolean focused) {
+                  super.onWindowFocusChanged(focused);
+                  if (!focused || handled) return;
+                  handled = true;
+                  ClipboardManager manager = getSystemService(ClipboardManager.class);
+                  String mode = getIntent().getStringExtra("mode");
+                  String result = "empty";
+                  if ("query".equals(mode)) {
+                      String encoded = getIntent().getStringExtra("term");
+                      String term = new String(Base64.decode(encoded, Base64.URL_SAFE), StandardCharsets.UTF_8);
+                      manager.setPrimaryClip(ClipData.newPlainText("search", term));
+                      result = "ready";
+                  } else if ("clear".equals(mode)) {
+                      manager.clearPrimaryClip();
+                      result = "cleared";
+                  } else if ("product".equals(mode)) {
+                      ClipData data = manager.getPrimaryClip();
+                      if (data != null && data.getItemCount() == 1 && data.getItemAt(0).getText() != null) {
+                          String text = data.getItemAt(0).getText().toString();
+                          if (text.length() < 8192 && text.contains("https://")) result = text;
+                      }
+                      manager.clearPrimaryClip();
+                  }
+                  try (FileOutputStream out = openFileOutput("result", MODE_PRIVATE)) {
+                      out.write(result.getBytes(StandardCharsets.UTF_8));
+                  } catch (java.io.IOException e) {
+                      deleteFile("result");
+                  }
+                  finish();
+              }
+          }
+          JAVA
+            javac --release 8 -classpath "$sdkjar" -d "$helper/classes" "$helper/CatalogClip.java"
+            "$buildtools/d8" --lib "$sdkjar" --min-api 28 --output "$helper" "$helper/classes/local/catalog/clip/CatalogClip.class"
+            "$buildtools/aapt" package -f -M "$helper/AndroidManifest.xml" -I "$sdkjar" -F "$helper/base.apk"
+            (cd "$helper" && "$buildtools/aapt" add base.apk classes.dex)
+            keytool -genkeypair -keyalg RSA -keystore "$helper/test.p12" -alias sample -storepass android -dname CN=Catalog -validity 2
+            "$buildtools/apksigner" sign --ks "$helper/test.p12" --ks-pass pass:android "$helper/base.apk"
+            adb uninstall local.catalog.clip >/dev/null 2>&1 || true
+            adb install "$helper/base.apk"
+          fi
           install_start=$SECONDS
           adb install-multiple -r "${splits[@]}"
           echo "- Timing: installed Keeta splits in $((SECONDS - install_start))s" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -3495,66 +3561,32 @@ jobs:
                                   return x * width // 960, y * height // 1920
                       return None
 
+                  def catalog_clip(mode, term=""):
+                      from base64 import urlsafe_b64encode
+                      if mode not in ("clear", "product", "query"):
+                          raise ValueError("Invalid clipboard action")
+                      package = "local.catalog.clip"
+                      def device(*args):
+                          return subprocess.run(["adb", *args], timeout=8, capture_output=True, check=False)
+                      device("shell", "run-as", package, "rm", "-f", "files/result")
+                      command = ["shell", "am", "start", "-n", package + "/.CatalogClip", "--es", "mode", mode]
+                      if mode == "query":
+                          command += ["--es", "term", urlsafe_b64encode(term.encode()).decode()]
+                      if device(*command).returncode:
+                          return ""
+                      for _ in range(20):
+                          time.sleep(.15)
+                          data = device("exec-out", "run-as", package, "cat", "files/result")
+                          if not data.returncode and data.stdout and foreground_is_keeta() is True:
+                              return data.stdout.decode("utf-8", errors="replace").strip()
+                      return ""
+
                   def read_copied_product_link(category):
-                      # Read the Android clipboard through a local Settings text field; never navigate to the pasted URL.
-                      link = official_product_share(visible_labels(snapshot(compressed_only=True, dump_timeout=6)))
-                      if link[0]:
-                          return link
-                      opened = subprocess.run(["adb", "shell", "am", "start", "-a", "android.settings.SETTINGS"],
-                                              timeout=10, capture_output=True, check=False)
-                      if opened.returncode:
-                          return None, None
-                      try:
-                          time.sleep(1.4)
-                          settings = snapshot(compressed_only=True, dump_timeout=6)
-                          settings_packages = {"com.android.settings", "com.android.settings.intelligence", "com.google.android.settings.intelligence"}
-                          search = next((node for node in settings if node.get("package") in settings_packages
-                                         and (re.search(r"search|بحث", caption(node), re.I)
-                                              or "/search" in node.get("resource-id", ""))), None)
-                          if search is None or not tap_node_center(search):
-                              print("- Clipboard probe could not open the Settings search field.", flush=True)
-                              return None, None
-                          time.sleep(1.2)
-                          settings = snapshot(compressed_only=False, dump_timeout=8)
-                          field = next((node for node in settings if node.get("class", "").endswith("EditText")
-                                        and node.get("package") in settings_packages), None)
-                          if field is None:
-                              print("- Clipboard probe could not find the active Settings text field.", flush=True)
-                              return None, None
-                          tap_node_center(field)
-                          try_android_input("keyevent", "KEYCODE_PASTE")
-                          time.sleep(.8)
-                          labels = visible_labels(snapshot(compressed_only=False, dump_timeout=6))
-                          link = official_product_share(labels)
-                          if link[0]:
-                              try_android_input("keyevent", "KEYCODE_BACK")
-                              time.sleep(.5)
-                              record_issue("verified-product-paste", category)
-                              return link
-                          bounds = [int(value) for value in re.findall(r"\d+", field.get("bounds", ""))]
-                          if len(bounds) != 4:
-                              return None, None
-                          x, y = str((bounds[0] + bounds[2]) // 2), str((bounds[1] + bounds[3]) // 2)
-                          try_android_input("swipe", x, y, x, y, "750")
-                          menu = snapshot(compressed_only=False, dump_timeout=6)
-                          paste = next((node for node in menu if re.fullmatch(r"paste|لصق", caption(node), re.I)), None)
-                          if paste is None or not tap_node_center(paste):
-                              record_issue("verified-product-paste", category)
-                              return None, None
-                          time.sleep(.8)
-                          link = official_product_share(visible_labels(snapshot(compressed_only=False, dump_timeout=6)))
-                          try_android_input("keyevent", "KEYCODE_BACK")
-                          time.sleep(.5)
-                          record_issue("verified-product-paste", category)
-                          return link
-                      finally:
-                          for _ in range(4):
-                              if foreground_is_keeta() is True:
-                                  break
-                              try_android_input("keyevent", "KEYCODE_BACK")
-                              time.sleep(.65)
+                      return official_product_share([catalog_clip("product")])
 
                   def inspect_product_share(nodes, category, reopened_chooser=None):
+                      if not reopened_chooser and catalog_clip("clear") != "cleared":
+                          return None, None, False, False
                       if reopened_chooser:
                           chooser = reopened_chooser
                       else:
@@ -4624,7 +4656,7 @@ jobs:
                   def scan_product_grid(category, category_started, *, entered_from_strip, retry=False, grid_deadline, position_checkpoint=None):
                       global ocr_card_count, skipped_badges
                       grid_started = time.monotonic()
-                      split_skin = False
+                      split_skin = skin_pilot and category == "Skin & Face Care"
                       from_middle = split_skin and ribbon_part in (2, 3)
                       seeking_middle = from_middle
                       stop_at_middle = split_skin and ribbon_part in (0, 1)
@@ -4712,83 +4744,34 @@ jobs:
                                       raise SystemExit(75)
 
                       if remember_position and previous_trace:
-                          import numpy as np
-                          import zlib, base64
-                          def decode(value):
-                              return np.frombuffer(zlib.decompress(base64.b64decode(value)), dtype=np.uint8).reshape(56,36).astype(np.int16)
-
-                          def closest(old, fresh):
-                              # Compare the common rows of product thumbnails and text after vertical alignment.
-                              best = np.full(len(old), 256.)
-                              for shift in range(-14,15):
-                                  low, high = max(2, 2-shift), min(54, 54-shift)
-                                  left, right = old[:, low:high], fresh[low+shift:high+shift]
-                                  ink = np.minimum(left, right) < 225
-                                  delta = np.abs(left-right)
-                                  score = (np.minimum(delta,60)*ink).sum((1,2)) / np.maximum(1, ink.sum((1,2)))
-                                  score[ink.sum((1,2)) < 170] = 256.
-                                  best = np.minimum(score, best)
-                              index = int(best.argmin())
-                              return index, round(float(best[index]),2)
-
-
-                          saved_grids = np.stack([decode(step[0]) for step in previous_trace])
-                          cursor = 0
-                          attempts = 0
-                          unmatched = []
-                          # Reacquire the saved product rows despite small differences in scroll distance.
-                          while cursor < len(previous_trace) and attempts < len(previous_trace) * 2:
+                          for index, (digest, gesture, old_rows) in enumerate(previous_trace):
                               fresh = capture_scan_screen(timeout=6)
-                              pending_capture = fresh
-                              if address_button_tile(fresh) is not None or has_keemart_header(fresh):
+                              matched = matches_position(digest, position_anchor(fresh))
+                              if not matched:
+                                  for _ in range(2):
+                                      time.sleep(.35)
+                                      fresh = capture_scan_screen(timeout=6)
+                                      if matches_position(digest, position_anchor(fresh)):
+                                          matched = True
+                                          break
+                              if not matched or not try_android_input(*gesture):
+                                  record_issue("saved-position-mismatch", category, fresh)
+                                  pending_capture = fresh
                                   break
-                              high = min(cursor + 6, len(previous_trace))
-                              tap_at = next((i for i in range(cursor, high) if previous_trace[i][1][0] == "tap"), None)
-                              if tap_at is not None:
-                                  high = tap_at + 1
-                              offset, score = closest(saved_grids[cursor:high], decode(position_anchor(fresh)))
-                              index = cursor + offset
-                              if score > 13:
-                                  if len(unmatched) >= 5 or tap_at == cursor:
-                                      break
-                                  unmatched.append(fresh)
-                                  gesture = previous_trace[cursor][1]
+                              category_cards.update((name, tuple(prices)) for name, prices in old_rows)
+                              trace.append((index - len(previous_trace), digest, gesture))
+                              rows_by_page[index - len(previous_trace)] = old_rows
+                              if gesture[0] == "tap":
+                                  expansions += 1
+                                  time.sleep(4)
                               else:
-                                  unmatched.clear()
-                                  for old_index in range(cursor, index):
-                                      digest, action, old_rows = previous_trace[old_index]
-                                      page_id = old_index - len(previous_trace)
-                                      trace.append((page_id, digest, action))
-                                      rows_by_page[page_id] = old_rows
-                                      category_cards.update((name, tuple(prices)) for name, prices in old_rows)
-                                  cursor = index
-                                  replayed_actions = cursor
-                                  gesture = previous_trace[index][1]
-                                  # Re-read the last two positions and rediscover any More button on screen.
-                                  if index >= len(previous_trace) - 2 or gesture[0] == "tap":
-                                      break
-                              if gesture[0] != "swipe" or not try_android_input(*gesture):
-                                  break
-                              if not unmatched:
-                                  digest, action, old_rows = previous_trace[cursor]
-                                  page_id = cursor - len(previous_trace)
-                                  trace.append((page_id, digest, action))
-                                  rows_by_page[page_id] = old_rows
-                                  category_cards.update((name, tuple(prices)) for name, prices in old_rows)
-                                  cursor += 1
-                                  replayed_actions = cursor
-                              attempts += 1
-                              pending_capture = None
-                              time.sleep(.7)
-                          if unmatched:
-                              # Revisit any uncertain interval through the normal reader.
-                              for _ in unmatched:
-                                  try_android_input("swipe", str(width // 2), str(height * 290 // 640),
-                                                    str(width // 2), str(height * 535 // 640), "520")
-                                  time.sleep(.7)
-                              pending_capture = None
-                          print(f"- Position resume {category}: {replayed_actions}/{len(previous_trace)} movements, "
-                                f"{len(category_cards)} prior reads, {len(unmatched)} unmatched.", flush=True)
+                                  time.sleep(.65)
+                              replayed_actions += 1
+                          if replayed_actions:
+                              print(f"- Restored {replayed_actions} verified viewport movements for {category}.", flush=True)
+                          if replayed_actions < len(previous_trace):
+                              print("- Saved viewport no longer matches; continuing from the last verified position.", flush=True)
+                              saved_actions = replayed_actions
 
                       if optimize_grid:
                           from itertools import count
@@ -5173,8 +5156,6 @@ jobs:
                                                   safe = ("swipe", str(width * 155 // 320), str(height * 505 // 640),
                                                           str(width * 155 // 320), str(height * 375 // 640), "490")
                                                   if try_android_input(*safe):
-                                                      if remember_position:
-                                                          trace[-1] = (page + 1, position_anchor(capture), safe)
                                                       pending_capture, seconds, early = wait_for_grid_to_settle(origin)
                                                       settle_times.append((round(seconds, 4), early))
                                                       continue
@@ -6566,6 +6547,73 @@ jobs:
                       "category_link_not_found", "category_input_failed", "category_header_not_verified",
                       "storefront_recovery_failed", "unreadable_screen", "keeta_ui_unavailable", "address_popup_blocked",
                   }
+                  def search_trial(term):
+                      start = time.monotonic()
+                      record_issue("before-search", "brand")
+                      with Image.open(io.BytesIO(capture_scan_screen(timeout=6))) as shot:
+                          bar = shot.convert("RGB").resize((320,640))
+                          white = [y for y in range(36,146) if all(min(bar.getpixel((x,y))) > 240 for x in (88,124,160,194))]
+                          runs = []
+                          for y in white:
+                              if not runs or y != runs[-1][-1]+1:
+                                  runs.append([])
+                              runs[-1].append(y)
+                          bars = [run for run in runs if len(run) >= 24 and any(
+                              g > 120 and g - r > 65 and g - b > 55 for x in (24,51,270,295)
+                              for r,g,b in [bar.getpixel((x,run[len(run)//2]))])]
+                          if not bars:
+                              print("- No verified storefront search bar.", flush=True)
+                              return False
+                          row = bars[0][len(bars[0])//2]
+                      if not try_android_input("tap", str(width // 2), str(height * row // 640)):
+                          return False
+                      time.sleep(1.5)
+                      nodes = keeta_ui(compressed_only=False, dump_timeout=7)
+                      field = next((n for n in nodes if n.get("class", "").endswith("EditText")), None)
+                      record_issue("search-open", "brand")
+                      if field:
+                          tap_node_center(field)
+                      elif not any(re.search("بحث|ابحث|search", caption(n), re.I) for n in nodes) and has_keemart_header(capture_scan_screen(timeout=6)):
+                          print("- Search field not verified.", flush=True)
+                          return False
+                      if catalog_clip("query", term) != "ready":
+                          print("- Arabic query clipboard not ready.", flush=True)
+                          return False
+                      if field:
+                          tap_node_center(field)
+                      try_android_input("keyevent", "KEYCODE_PASTE")
+                      time.sleep(1.2)
+                      record_issue("search-suggestions", "brand")
+                      try_android_input("keyevent", "KEYCODE_ENTER")
+                      time.sleep(3)
+                      result = capture_scan_screen(timeout=6)
+                      record_issue("search-result", "brand", result)
+                      nodes = keeta_ui(compressed_only=False, dump_timeout=7)
+                      labels = [s[:95] for s in visible_labels(nodes) if re.search(r"سيتافيل|افالون|أفالون|كريم|[0-9]+[.][0-9]{2}|cetaphil|avalon", s, re.I)]
+                      print("- Search evidence " + json.dumps([term, labels[:30], round(time.monotonic()-start,1)],ensure_ascii=False), flush=True)
+                      return True
+
+                  if skin_pilot:
+                      term = ["سيتافيل", "افالون"][ribbon_part]
+                      search_trial(term)
+                      subprocess.run(["adb", "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
+                                      "-c", "android.intent.category.BROWSABLE", "-d", link],
+                                     timeout=35, capture_output=True)
+                      time.sleep(4)
+                      detail_nodes = wait_for_shared_item(snapshot())
+                      if product_is_visible(detail_nodes):
+                          for trial in range(2):
+                              began = time.monotonic()
+                              url, sku, opened, copied = inspect_product_share(detail_nodes, "control")
+                              print("- Fresh share proof " + json.dumps([trial, sku, bool(url), opened, copied,
+                                    round(time.monotonic() - began, 1)]), flush=True)
+                              if not product_is_visible(keeta_ui()):
+                                  record_issue("share-return", "control")
+                                  break
+                      else:
+                          record_issue("control-unavailable", "control")
+                      raise SystemExit(0)
+
                   if sequential_ribbon_check:
                       phases = (False, True) if ribbon_part == 0 else (True, False)
                       if not paired_validation:
