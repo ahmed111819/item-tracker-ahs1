@@ -340,6 +340,30 @@ def set_keeta_arabic(initial_nodes=None):
 
 actions = set()
 capture_onboarding("app-first-screen")
+def stuck_on_splash(png):
+    from PIL import Image
+    from io import BytesIO
+    with Image.open(BytesIO(png)) as image:
+        body = image.convert("RGB").resize((32,64)).crop((0,5,32,59))
+        return sum(r>232 and 190<g<245 and b<85 for r,g,b in body.getdata())>=1700
+
+def recover_splash():
+    try:
+        png = subprocess.check_output(["adb","exec-out","screencap","-p"],timeout=6)
+        if not stuck_on_splash(png):
+            return False
+        if "restart stalled splash" in actions:
+            print("- Yellow splash persisted after a clean relaunch; returning this emulator.",flush=True)
+            raise SystemExit(75)
+        actions.add("restart stalled splash")
+        print("- Yellow splash stayed blank. Restarting Keeta before language selection.",flush=True)
+        subprocess.run(["adb","shell","am","force-stop",app],timeout=8,check=True)
+        subprocess.run(["adb","shell","monkey","-p",app,"-c","android.intent.category.LAUNCHER","1"],timeout=16,check=True,capture_output=True)
+        time.sleep(6)
+        return True
+    except (OSError,subprocess.SubprocessError):
+        return False
+
 probe_arabic = False
 nodes = []
 refresh_rounds = 0
@@ -359,6 +383,9 @@ for page in range(24 if mode in {"locale-probe", "catalog-alerts"} else 17):
              node.get("package") in permission_packages]
     labels = list(dict.fromkeys(label for node in nodes if (label := caption(node))))
     print(f"- Screen {page + 1}: " + " | ".join(label[:200] for label in labels[:22]), flush=True)
+    if direct_scan and not labels and empty_rounds>=3 and recover_splash():
+        empty_rounds=0
+        continue
     if not labels and mode == "catalog-benchmark" and "confirm test location" in actions:
         break
     if (not labels and empty_rounds == 4 and mode in {"catalog-alerts", "locale-probe"}
@@ -5775,7 +5802,19 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     outer += diff
                     if 3<=x<9:
                         inner += diff
-            return outer<=240*3.6 and inner<=180*2.5
+            if outer<=240*3.6 and inner<=180*2.5:
+                return True
+            # Compare the center structure after a small brightness change, not the sale badges.
+            if inner>180*7:
+                return False
+            ids=[3*(12*y+x)+c for y in range(1,11) for x in range(3,9) for c in range(3)]
+            left,right=([img[i] for i in ids] for img in (a,b))
+            if max(abs(sum(left[c::3])-sum(right[c::3])) for c in range(3))>60*6.5:
+                return False
+            ma,mb=sum(left)/180,sum(right)/180
+            va=sum((x-ma)**2 for x in left)
+            vb=sum((x-mb)**2 for x in right)
+            return min(va,vb)>=180*15**2 and sum((x-ma)*(y-mb) for x,y in zip(left,right))>=.965*(va*vb)**.5
 
         def sent_before(work):
             import hashlib
@@ -5829,7 +5868,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                             nearby = str(now)+":"+str(old//10*10)
                             alias = hashlib.sha256(nearby.encode()).hexdigest()
                             previous=read_ledger("visual-offers/"+alias)
-                            if any(row.get("hash")==work["visual"] and same_packaging(work["colors"],row.get("colors")) for row in previous):
+                            if any(same_packaging(work["colors"],row.get("colors")) for row in previous):
                                 return True
                 if direct_scan and not rows:
                     key = key_for(data)
