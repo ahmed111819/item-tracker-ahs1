@@ -2291,12 +2291,25 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         continue
                 elif value != {"query": "ready", "clear": "cleared"}[mode]:
                     continue
-                if foreground_is_keeta() is True:
+                if foreground_is_keeta() is True or (mode == "product" and _ >= 6 and value.startswith("https://") and official_product_share([value])[1]):
                     return value
             return ""
 
         def read_copied_product_link(category):
-            return official_product_share([catalog_clip("product")])
+            for attempt in range(3):
+                if attempt:
+                    time.sleep(.65)
+                value = catalog_clip("product")
+                link, sku = official_product_share([value])
+                if link or value not in ("","empty"):
+                    return link, sku
+                if foreground_is_keeta() is not True:
+                    break
+                screen = capture_scan_screen(timeout=6)
+                if not (detail_share_icon(screen) or detail_copy_icon(screen)):
+                    break
+                print("- Waiting for the product clipboard", category,attempt+1,flush=True)
+            return None,None
 
         def inspect_product_share(nodes, category, reopened_chooser=None):
             if not reopened_chooser and catalog_clip("clear") != "cleared":
@@ -2340,13 +2353,11 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     time.sleep(1)
                     position = detail_copy_icon(capture_scan_screen(timeout=6))
                 if position and try_android_input("tap", *map(str, position)):
-                    time.sleep(.45)
+                    time.sleep(1.15)
                     copied, copied_id = read_copied_product_link(category)
                     time.sleep(.5)
                     returned = capture_scan_screen(timeout=6)
-                    with Image.open(io.BytesIO(returned)) as shot:
-                        dark_header = shot.convert("L").resize((32,64)).getpixel((16,4)) < 160
-                    if detail_copy_icon(returned) or (dark_header and not copied and not detail_share_icon(returned)):
+                    if detail_copy_icon(returned):
                         try_android_input("keyevent", "KEYCODE_BACK")
                         time.sleep(.7)
                     return copied, copied_id, True, True
@@ -2362,7 +2373,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     if position:
                         pressed = try_android_input("tap", *map(str, position))
                 if pressed:
-                    time.sleep(.45)
+                    time.sleep(1.15)
                     record_issue("verified-product-copy-feedback", category)
                     copied, copied_id = read_copied_product_link(category)
                     return copied or link, copied_id or product_id, True, True
@@ -2508,7 +2519,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                             try:
                                 latest = capture_scan_screen(timeout=6)
                                 chooser = latest if detail_copy_icon(latest) else None
-                                if chooser or detail_share_icon(latest):
+                                if chooser or (detail_share_icon(latest) and native_product_details(keeta_ui(compressed_only=True,dump_timeout=5),offer)):
                                     link, product_id, opened, copied = inspect_product_share(nodes, category, reopened_chooser=chooser)
                             except (subprocess.SubprocessError,OSError,ValueError):
                                 print("- Copy unavailable, retaining verified detail image.",flush=True)
@@ -3744,8 +3755,19 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     else:
                         grid_address_taps.clear()
                     if coverage_only and not matches_ribbon(capture):
-                        time.sleep(.65)
-                        fresh = capture_scan_screen(timeout=6)
+                        for pause in (.65, 1, 1.6, 2.4, 3):
+                            time.sleep(pause)
+                            fresh = capture_scan_screen(timeout=6)
+                            if matches_ribbon(fresh) or address_button_tile(fresh) is not None:
+                                break
+                            with Image.open(io.BytesIO(fresh)) as screen:
+                                # A blank loading screen isn't evidence of a different category.
+                                inner = screen.convert("L").resize((32,64)).crop((0,6,32,58))
+                                if sum(v < 225 for v in inner.getdata()) > 18:
+                                    break
+                        if address_button_tile(fresh) is not None:
+                            pending_capture = fresh
+                            continue
                         if matches_ribbon(fresh):
                             pending_capture = fresh
                             continue
@@ -5239,7 +5261,11 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     if state != "done":
                         record_issue("category-retry",selected)
                         if direct_scan:
-                            consecutive_failures += 1
+                            partial = coverage["categories"].get(selected,{})
+                            advanced = partial.get("viewports",0) >= 12 and partial.get("status") not in (
+                                "unreadable_screen","swipe_failed","keeta_ui_unavailable")
+                            consecutive_failures = 0 if advanced else consecutive_failures+1
+                            print("- Retry reason", selected, partial.get("status"), "viewports", partial.get("viewports",0),flush=True)
                             if consecutive_failures >= 2 or not storefront_nodes:
                                 print("- Restarting unhealthy reader after releasing category.",flush=True)
                                 raise SystemExit(75)
