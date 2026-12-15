@@ -3470,6 +3470,25 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     matches[slot] = (slot, x, sh * 149 // 640, active)
             return list(matches.values())
 
+        def keeta_hang_visible():
+            try:
+                nodes = snapshot(compressed_only=False, dump_timeout=5, dismiss_notifications=False)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                return False
+            for node in nodes:
+                label = caption(node)
+                if (node.get("package") in ("android","com.android.systemui")
+                        and re.search(r"Keeta|كيتا", label, re.I)
+                        and re.search(r"not responding|isn.t responding|لا يستجيب|لا تستجيب|لا يرد", label, re.I)):
+                    return True
+            return False
+
+        def retry_category_in_place(status, failures):
+            return failures < 3 and status in {
+                "keeta_not_responding", "active_category_changed", "returned_to_storefront",
+                "detail_grid_not_restored", "keeta_ui_unavailable", "unreadable_screen"
+            }
+
         def position_anchor(capture):
             from base64 import b64encode
             from zlib import compress
@@ -3558,6 +3577,10 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             rows_by_page = {}
             candidates_seen = set()
             previous_trace, position_sha = position_checkpoint.load_position(position_key) if remember_position else ([], None)
+            if remember_position:
+                local = getattr(position_checkpoint,"last_trace",{}).get(position_key,[])
+                if len(local)>len(previous_trace):
+                    previous_trace = local
             replayed_actions = 0
             saved_actions = len(previous_trace)
             save_time = time.monotonic()
@@ -3574,7 +3597,11 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     ready.append([digest, list(gesture), rows_by_page[page_id]])
                 if len(ready) <= saved_actions:
                     return
+                position_checkpoint.last_trace = {position_key:ready}
                 updated = position_checkpoint.write_position(position_key, ready, position_sha)
+                if force and not updated:
+                    time.sleep(1)
+                    updated = position_checkpoint.write_position(position_key, ready, position_sha)
                 if updated:
                     position_sha, saved_actions, save_time = updated, len(ready), time.monotonic()
             if remember_position and previous_trace:
@@ -3604,6 +3631,12 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 unmatched = []
                 # Reacquire the saved product rows despite small differences in scroll distance.
                 while cursor < len(previous_trace) and attempts < len(previous_trace) * 2:
+                    if time.monotonic() >= grid_deadline:
+                        break
+                    if time.monotonic() >= position_checkpoint.renew_at:
+                        if not queue_api.settle("categories",*position_checkpoint.current_job,renew=True,seconds=420):
+                            raise SystemExit(75)
+                        position_checkpoint.renew_at = time.monotonic()+150
                     fresh = capture_scan_screen(timeout=6)
                     pending_capture = fresh
                     if address_button_tile(fresh) is not None or has_keemart_header(fresh) or not matches_ribbon(fresh):
@@ -3630,10 +3663,19 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         cursor = index
                         replayed_actions = cursor
                         gesture = previous_trace[index][1]
-                        # Re-read the last two positions and rediscover any More button on screen.
-                        if index >= len(previous_trace) - 2 or gesture[0] == "tap":
+                        # Keep an overlap with the normal reader. Never tap saved coordinates.
+                        if index >= len(previous_trace) - 2:
                             break
-                    if gesture[0] != "swipe" or not try_android_input(*gesture):
+                    if gesture[0] == "tap" and not unmatched:
+                        controls = read_category_image(category, capture=fresh, read_products=False)[2]
+                        matches = [(x,y) for x,y in controls if abs(x-width//2)<=width*.105
+                                   and abs(y-int(gesture[2]))<=height*.14]
+                        if len(matches)!=1 or not try_android_input("tap", *map(str,matches[0])):
+                            break
+                        expansions += 1
+                        print("- Restored live More button",category,cursor,flush=True)
+                        time.sleep(3.3)
+                    elif gesture[0] != "swipe" or not try_android_input(*gesture):
                         break
                     if not unmatched:
                         digest, action, old_rows = previous_trace[cursor]
@@ -3771,6 +3813,10 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         if matches_ribbon(fresh):
                             pending_capture = fresh
                             continue
+                        if direct_scan and keeta_hang_visible():
+                            record_issue("keeta-hang",category,fresh)
+                            stop_reason = "keeta_not_responding"
+                            break
                         record_issue("changed-ribbon", category, fresh)
                         if after_tap:
                             after_tap = False
@@ -4215,7 +4261,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 "Hair Care": 1671,
                 "Chocolate": 1445,
                 "Frozen Food": 1272,
-                "Pet Food": 1259,
+                "Pet Food": 4100,
                 "Imports": 1205,
                 "Candies & Gums": 1204,
                 "Cleaning": 953,
@@ -5114,10 +5160,12 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             else:
                 coverage["status"] = "reading"
                 screen_recoveries = 0
+                grid_failures = 0
                 retried_missing_tabs = False
                 pass_number = 1
                 while category is not None and time.monotonic() < trial_stop:
                     lost_grid = False
+                    restart_keeta = False
                     if coverage_only and time.monotonic() >= checkpoint.renew_at:
                         if not queue_api.settle("categories",*checkpoint.current_job,renew=True,seconds=420):
                             return
@@ -5145,8 +5193,16 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                 elif not (detail_pilot and row["status"] == "detail_pilot_complete"):
                                     passed.pop()
                                     if coverage_only:
-                                        break
-                                    print(f"- Deferring incomplete category {category}; continuing the ribbon.", flush=True)
+                                        grid_failures += 1
+                                        if not direct_scan or not retry_category_in_place(row["status"],grid_failures):
+                                            if direct_scan and grid_failures>=3:
+                                                print("- Handing off after three interruptions",category,flush=True)
+                                            break
+                                        restart_keeta = lost_grid = True
+                                        pass_number += 1
+                                        print("- Restarting Keeta only",category,row["status"],grid_failures,flush=True)
+                                    else:
+                                        print("- Deferring incomplete category", category,flush=True)
                             elif lost_grid:
                                 passed.pop()
                         else:
@@ -5186,8 +5242,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                             "ribbon_next_tab_not_found", "ribbon_swipe_failed",
                                             "ribbon_device_unavailable", "ribbon_stopped_without_other_tabs"))
                     recover_screen = screen_recoveries < (1 if direct_scan else 12 if full_queue_scan else 1) and state in recoverable
-                    if not category and time.monotonic() < trial_stop and (recover_screen or retry_missing):
-                        screen_recoveries += int(recover_screen)
+                    if not category and time.monotonic() < trial_stop and (restart_keeta or recover_screen or retry_missing):
+                        screen_recoveries += int(recover_screen and not restart_keeta)
                         retried_missing_tabs |= retry_missing
                         if retry_missing:
                             coverage["ribbon_end_verified"] = True
@@ -5196,7 +5252,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         record_issue("ribbon-reopening-via-link")
                         reopened = False
                         entry_category = "Fruits & Flowers"
-                        if full_queue_scan and state == "ribbon_returned_to_storefront":
+                        if full_queue_scan and not restart_keeta and state == "ribbon_returned_to_storefront":
                             current = keeta_ui(compressed_only=True, dump_timeout=7)
                             if storefront_has_arabic_ui(current) == arabic_catalog and storefront_is_visible(current):
                                 print("- Returning to the category bar from the Keemart storefront.", flush=True)
@@ -5205,8 +5261,9 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                             print("- Reopening Keemart through the share link and keeping verified categories.", flush=True)
                             for reentry in range(3 if full_queue_scan else 1):
                                 try:
-                                    if full_queue_scan and reentry:
-                                        capture_scan_screen(timeout=6)
+                                    if full_queue_scan and (restart_keeta or reentry):
+                                        if coverage_only and not queue_api.settle("categories",*checkpoint.current_job,renew=True,seconds=420):
+                                            return
                                         subprocess.run(["adb", "shell", "am", "force-stop", app],
                                                        timeout=8, check=True, capture_output=True)
                                         time.sleep(2)
