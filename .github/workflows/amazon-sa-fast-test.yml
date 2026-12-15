@@ -1,5 +1,7 @@
 name: Amazon.sa fast scanners (test)
 
+run-name: ${{ github.event_name == 'workflow_dispatch' && (inputs.continuous && 'Amazon fast continuous' || 'Amazon fast single scan') || 'Amazon fast probe' }}
+
 on:
   push:
     branches: [main]
@@ -8,6 +10,10 @@ on:
       - 'experiments/amazon-fast/**'
   workflow_dispatch:
     inputs:
+      recovered:
+        description: "Previous run ID (reserved for automatic recovery)"
+        type: string
+        default: ""
       continuous:
         description: "Repeat the experimental run after a variable rest"
         required: false
@@ -26,19 +32,6 @@ env:
   PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/experiments/amazon-fast
 
 jobs:
-  check_hmarket:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.continuous
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    continue-on-error: true
-    permissions:
-      actions: write
-    steps:
-      - name: Request an independent HungerStation continuity check
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run hmarket-watchdog.yml --repo "$GITHUB_REPOSITORY" --ref main
-
   probe:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -115,6 +108,16 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: python -m pip install --upgrade pip -r requirements.txt "cryptography>=45,<51"
+      - name: Notify the Amazon topic once on automatic recovery
+        if: github.ref == 'refs/heads/main' && inputs.continuous && inputs.recovered != '' && github.run_attempt == '1' && github.actor == 'github-actions[bot]'
+        continue-on-error: true
+        env:
+          RECOVERED_RUN: ${{ inputs.recovered }}
+          RECOVERED_SCANNER: amazon
+          HMARKET_TELEGRAM_BOT_TOKEN: ${{ env.TELEGRAM_BOT_TOKEN }}
+          HMARKET_TELEGRAM_CHAT_ID: ${{ env.TELEGRAM_CHAT_ID }}
+          HMARKET_TELEGRAM_TOPIC_ID: ${{ env.TELEGRAM_MESSAGE_THREAD_ID }}
+        run: timeout 90s node hmarket-scanner.mjs --restarted
       - name: Verify deal classification rules
         run: python -m unittest discover -s tests -v
       - name: Open restricted SSH tunnel to Oracle PostgreSQL
@@ -339,6 +342,13 @@ jobs:
           fi
           echo "deadline=$deadline" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+      - name: Check HungerStation continuity during the rest
+        if: github.ref == 'refs/heads/main' && inputs.continuous
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: timeout 40s node hmarket-dispatch.mjs --watchdog
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

@@ -475,3 +475,20 @@ test('backup respects manual mode, cancellation, active scans and dispatch propa
   await check({ ...old, id: 3, conclusion: 'timed_out' });
   assert.deepEqual(calls, ['1', '3']);
 });
+
+test('HungerStation recovers only an explicitly continuous Amazon run', async () => {
+  const recovered = [];
+  const run = { ...chain, display_title: 'Amazon fast continuous', conclusion: 'failure' };
+  const check = (...runs) => dispatchNext({ amazon: true, watchdog: true, current: '999',
+    list: () => runs, dispatch: id => recovered.push(id) });
+  for (const status of ['pending', 'waiting', 'queued', 'in_progress']) {
+    await check({ ...run, status, id: 2 }, run);
+  }
+  await check({ ...run, id: 2, conclusion: 'cancelled' }, run);
+  await check({ ...run, id: 2, display_title: 'Amazon fast single scan' }, run);
+  await check({ ...run, display_title: 'Amazon.sa fast scanners (test)' });
+  await check({ ...run, display_title: 'HMarket continuous' });
+  assert.deepEqual(recovered, []);
+  await check(run);
+  assert.deepEqual(recovered, ['1']);
+});

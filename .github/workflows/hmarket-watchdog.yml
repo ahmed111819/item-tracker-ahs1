@@ -1,8 +1,6 @@
 name: HungerStation continuity check
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '13,43 * * * *'
 
 permissions:
   contents: read

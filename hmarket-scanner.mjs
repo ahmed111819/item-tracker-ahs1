@@ -666,7 +666,8 @@ async function main() {
       }, env));
     if (restarted) {
       if (!/^\d+$/.test(env.RECOVERED_RUN ?? '')) throw new Error('Invalid recovery run ID');
-      return notify('🔄 أعاد المراقب تشغيل فحص هنقرستيشن بعد توقف الجولات التلقائية.');
+      const scanner = env.RECOVERED_SCANNER === 'amazon' ? 'أمازون' : 'هنقرستيشن';
+      return notify(`🔄 أعاد المراقب تشغيل فحص ${scanner} بعد توقف الجولات التلقائية.`);
     }
     return recordHealth(session.state, env.GITHUB_RUN_ID, env.SCAN_RESULT, env.SCAN_REASON,
       () => checkpoint(path, session.state), notify);
