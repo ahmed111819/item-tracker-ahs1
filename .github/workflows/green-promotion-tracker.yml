@@ -42,7 +42,7 @@ jobs:
           chmod 600 "$HOME/.ssh/known_hosts"
           ssh -f -N -M -S "$RUNNER_TEMP/green_deals_tunnel.sock" \
             -L 127.0.0.1:5432:127.0.0.1:5432 \
-            -o ExitOnForwardFailure=yes -o ServerAliveInterval=60 \
+            -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -i "$HOME/.ssh/oracle_pg_key" coupon-tunnel@84.13.143.171
       - name: Install tracker dependencies
@@ -50,7 +50,7 @@ jobs:
       - name: Run green promotion page tracker
         env:
           GREEN_DEALS_CHALLENGE_PATH: ${{ runner.temp }}/green-amazon-challenge.png
-        run: python -u green_promotion_tracker.py --prepare-browser ${{ inputs.continuous && '--continuous' || '' }}
+        run: python -u green_supervisor.py --prepare-browser ${{ inputs.continuous && '--continuous' || '' }}
       - name: Upload Amazon verification screenshot
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
@@ -74,7 +74,11 @@ jobs:
       actions: write
     steps:
       - name: Wait five minutes after the previous run ends
+        if: needs.track.result != 'failure'
         run: sleep 300
+      - name: Allow a short recovery interval after failure
+        if: needs.track.result == 'failure'
+        run: sleep 60
       - name: Queue next tracker run
         env:
           GH_TOKEN: ${{ github.token }}

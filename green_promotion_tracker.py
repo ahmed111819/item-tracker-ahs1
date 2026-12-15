@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from hashlib import sha256
 from html import escape
 from io import BytesIO
@@ -47,7 +48,7 @@ THREAD_ID = int(os.getenv("GREEN_DEALS_TELEGRAM_MESSAGE_THREAD_ID", "0"))
 DB_URL = os.getenv("GREEN_DEALS_DATABASE_URL", "")
 API = f"https://api.telegram.org/bot{TOKEN}"
 WAIT_SECONDS = int(os.getenv("GREEN_DEALS_SCAN_INTERVAL_SECONDS", "300"))
-SCAN_STALL_SECONDS = 600
+SCAN_STALL_SECONDS = 360
 DATABASE_RECOVERY_SECONDS = 60
 DATABASE_RETRY_SECONDS = 5
 AMAZON_PAGE_GAP = 2
@@ -68,12 +69,21 @@ TELEGRAM = local()
 class ScanWatchdog:
     def __init__(self):
         self.lock = Lock()
+        self.deadline_path = os.getenv("GREEN_DEALS_DEADLINE")
         self.set_phase("database initialization")
+
+    def progress(self, expected_wait=0):
+        self.last_progress = time.monotonic() + expected_wait
+        if self.deadline_path:
+            path = Path(self.deadline_path)
+            temp = path.with_suffix(".tmp")
+            temp.write_text(str(self.last_progress + SCAN_STALL_SECONDS), encoding="ascii")
+            temp.replace(path)
 
     def set_phase(self, phase, *, expected_wait=0):
         with self.lock:
             self.phase = phase
-            self.last_progress = time.monotonic() + expected_wait
+            self.progress(expected_wait)
             self.activity = phase
             self.remaining = None
             self.lowest_remaining = None
@@ -86,7 +96,7 @@ class ScanWatchdog:
     def advance(self, activity):
         with self.lock:
             self.activity = activity
-            self.last_progress = time.monotonic()
+            self.progress()
 
     def observe_details(self, remaining, waiting):
         with self.lock:
@@ -94,7 +104,7 @@ class ScanWatchdog:
             self.waiting = waiting
             if self.lowest_remaining is None or remaining < self.lowest_remaining:
                 self.lowest_remaining = remaining
-                self.last_progress = time.monotonic()
+                self.progress()
                 self.activity = "product progress saved"
 
     def run(self, stop):
@@ -110,7 +120,7 @@ class ScanWatchdog:
             print(f"Scan watchdog: no progress for {stalled:.0f}s; {detail}. "
                   "Exiting so the next run can resume the saved round.", file=sys.stderr, flush=True)
             faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
-            os._exit(1)
+            os._exit(75)
 
 
 class DetailRound:
@@ -123,14 +133,17 @@ class DetailRound:
         self.rejections = 0
         self.snippets = {}
         self.detail_locks = {}
+        self.errors = Counter()
 
     def start(self, round_at, detail_at, listings_done=False):
         with self.outcome_lock:
+            if self.detail_at != detail_at:
+                self.errors.clear()
+                self.snippets.clear()
+                self.detail_locks.clear()
             self.started_at = round_at
             self.detail_at = detail_at
             self.rejections = 0
-            self.snippets.clear()
-            self.detail_locks.clear()
         if listings_done:
             self.listings_done.set()
         else:
@@ -243,7 +256,8 @@ def skip_detail_resource(request):
 
 
 def db():
-    return psycopg.connect(DB_URL, connect_timeout=15)
+    return psycopg.connect(DB_URL, connect_timeout=10, tcp_user_timeout=30000,
+                           options="-c statement_timeout=45000 -c lock_timeout=10000")
 
 
 def init_db():
@@ -615,14 +629,38 @@ def show_product_menu(view, page=0, message=None):
     menu_message(lines, buttons + menu_navigation(view, page, len(rows) > MENU_SIZE), message)
 
 
+def round_metrics(conn):
+    # A product can be listed on several pages. Count it once, after all its
+    # active listings have finished; a failed seller check is a partial failure.
+    return conn.execute("""
+        WITH cycle AS (
+            SELECT round_at, COALESCE(detail_cycle_at,round_at) AS stamp
+            FROM green_deal_scan_cycle WHERE singleton
+        ), items AS (
+            SELECT d.asin,
+                   bool_and(d.detail_round_at IS NOT DISTINCT FROM c.stamp) AS done,
+                   bool_or(d.detail_failure_count>0) AS failed,
+                   bool_or(d.detail_attempt_round=c.stamp AND d.detail_due_at>now()) AS retry
+            FROM green_deal_products d JOIN green_deal_pages p ON p.id=d.page_id
+            CROSS JOIN cycle c
+            WHERE p.active AND d.present AND d.price>0
+            GROUP BY d.asin
+        )
+        SELECT count(*), count(*) FILTER (WHERE done AND NOT failed),
+               count(*) FILTER (WHERE done AND failed), count(*) FILTER (WHERE NOT done AND retry),
+               (SELECT count(*) FROM green_deal_pages WHERE active),
+               (SELECT count(*) FROM green_deal_pages p CROSS JOIN cycle c
+                WHERE p.active AND p.last_checked_at>=c.round_at AND p.last_error IS NULL),
+               (SELECT count(*) FROM green_deal_pages p CROSS JOIN cycle c
+                WHERE p.active AND p.scan_failed_at>=c.round_at AND p.last_error IS NOT NULL),
+               (SELECT greatest(0, floor(extract(epoch FROM now()-round_at)))::int FROM cycle)
+        FROM items
+    """).fetchone()
+
+
 def scan_status_summary(conn):
     row = conn.execute("""
         SELECT cycle.listings_done, cycle.rest_until,
-               count(d.asin) FILTER (
-                   WHERE d.price>0 AND d.detail_round_at IS DISTINCT FROM
-                         COALESCE(cycle.detail_cycle_at, cycle.round_at)
-                     AND d.delivery_revision IS DISTINCT FROM d.pending_revision
-               ),
                (SELECT count(*) FROM green_deal_pages
                 WHERE active AND scan_retry_after>now()),
                count(d.asin) FILTER (
@@ -645,21 +683,26 @@ def scan_status_summary(conn):
     """).fetchone()
     if row is None:
         return "بانتظار أول جولة."
-    listings_done, rest_until, remaining, retrying, queued, last_round, last_alert_at, uncertain = row
+    listings_done, rest_until, retrying, queued, last_round, last_alert_at, uncertain = row
     if rest_until:
         next_scan = rest_until.astimezone(ZoneInfo("Asia/Riyadh")).strftime("%I:%M %p")
         phase = (f"☕ راحة · الجولة القادمة {next_scan}" if rest_until > datetime.now(timezone.utc)
                  else "⏳ حان موعد الجولة القادمة")
-    elif listings_done:
-        phase = f"🔎 فحص تفاصيل المنتجات · المتبقي {remaining}"
     else:
-        phase = f"📋 فحص صفحات العروض · {remaining} منتج متبقّي حاليًا"
+        total, ok, failed, retries, pages, checked, errors, elapsed = round_metrics(conn)
+        phase = "🔎 فحص تفاصيل المنتجات" if listings_done else "📋 فحص صفحات العروض"
+        phase += (f"\n📄 صفحات نجحت {checked}/{pages} · تعذّر {errors}"
+                  f"\n📦 المنتجات {ok + failed}/{total} · ✅ {ok} · ❌ {failed}"
+                  f"\n🔄 بانتظار إعادة المحاولة {retries} · ⏱ {elapsed // 60} د {elapsed % 60:02d} ث"
+                  "\n💤 الراحة بعد اكتمال الفحص")
     summary = f"{phase}\n↻ صفحات بانتظار المحاولة: {retrying}\n📬 تنبيهات بانتظار الإرسال: {queued}"
     summary += f"\n❔ تنبيهات غير مؤكّدة خلال آخر 24 ساعة: {uncertain}"
     if last_round:
         minutes, seconds = divmod(last_round["seconds"], 60)
         summary += (f"\n\n📊 آخر جولة · {minutes} د {seconds:02d} ث"
-                    f"\nمنتجات انقرأت {last_round['products']} · صفحات تعثرت {last_round['pages_failed']}")
+                    f"\n✅ منتجات {last_round['products']} · صفحات تعثرت {last_round['pages_failed']}")
+        if "failed" in last_round:
+            summary += f"\n❌ منتجات تعذّرت {last_round['failed']} · {last_round['rate']} منتج/دقيقة"
     if last_alert_at:
         sent_time = last_alert_at.astimezone(ZoneInfo("Asia/Riyadh")).strftime("%d-%m %I:%M %p")
         summary += f"\n🔔 آخر تنبيه مؤكّد {sent_time}"
@@ -1448,6 +1491,26 @@ def is_notifiable_price_drop(previous, current):
     return previous is not None and previous > 0 and Decimal(str(current)) < Decimal(str(previous)) * Decimal("0.95")
 
 
+def insert_new_cards(conn, page_id, cards):
+    if not cards:
+        return set()
+    rows = conn.execute("""
+        INSERT INTO green_deal_products(
+            page_id,asin,title,price,product_url,image_url,pending_alert,
+            pending_url,pending_image_url,pending_price,pending_revision
+        )
+        SELECT %s,i.asin,i.title,i.price,i.product_url,coalesce(i.image_url,''),i.alert,
+               i.product_url,i.image_url,i.price,1
+        FROM jsonb_to_recordset(%s::jsonb)
+             AS i(asin text,title text,price numeric,product_url text,image_url text,alert text)
+        WHERE NOT EXISTS (SELECT 1 FROM green_deal_product_blocks b WHERE b.asin=i.asin)
+          AND NOT EXISTS (SELECT 1 FROM green_deal_product_preferences p WHERE p.asin=i.asin AND p.muted)
+        ON CONFLICT (page_id,asin) DO NOTHING
+        RETURNING asin
+    """, (page_id, json.dumps(cards))).fetchall()
+    return {row[0] for row in rows}
+
+
 def scan_page_with_connection(conn, page_id, url, browser_channel, *, on_progress=None):
     observed_asins = set()
     with conn.transaction():
@@ -1563,11 +1626,16 @@ def scan_page_with_connection(conn, page_id, url, browser_channel, *, on_progres
                   )
                 RETURNING saved.asin
             """, (json.dumps(incoming), page_id)).fetchall()
-        unchanged = {row[0] for row in rows}
-        print(f"Updated {len(unchanged)} unchanged products in one query; "
-              f"{len(products) - len(unchanged)} require individual processing.")
+            unchanged = {row[0] for row in rows}
+            candidates = [card for card in incoming if card["asin"] not in unchanged]
+            for card in candidates:
+                card["alert"] = (f"🆕 منتج جديد\n\n🏷️ {card['title']}\n\n"
+                                 f"💰 السعر الحالي: {card['price']:.2f} ريال")
+            inserted = insert_new_cards(conn, page_id, candidates)
+        print(f"Batch saved: {len(unchanged)} unchanged, {len(inserted)} new; "
+              f"{len(candidates) - len(inserted)} require individual processing.")
         for asin, product in products.items():
-            if asin not in unchanged:
+            if asin not in unchanged and asin not in inserted:
                 save_product(asin, *product)
         if on_progress is not None:
             on_progress(f"page {page_id}: saved {len(products)} product cards")
@@ -1754,7 +1822,9 @@ def record_product_detail(conn, claim, snapshot):
 
         green = promotion_details(green_title) if not BANK_TERMS.search(green_title) else None
         green_key = green_offer_key(green_title) if green_title else ""
-        offers = without_green_duplicate(snapshot if snapshot is not None else previous or {}, green_title)
+        # Keep the last successful snapshot for comparison only. Never price a
+        # notification using extra offers that failed verification this round.
+        offers = without_green_duplicate(snapshot or {}, green_title)
         keys = offer_delivery_keys(offers, green_title, green, green_key)
         new = set()
         if snapshot is not None:
@@ -1822,7 +1892,7 @@ def record_product_detail(conn, claim, snapshot):
     alert_price = pending_price if pending_price is not None else price
     body = format_offer_alert(
         pending, alert_price, green_title, green, offers,
-        pending_keys or (), cached=snapshot is None,
+        pending_keys or (),
     )
     url = amazon_product_url(pending_url or product_url, asin)
     return revision, (body, url, pending_image or image, alert_price, green_title)
@@ -1878,7 +1948,7 @@ def prepare_alert_delivery(conn, claim):
     with conn.transaction():
         row = conn.execute(f"""
             SELECT d.pending_new_offers,d.pending_alert,d.detail_offers,d.detail_failure_count,
-                   {VERIFIED_GREEN_TERMS},COALESCE(NULLIF(p.offer_terms,''),p.title)
+                   {VERIFIED_GREEN_TERMS},COALESCE(NULLIF(p.offer_terms,''),p.title),d.price
             FROM green_deal_products d JOIN green_deal_pages p ON p.id=d.page_id
             WHERE d.page_id=%s AND d.asin=%s AND d.pending_revision=%s
               AND d.delivery_lease_until=%s AND d.pending_alert IS NOT NULL AND d.present AND p.active
@@ -1887,7 +1957,16 @@ def prepare_alert_delivery(conn, claim):
         if row is None:
             return None
         available = available_offer_deliveries(conn, asin, page_id, revision, {identity})
-        new_keys, pending, offers, failure_count, current_green, stored_green = row
+        new_keys, pending, offers, failure_count, current_green, stored_green, current_price = row
+        if current_price != price:
+            print(f"Skipped obsolete alert price for {asin}.")
+            return None
+        if failure_count:
+            offers = {}
+            new_keys = [key for key in (new_keys or ()) if key == "__green__"]
+            if pending.startswith("🎁") or (pending.startswith(NEW_OFFER_ALERT) and not new_keys):
+                return None
+            body = format_offer_alert(pending, price, current_green, promotion_details(current_green), {}, new_keys)
         if source:
             queued_green = source[0]
         else:
@@ -1904,9 +1983,11 @@ def prepare_alert_delivery(conn, claim):
                     WHERE asin=%s AND page_id=%s AND pending_revision=%s AND offer_key=%s
                       AND sent_at IS NULL AND uncertain_at IS NULL
                 """, (asin, page_id, revision, offer_delivery_key(queued_green, key)))
-            if pending.startswith(NEW_OFFER_ALERT) and not new_keys:
+            if (pending.startswith(NEW_OFFER_ALERT) and not new_keys) or (
+                pending.startswith("🎁") and not has_notifiable_combination(offers or {}, "", "", None)
+            ):
                 return None
-            body = format_offer_alert(pending, price, "", None, offers or {}, new_keys, cached=bool(failure_count))
+            body = format_offer_alert(pending, price, "", None, offers or {}, new_keys)
             print(f"Removed an unverified green promotion before sending {asin}.")
 
         if body.startswith(PRICE_DROP_ALERT) and identity not in available:
@@ -2081,7 +2162,15 @@ def detail_worker_loop(stop, page, detail_round, pending_only):
                 round_at, canonical_product_url(url, asin),
                 lambda: read_product_attempt(page, url, asin, attempt),
             )
-            snapshot = parse_detail_offers(snippets, price) if snippets is not None else None
+            try:
+                snapshot = parse_detail_offers(snippets, price) if snippets is not None else None
+            except (ValueError, TypeError, ArithmeticError, KeyError) as exc:
+                snapshot, reason, delay = None, f"parse:{type(exc).__name__}", 5
+                with detail_round.outcome_lock:
+                    detail_round.snippets.pop(canonical_product_url(url, asin), None)
+            if snapshot is None:
+                with detail_round.outcome_lock:
+                    detail_round.errors[reason or "unknown"] += 1
             if reused:
                 print(f"Reused this round's Amazon offer data for {asin}.")
             rejected = reason in AMAZON_VERIFICATION_REASONS or bool(reason and any(
@@ -2164,7 +2253,7 @@ def wait_for_product_round(stop, round_at, pending_only, watchdog):
             if time.monotonic() >= next_report:
                 print(f"Product round remaining: {unfinished}, including {waiting} waiting for a retry.")
                 next_report = time.monotonic() + 30
-            stop.wait(5)
+            stop.wait(2)
     return False
 
 
@@ -2275,7 +2364,9 @@ def begin_continuous_round(stop, watchdog):
     return None
 
 
-def complete_scan_round(conn, round_at, detail_at):
+def complete_scan_round(conn, round_at):
+    total, ok, failed, _, pages, checked, errors, seconds = round_metrics(conn)
+    rate = round((ok + failed) * 60 / max(seconds, 1), 1)
     updated = conn.execute("""
         UPDATE green_deal_scan_cycle
         SET rest_until=now()+make_interval(secs=>%s), detail_cycle_at=NULL
@@ -2285,15 +2376,11 @@ def complete_scan_round(conn, round_at, detail_at):
         return
     conn.execute("""
         INSERT INTO green_deal_scan_stats(singleton,last_round)
-        SELECT true,jsonb_build_object(
-            'seconds',GREATEST(0,floor(EXTRACT(EPOCH FROM now()-%s::timestamptz)))::integer,
-            'products',(SELECT count(DISTINCT asin) FROM green_deal_products
-                        WHERE detail_round_at=%s AND detail_failure_count=0),
-            'pages_failed',(SELECT count(*) FROM green_deal_pages
-                            WHERE scan_failed_at>=%s AND scan_failed_at<=now())
-        )
+        VALUES (true,%s)
         ON CONFLICT (singleton) DO UPDATE SET last_round=excluded.last_round
-    """, (round_at, detail_at, round_at))
+    """, (Jsonb(dict(seconds=seconds, products=ok, failed=failed, pages_failed=errors, rate=rate)),))
+    return (f"Round: pages OK={checked}/{pages}, failed={errors}, deferred={pages-checked-errors}; "
+            f"products OK={ok}/{total}, failed={failed}, elapsed={seconds}s, rate={rate}/min.")
 
 
 def scan_loop(stop, detail_round, continuous, watchdog, browser_channel=None):
@@ -2332,7 +2419,10 @@ def scan_loop(stop, detail_round, continuous, watchdog, browser_channel=None):
                 return
             watchdog.set_phase("saving the completed round")
             with db() as conn:
-                complete_scan_round(conn, round_at, detail_at)
+                report = complete_scan_round(conn, round_at)
+            if report:
+                with detail_round.outcome_lock:
+                    print(report, "Round detail attempt errors in this process:", dict(detail_round.errors))
             print(f"Product scan completed. Resting for {WAIT_SECONDS}s.")
         except psycopg.OperationalError as exc:
             if not is_database_disconnect(exc):
