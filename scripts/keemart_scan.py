@@ -1337,7 +1337,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             if names_probe:
                 return
             pending = alert_report.with_suffix(".tmp")
-            rows = [{"name": (verified_alert_details.get(item,{}).get("name") or item[0]), "current": item[1], "original": verified_alert_details.get(item,{}).get("original") or item[2] or None,
+            rows = [{"name": (verified_alert_details.get(item,{}).get("name") or item[0]), "current": verified_alert_details.get(item,{}).get("current") or item[1], "original": verified_alert_details.get(item,{}).get("original") or item[2] or None,
                      "percent": item[3], "first_order": item[4], "photo": verified_alert_photos.get(item),
                      "visual": verified_alert_fingerprints.get(item), "visual_colors": verified_alert_colors.get(item),
                      "details": verified_alert_details.get(item), "link_required": sku_alert_scan and not skin_pilot}
@@ -2194,7 +2194,16 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             expected = arabic_tab_key(offer[0])
             current, original = map(Decimal,offer[1:3])
             if current not in prices:
-                return None
+                # Only correct a final cent digit using an unambiguous native checkout pair.
+                if not anchored or original not in prices or len(prices)!=2 or not 50<=offer[3]<=99:
+                    return None
+                actual = next(iter(prices-{original}))
+                if not (0<actual<original and int(actual*10)==int(current*10)
+                        and abs(actual-current)<=Decimal("0.05") and 2*actual<=original
+                        and abs(100-actual*100/original-offer[3])<=1):
+                    return None
+                print("- Verified the current price from the product footer",current,actual,flush=True)
+                current = actual
             if original not in prices:
                 # A strike-through may corrupt a single fractional digit on the grid.
                 alternatives = [v for v in prices if v>current and int(v)==int(original)
@@ -2258,7 +2267,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     if explicit:
                         product_id = "sku:" + explicit[1] if line.upper().startswith("SKU") else "product:" + explicit[1]
                         break
-            return {"name": title, "size": size, "product_id": product_id, "share_link": link, "original": f"{original:.2f}"}
+            return {"name": title, "size": size, "product_id": product_id, "share_link": link, "current": f"{current:.2f}", "original": f"{original:.2f}"}
 
         def detail_share_icon(capture):
             with Image.open(io.BytesIO(capture)) as shot:
@@ -3711,6 +3720,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     return index, round(float(best[index]),2)
 
 
+                overlap = 8 if any(entry[2]==category for entry in deferred_details.values()) else 2
                 saved_grids = np.stack([decode(step[0]) for step in previous_trace])
                 cursor = 0
                 attempts = 0
@@ -3759,7 +3769,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         replayed_actions = cursor
                         gesture = previous_trace[index][1]
                         # Keep an overlap with the normal reader. Never tap saved coordinates.
-                        if index >= len(previous_trace) - 2:
+                        if index >= len(previous_trace) - overlap:
                             break
                     if gesture[0] == "tap" and not unmatched:
                         controls = read_category_image(category, capture=fresh, read_products=False)[2]
@@ -4038,7 +4048,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                         verified_alert_photos.setdefault(offer,None)
                                     else:
                                         save_alert_photos(capture, {offer}, native_boxes)
-                                    if direct_scan and not new_direct_offer(offer):
+                                    if direct_scan and not new_direct_offer(offer,category):
                                         continue
                                     signature = linked_card_signature(offer) if sku_alert_scan else None
                                     if signature and signature in remembered_links:
@@ -4097,7 +4107,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                             "detail_seconds": round(elapsed, 2),
                                             "link_seconds": details.get("link_seconds"),
                                             "detail_photo": details.get("photo"),
-                                            "previous": offer[2], "current": offer[1], "percent": offer[3],
+                                            "previous": details.get("original",offer[2]), "current": details.get("current",offer[1]), "percent": offer[3],
                                             "image": verified_alert_photos[offer],
                                         }, ensure_ascii=False), flush=True)
                                     else:
@@ -5765,7 +5775,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
         if skin_pilot:
             from scripts.keemart_work import CatalogWork
 
-        def new_direct_offer(offer):
+        def new_direct_offer(offer,category=None):
             name, current, old, percent, first = offer
             if first or not old or percent < minimum_discount or offer not in verified_alert_photos:
                 return False
@@ -5775,6 +5785,14 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     "colors":verified_alert_colors.get(offer)}
             from scripts.keemart_work import same_card
             if offer in deferred_details:
+                return True
+            # Rejoin a deferred offer whose thumbnail hash changed after reopening the list.
+            saved = [old for old,entry in deferred_details.items() if entry[2]==category
+                     and old[1:]==offer[1:] and same_packaging(work["colors"],verified_alert_colors.get(old))]
+            if len(saved)==1:
+                deferred_details[offer]=deferred_details.pop(saved[0])
+                queued_cards.add(offer)
+                direct_seen.append(work)
                 return True
             if offer in queued_cards or any(same_card(prev, work) for prev in direct_seen):
                 return False
