@@ -1,5 +1,5 @@
 name: Android emulator check
-run-name: ${{ github.event.head_commit.message == 'Start continuous Keemart scans' && 'Start recurring Keemart scans' || inputs.continuous && 'Keemart · 79 categories · 16 readers · recurring Arabic scan' || github.event.head_commit.message == 'Check stored Keemart reader offline' && 'Test stored Keemart reader offline' || github.event.head_commit.message == 'Build and verify Keemart OCR cache' && 'Prepare and test cached Arabic OCR' || github.event.head_commit.message == 'Recover Keemart reader 12 for scan 49396914613' && 'Keemart · replacement reader 12 · scan 49396914613' || github.event.head_commit.message == 'Verify Keemart product titles without delivery' && 'Keemart · Arabic perfume details and retry checks without delivery' || github.event.head_commit.message == 'Verify Keemart eligible product details' && 'Keemart native product details test' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery"]'), github.event.head_commit.message)) && 'Keemart · 79 categories · 16 readers · app recovery and More replay' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
+run-name: ${{ github.event.head_commit.message == 'Update Keemart SDK retry policy' && 'Keemart SDK maintenance' || github.event.head_commit.message == 'Start continuous Keemart scans' && 'Start recurring Keemart scans' || inputs.continuous && 'Keemart · 79 categories · 16 readers · recurring Arabic scan' || github.event.head_commit.message == 'Check stored Keemart reader offline' && 'Test stored Keemart reader offline' || github.event.head_commit.message == 'Build and verify Keemart OCR cache' && 'Prepare and test cached Arabic OCR' || github.event.head_commit.message == 'Recover Keemart reader 12 for scan 49396914613' && 'Keemart · replacement reader 12 · scan 49396914613' || github.event.head_commit.message == 'Verify Keemart product titles without delivery' && 'Keemart · Arabic perfume details and retry checks without delivery' || github.event.head_commit.message == 'Verify Keemart eligible product details' && 'Keemart native product details test' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery"]'), github.event.head_commit.message)) && 'Keemart · 79 categories · 16 readers · app recovery and More replay' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
 
 on:
   push:
@@ -162,7 +162,7 @@ jobs:
 
   check-telegram-destination:
     name: Check Keemart Telegram destination
-    if: ${{ github.event.head_commit.message != 'Start continuous Keemart scans' && github.event.head_commit.message != 'Check stored Keemart reader offline' && github.event.head_commit.message != 'Build and verify Keemart OCR cache' && !(github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu') && inputs.check_mode != 'locale-probe' }}
+    if: ${{ github.event.head_commit.message != 'Update Keemart SDK retry policy' && github.event.head_commit.message != 'Start continuous Keemart scans' && github.event.head_commit.message != 'Check stored Keemart reader offline' && github.event.head_commit.message != 'Build and verify Keemart OCR cache' && !(github.event_name == 'push' && github.event.head_commit.message == 'Set Arabic from the Keeta account menu') && inputs.check_mode != 'locale-probe' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -378,7 +378,7 @@ jobs:
 
   boot-android:
     needs: prepare-keeta-bundle
-    if: ${{ github.event.head_commit.message != 'Start continuous Keemart scans' && github.event.head_commit.message != 'Check stored Keemart reader offline' && github.event.head_commit.message != 'Build and verify Keemart OCR cache' && !cancelled() && (needs.prepare-keeta-bundle.result == 'success' || needs.prepare-keeta-bundle.result == 'skipped') && !(github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Send one Keemart Telegram delivery test') }}
+    if: ${{ github.event.head_commit.message != 'Update Keemart SDK retry policy' && github.event.head_commit.message != 'Start continuous Keemart scans' && github.event.head_commit.message != 'Check stored Keemart reader offline' && github.event.head_commit.message != 'Build and verify Keemart OCR cache' && !cancelled() && (needs.prepare-keeta-bundle.result == 'success' || needs.prepare-keeta-bundle.result == 'skipped') && !(github.event_name == 'push' && github.run_attempt == '1' && github.event.head_commit.message == 'Send one Keemart Telegram delivery test') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     permissions:
@@ -443,8 +443,24 @@ jobs:
           sdk_manager="$(find -L "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
           test -x "$sdk_manager"
           tools_bin="$(dirname "$sdk_manager")"
-          "$sdk_manager" --sdk_root="$ANDROID_HOME" --install \
-            "emulator" "platform-tools" "system-images;android-35;google_apis_playstore;x86_64"
+          python3 - "$sdk_manager" "$ANDROID_HOME" <<'SDKCHECK'
+          import os, subprocess, sys, time
+          manager, root = sys.argv[1:]
+          packages = ["emulator", "platform-tools", "system-images;android-35;google_apis_playstore;x86_64"]
+          for attempt in range(1, 5):
+              try:
+                  result = subprocess.run([manager, "--sdk_root="+root, "--install", *packages], timeout=360)
+                  if result.returncode == 0 and all(os.path.isfile(os.path.join(root, p)) for p in (
+                      "emulator/emulator", "platform-tools/adb", "system-images/android-35/google_apis_playstore/x86_64/system.img")):
+                      break
+              except subprocess.TimeoutExpired:
+                  print("Android SDK install timed out.", flush=True)
+              if attempt == 4:
+                  sys.exit("Android SDK could not be verified after four attempts")
+              delay = 15 * 2**(attempt-1)
+              print(f"Android SDK install attempt {attempt} failed. Retrying in {delay}s.", flush=True)
+              time.sleep(delay)
+          SDKCHECK
           export ANDROID_AVD_HOME="$RUNNER_TEMP/keeta-avd"
           mkdir -p "$ANDROID_AVD_HOME"
           "$tools_bin/avdmanager" create avd --force --name keeta-check \
