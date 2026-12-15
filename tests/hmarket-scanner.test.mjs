@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { applyProductButton, formatAlert, productFrom, productKeyboard, readCatalog, reconcile, recoverOthaimAlerts, scanCatalog } from '../hmarket-scanner.mjs';
+import { dispatchNext } from '../hmarket-dispatch.mjs';
+import { recordHealth, applyProductButton, formatAlert, productFrom, productKeyboard, readCatalog, reconcile, recoverOthaimAlerts, scanCatalog } from '../hmarket-scanner.mjs';
 
 const catalog = { vendor: 'store-1', district: 'الربوة', city: 'الرياض', darkstore: 'true', sections: ['a', 'b'] };
 const product = (price, original = 800) => ({
@@ -400,4 +401,62 @@ test('all three stores send quantity alerts with the correct known value or manu
     assert.deepEqual(vendor.pending, {});
     assert.ok(vendor.prices.SKU01.quantitySignature);
   }
+});
+
+test('stages bad pages separately, retries four times and continues with later sections', async () => {
+  const calls = [], skipped = [], committed = [];
+  const request = async url => {
+    const id = new URL(url).searchParams.get('categoryId');
+    calls.push(id);
+    const complete = id === 'c' || (id === 'a' && calls.length === 4);
+    return Response.json({ items: [{ sku: id, name: id, price: complete ? 7 : 1 }],
+      meta: { totalCount: complete ? 1 : 2, isLastPage: true } });
+  };
+  const products = await scanCatalog({ ...catalog, sections: ['a', 'b', 'c'] }, {
+    request, pace: 0, onIncomplete: id => skipped.push(id),
+    onSection: items => committed.push(...items.values()),
+  });
+  assert.deepEqual(calls, [...'aaaabbbbc']);
+  assert.deepEqual(skipped, ['b']);
+  assert.deepEqual([...products.keys()], ['a', 'c']);
+  assert.deepEqual(committed.map(p => p.price), [700, 700]);
+});
+
+test('one incident after three consecutive failures and one recovery across restarts', async () => {
+  let state = {};
+  const messages = [];
+  for (const id of [1, 2, 3, 4, 5, 5, 6, 7, 8, 9]) {
+    await recordHealth(state, String(id), id === 3 || id >= 8 ? 'success' : 'failure',
+      'بندة', () => {}, text => messages.push([id, text]));
+    state = structuredClone(state);
+  }
+  assert.deepEqual(messages.map(([id]) => id), [6, 8]);
+  assert.match(messages[0][1], /بندة/);
+  assert.match(messages[1][1], /بنجاح/);
+});
+
+const chain = { event: 'workflow_dispatch', display_title: 'HMarket continuous', id: 1, status: 'completed' };
+test('dispatch retries transient errors with backoff and checks again for a queued successor', async () => {
+  const waits = [];
+  let calls = 0;
+  const options = { current: '1', list: () => [chain], wait: ms => waits.push(ms),
+    dispatch() { if (++calls < 4) throw new Error('HTTP 500'); } };
+  await dispatchNext(options);
+  assert.equal(calls, 4);
+  assert.deepEqual(waits, [10000, 20000, 40000]);
+  calls = 0;
+  await dispatchNext({ ...options, list: () => calls ? [{ ...chain, id: 2, status: 'queued' }] : [chain] });
+  assert.equal(calls, 1);
+});
+
+test('watchdog only resumes a stopped continuous chain', async () => {
+  let calls = 0;
+  const check = (...runs) => dispatchNext({ watchdog: true, current: '9', list: () => runs, dispatch: () => calls++ });
+  await check();
+  await check({ ...chain, status: 'in_progress' });
+  await check({ ...chain, conclusion: 'cancelled' });
+  await check({ ...chain, display_title: 'HMarket single scan' });
+  assert.equal(calls, 0);
+  await check({ ...chain, conclusion: 'failure' });
+  assert.equal(calls, 1);
 });
