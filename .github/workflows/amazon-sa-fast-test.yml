@@ -26,6 +26,19 @@ env:
   PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/experiments/amazon-fast
 
 jobs:
+  check_hmarket:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.continuous
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - name: Request an independent HungerStation continuity check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run hmarket-watchdog.yml --repo "$GITHUB_REPOSITORY" --ref main
+
   probe:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -36,6 +49,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install test dependencies
+        run: python -m pip install -r requirements.txt
       - name: Test scanner rules
         run: |
           python -m py_compile experiments/amazon-fast/*.py
@@ -98,6 +113,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip -r requirements.txt "cryptography>=45,<51"
       - name: Verify deal classification rules
         run: python -m unittest discover -s tests -v
       - name: Open restricted SSH tunnel to Oracle PostgreSQL
@@ -110,8 +127,6 @@ jobs:
           printf '%s %s %s\n' "84.13.143.171" "ssh-ed25519" "AAAAC3NzaC1lZDI1NTE5AAAAIJxRb/5/4wQhsBq5BS8lRPEQNsvS0cAqM52Y7f/fFW8S" > "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/known_hosts"
           python -u ssh_tunnel.py start
-      - name: Install dependencies
-        run: python -m pip install --upgrade pip -r requirements.txt "cryptography>=45,<51"
       - name: Use the runner browser
         run: |
           if command -v google-chrome >/dev/null; then
