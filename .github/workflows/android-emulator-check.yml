@@ -1,0 +1,30 @@
+name: Keemart continuous scans
+on:
+  workflow_dispatch:
+    inputs:
+      continuous:
+        description: "Start recurring 79-category scans with Telegram alerts"
+        type: boolean
+        default: true
+      send_full_alerts:
+        description: "Enable Telegram for the recurring scans"
+        type: boolean
+        default: true
+      check_mode:
+        type: string
+        default: catalog-benchmark
+permissions: {}
+jobs:
+  start_scans:
+    if: ${{ inputs.continuous && inputs.send_full_alerts && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch a fresh full scan on the scanner branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/android-emulator-check.yml/dispatches" \
+            -f ref=keeta-android-check -F 'inputs[continuous]=true' -F 'inputs[send_full_alerts]=true' -f 'inputs[check_mode]=catalog-benchmark'
