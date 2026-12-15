@@ -1256,6 +1256,19 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             panel = card_product_panel(image)
             return b64encode(panel.resize((12, 12), Image.Resampling.BOX).tobytes()).decode() if panel else None
 
+        def product_image_ready(capture, bounds=None):
+            # Inspect the center only, away from the badge, plus button and price.
+            with Image.open(io.BytesIO(capture)) as source:
+                if bounds:
+                    x,y,right,_ = bounds
+                    side = right-x
+                    region = (x+side*26//100,y+side*27//100,right-side*26//100,y+side*72//100)
+                else:
+                    w,h = source.size
+                    region = (w//4,h//9,w*3//4,h*36//100)
+                tile = source.crop(region).convert("RGB").resize((48,48))
+                return sum(min(rgb)<195 or max(rgb)-min(rgb)>34 for rgb in tile.getdata()) >= 48
+
         def save_alert_photos(capture, offers, card_bounds):
             import hashlib
 
@@ -2350,8 +2363,14 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             if sku_alert_scan and not product_link_probe:
                 position = detail_copy_icon(chooser)
                 if not position:
-                    time.sleep(1)
-                    position = detail_copy_icon(capture_scan_screen(timeout=6))
+                    for delay in (.7,1.3):
+                        time.sleep(delay)
+                        chooser = capture_scan_screen(timeout=6)
+                        if address_button_tile(chooser) is not None:
+                            return None,None,True,False
+                        position = detail_copy_icon(chooser)
+                        if position:
+                            break
                 if position and try_android_input("tap", *map(str, position)):
                     time.sleep(1.15)
                     copied, copied_id = read_copied_product_link(category)
@@ -2391,6 +2410,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
 
         def save_detail_photo(capture, verified=False):
             import hashlib
+            if verified and not product_image_ready(capture):
+                return None
             if not detail_share_icon(capture):
                 if not verified:
                     return None
@@ -2519,8 +2540,15 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                             try:
                                 latest = capture_scan_screen(timeout=6)
                                 chooser = latest if detail_copy_icon(latest) else None
-                                if chooser or (detail_share_icon(latest) and native_product_details(keeta_ui(compressed_only=True,dump_timeout=5),offer)):
-                                    link, product_id, opened, copied = inspect_product_share(nodes, category, reopened_chooser=chooser)
+                                if address_button_tile(latest) is not None:
+                                    _,confirmed = confirm_address_prompt(keeta_ui(compressed_only=True,dump_timeout=5),set(),capture=latest)
+                                    if confirmed:
+                                        latest = capture_scan_screen(timeout=6)
+                                        chooser = latest if detail_copy_icon(latest) else None
+                                retry_nodes = [] if chooser else keeta_ui(compressed_only=True,dump_timeout=5)
+                                retry_detail = native_product_details(retry_nodes,offer) if not chooser else None
+                                if chooser or (retry_detail and retry_detail["name"]==details["name"]):
+                                    link, product_id, opened, copied = inspect_product_share(retry_nodes or nodes, category, reopened_chooser=chooser)
                             except (subprocess.SubprocessError,OSError,ValueError):
                                 print("- Copy unavailable, retaining verified detail image.",flush=True)
                         if initial.startswith("sku:") and product_id and product_id != initial:
@@ -3646,6 +3674,15 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     if tap_at is not None:
                         high = tap_at + 1
                     offset, score = closest(saved_grids[cursor:high], decode(position_anchor(fresh)))
+                    if score > 13 and not unmatched:
+                        # Let late thumbnails settle before moving past a saved landmark.
+                        time.sleep(.65)
+                        settled = capture_scan_screen(timeout=6)
+                        if not matches_ribbon(settled) or address_button_tile(settled) is not None:
+                            pending_capture = settled
+                            break
+                        fresh = pending_capture = settled
+                        offset, score = closest(saved_grids[cursor:high], decode(position_anchor(fresh)))
                     index = cursor + offset
                     if score > 13:
                         if len(unmatched) >= 5 or tap_at == cursor:
@@ -3924,7 +3961,25 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                         break
                                     detail_attempted.add(offer)
                                     detail_retries[offer] = detail_retries.get(offer, 0) + 1
-                                    save_alert_photos(capture, {offer}, native_boxes)
+                                    if direct_scan and not product_image_ready(capture,native_boxes[offer]):
+                                        # Re-read the card after loading. Its image-derived identity changes.
+                                        refreshed = None
+                                        for delay in (.7,1.3,2):
+                                            time.sleep(delay)
+                                            current = capture_scan_screen(timeout=6)
+                                            if not matches_ribbon(current) or address_button_tile(current) is not None:
+                                                refreshed = current
+                                                break
+                                            if product_image_ready(current,native_boxes[offer]):
+                                                refreshed = current
+                                                break
+                                        if refreshed is not None and detail_retries[offer] == 1:
+                                            aligned_capture = refreshed
+                                            break
+                                        # Never send a grey placeholder. Still try opening the live detail.
+                                        verified_alert_photos[offer] = None
+                                    else:
+                                        save_alert_photos(capture, {offer}, native_boxes)
                                     if direct_scan and not new_direct_offer(offer):
                                         continue
                                     signature = linked_card_signature(offer) if sku_alert_scan else None
