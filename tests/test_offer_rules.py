@@ -14,6 +14,44 @@ def read(text, price=20):
 
 
 class OfferRulesTests(unittest.TestCase):
+    def test_short_bundle_next_to_shipping(self):
+        for text in ("Get 3 for 2FREE delivery Thu, 17 Dec", "3 for 2Add to cart",
+                     "احصل على ٣ بسعر ٢توصيل مجاني", "3 for 2 Tomorrow"):
+            with self.subTest(text=text):
+                offer = select_qualifying_offer(read(text, 119), 30, 30)
+                self.assertEqual(offer["type"], "quantity_price_offer")
+                self.assertEqual(offer["quantity"], 3)
+                self.assertEqual(offer["discount_percent"], 33.33)
+                self.assertEqual(offer["pay_price"], 238)
+
+    def test_checkout_badge_next_to_delivery(self):
+        for text in ("Price, product pageSAR 21.59SAR21.59Save 35% at checkoutFREE delivery Thu, 17 Dec",
+                     "وفر ٣٥٪ عند الدفعتوصيل مجاني"):
+            offer = select_qualifying_offer(read(text, 21.59), 30, 30)
+            self.assertEqual(offer["type"], "checkout_promotion")
+            self.assertEqual(offer["pay_price"], 14.03)
+        self.assertIsNone(select_qualifying_offer(read("Save 10% at checkoutFREE delivery"), 30, 30))
+
+    def test_unresolved_bundle_still_sampled_when_regular_file_is_full(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, UNKNOWN_OFFERS_DIR=folder), \
+                patch('deal_offer_rules._REPORTED', set(range(100))), \
+                patch('deal_offer_rules._MISSED_BUNDLES', set()):
+            deals = read("Get 3 for 2 on eligible items")
+            self.assertIsNone(deals["promotion"])
+            for _ in range(2):
+                record_unrecognized("B000000005", "test_bot", deals)
+            case = json.loads((Path(folder) / "test_bot.jsonl").read_text(encoding="utf-8"))
+            self.assertEqual(case["reason"], "unresolved_bundle")
+
+    def test_do_not_promote_restricted_or_ambiguous_text(self):
+        for text in ("Get 3 for 2 with selected cards", "3 for 2.99FREE delivery",
+                     "3 for 2 months", "3 for 0FREE delivery", "3 for 2% off",
+                     "Prime members Get 3 for 2FREE delivery", "Save 35% at checkout up to SAR 5",
+                     "Save 35% at checkoutFREE delivery for Prime members",
+                     "Get 3 for 2 on eligible items", "SAR 20.03 for 2FREE delivery"):
+            with self.subTest(text=text):
+                self.assertIsNone(select_qualifying_offer(read(text, 119), 30, 30))
+
     def test_quantity_price_and_free_item_equations(self):
         cases = [
             ('Buy 2 for the price of 1', 2, 20, 50),

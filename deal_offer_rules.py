@@ -22,6 +22,15 @@ COUPON = r"(?:coupon|voucher|(?:ال)?قسيم[ةه]|كوبون)"
 CURRENCY = r"(?:SAR|ريال(?:ا)?|ر\.س\.?)"
 UNVERIFIED_TERMS = re.compile(r"\b(?:up to|maximum|max\.?|bank|cardholders?|subscribe|subscription|cashback|prime|selected|eligible|different|cheapest|lowest)\b|حتى|بحد\s*(?:اقصى|أقصى)|بنك|بطاقة|اشتراك|استرداد|برايم|مختار|مؤهل|الارخص|الأرخص|الاقل|الأقل", re.I)
 _REPORTED = set()
+_MISSED_BUNDLES = set()
+_BUNDLE_HINT = re.compile(r'\d{1,2}\s*(?:for\s+(?:the\s+price\s+of\s+)?|بسعر\s*|بثمن\s*)\d{1,2}(?![\d.])', re.I)
+# A fetched card uses textContent, so "Get 3 for 2FREE delivery" can be
+# one string. Only a known fulfillment boundary may replace the end anchor.
+OFFER_END = (
+    r'(?=\s*(?:$|(?:FREE\s+)?(?:delivery|shipping|returns?)\b|'
+    r'add\s+to\s+cart\b|only\s+\d+\s+left\b|tomorrow\b|'
+    r'(?:ال)?توصيل\s+مجاني|شحن\s+مجاني|إضافة\s+إلى\s+عربة|غدا\b))'
+)
 PRIME_PRICE = (
     r'^(?:join\s+(?:amazon\s+)?prime\s+to\s+buy\s+this\s+(?:item|product)\s+(?:at|for)'
     r'|انضم\s+(?:إلى|الى)\s+(?:أمازون\s+|امازون\s+)?برايم\s+لشراء\s+هذا\s+المنتج\s+ب(?:سعر)?)\s*'
@@ -243,8 +252,8 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
         # X items for the price of Y items (the Y is not a currency amount).
         scan(rf'(?:{BUY}\s*)?(?P<q>\d+)\s*(?:{ITEM}\s*)?(?:for\s+(?:the\s+)?price\s+of|بسعر|بثمن)\s*(?P<p>\d+)(?![\d.])(?:\s*{ITEM})?(?!\s*{CURRENCY})',
              lambda m: calculated('quantity_price_offer',m[0],current_price,int(m['q']),paid_quantity=int(m['p'])) if int(m['p']) < int(m['q']) else None)
-        scan(r'(?P<q>\d+)\s+for\s+(?P<p>\d+)\s*$',
-             lambda m: calculated('quantity_price_offer',m[0],current_price,int(m['q']),paid_quantity=int(m['p'])) if int(m['p']) < int(m['q']) else None)
+        scan(rf'(?<![\d.,])(?P<q>\d+)\s+for\s+(?P<p>\d+){OFFER_END}',
+             lambda m: calculated('quantity_price_offer',m[0],current_price,int(m['q']),paid_quantity=int(m['p'])) if 0 < int(m['p']) < int(m['q']) else None)
 
         # Buy X, get Y free; Arabic written-one/two variants are normalized
         # below before this clause reaches the matcher.
@@ -295,7 +304,7 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
              r'(?!\s*(?:off\s*)?(?:on|for|على|the\b|\d))',
              lambda m: calculated('quantity_promotion',m[0],current_price,int(m['q']),percent=m['rate']))
 
-        scan(rf'(?:save|خصم|وفر)\s*(?P<rate>{NUM})\s*%\s*(?:off\s*)?(?:at\s+checkout|عند\s*(?:الدفع|إتمام\s*الشراء|اتمام\s*الشراء))\s*$',
+        scan(rf'(?:save|خصم|وفر)\s*(?P<rate>{NUM})\s*%\s*(?:off\s*)?(?:at\s+checkout|عند\s*(?:الدفع|إتمام\s*الشراء|اتمام\s*الشراء)){OFFER_END}',
              lambda m: calculated('checkout_promotion',m[0],current_price,percent=m['rate']))
 
         # Fixed saving on an explicitly specified group of N items.
@@ -315,6 +324,13 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
 
     coupons = [o for o in offers if 'coupon' in o['type']]
     promos = [o for o in offers if 'coupon' not in o['type']]
+    if not any(o['type'] in ('quantity_price_offer', 'bundle_offer') for o in promos):
+        for clause in clauses:
+            hint = _BUNDLE_HINT.search(clause)
+            if hint:
+                unknown.append(dict(text=clause[max(0, hint.start()-65):hint.end()+100],
+                                    reason='unresolved_bundle'))
+                break
     return dict(price_drop=price_drop,
                 coupon=max(coupons,key=lambda o:o['discount_percent'],default=None),
                 promotion=max(promos,key=lambda o:o['discount_percent'],default=None),
@@ -371,10 +387,14 @@ def record_unrecognized(asin, bot_id, deals):
     if not folder:
         return
     for case in deals.get('unrecognized',[]):
-        key = (str(bot_id),case['text'],case['reason'])
-        if key in _REPORTED or len(_REPORTED) >= 100:
+        # Reserve separate space for bundle evidence even when early searches
+        # fill the ordinary sample budget before the last beauty link runs.
+        bundle = case['reason'] == 'unresolved_bundle'
+        seen, limit = (_MISSED_BUNDLES, 50) if bundle else (_REPORTED, 100)
+        key = (str(bot_id), asin if bundle else None, case['text'], case['reason'])
+        if key in seen or len(seen) >= limit:
             continue
-        _REPORTED.add(key)
+        seen.add(key)
         try:
             dest = Path(folder)
             dest.mkdir(parents=True,exist_ok=True)

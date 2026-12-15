@@ -61,7 +61,21 @@ async url => {
         // The normal scanner classifies the regular offer. An Amazon Now
         // price or shipping threshold must not leak into that classification.
         nowOffers.forEach(offer => offer.remove());
+        // Detached templates have no innerText layout. Keep the visible
+        // price's last digit separate from a following "3 for 2" badge.
+        // Keep eligibility qualifiers and the offer in the same clause.
+        card.querySelectorAll('.a-price, [data-cy="delivery-recipe"], .s-coupon-unclipped').forEach(node => {
+            node.before(' ');
+            node.after(' ');
+        });
+        // A title such as "up to 100 meters" is not a promotion condition.
+        const heading = card.querySelector('h2');
         const title = card.querySelector('h2, [data-cy="title-recipe"], .a-size-base-plus, .a-size-medium');
+        const titleText = read(title);
+        if (heading && titleText.length > 8 && currentOffer !== card &&
+                !currentOffer.contains(heading) && !heading.contains(currentOffer)) {
+            heading.replaceWith(' ');
+        }
         const image = card.querySelector('img.s-image') || card.querySelector('img');
         let imageUrl = image && ['data-old-hires', 'src', 'data-src']
             .map(attribute => image.getAttribute(attribute))
@@ -73,7 +87,7 @@ async url => {
             } catch (_) {}
         }
         return {
-            asin: card.getAttribute('data-asin'), title: read(title), text: read(card),
+            asin: card.getAttribute('data-asin'), title: titleText, text: read(card),
             ...extractPrices(currentOffer), image_url: imageUrl || null, amazon_now: amazonNow,
             promotion_links: Array.from(card.querySelectorAll('a[href*="/promotion/psp/"]'), link => ({
                 url: new URL(link.getAttribute('href'), response.url).href, label: read(link),

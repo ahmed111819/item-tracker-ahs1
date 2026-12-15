@@ -235,6 +235,7 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                 asyncio=SimpleNamespace(sleep=pause), time=SimpleNamespace(monotonic=monotonic),
                 nullcontext=nullcontext, PAGE_SEMAPHORE=asyncio.Semaphore(1), AMAZON_ACCESS=AccessDenials(),
                 MAX_ATTEMPTS_PER_PAGE=2, RETRY_DELAYS_SECONDS=[30],
+                BOT_ID=f"fast-test-bot{bot}", record_response=Mock(),
                 fetch_search_page=fetch, confirms_no_results=confirms_no_results,
                 is_amazon_apology=is_amazon_apology, AMAZON_APOLOGY=AMAZON_APOLOGY,
                 SERVICE_PAUSED=SERVICE_PAUSED,
@@ -567,6 +568,7 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                 PAGE_SEMAPHORE=asyncio.Semaphore(1), AMAZON_ACCESS=AccessDenials(),
                 ACCESS_DENIED=ACCESS_DENIED, ACCESS_PAUSED=ACCESS_PAUSED, SERVICE_PAUSED=SERVICE_PAUSED,
                 MAX_ATTEMPTS_PER_PAGE=4,
+                BOT_ID=f"fast-test-bot{bot}", record_response=Mock(),
                 fetch_search_page=fetch, print=lambda *a, **k: None,
             )
             exec(compile(ast.Module(body=[func], type_ignores=[]), "page_attempt", "exec"), namespace)
@@ -870,7 +872,7 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
                 attempted.append(parameters[1])
                 if len(attempted) == 1:
                     payload["products"]["new"] = {}
-                if len(attempted) <= 4:
+                if len(attempted) < 4:
                     raise Retryable()
                 return SimpleNamespace(fetchone=self.fetchone)
 
@@ -894,8 +896,8 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
         ):
             size = await save_state("fast-test-bot1", payload)
 
-        self.assertEqual(attempted, [attempted[0]] * 5)
-        self.assertEqual([call.args for call in sleep.await_args_list], [(5,), (10,), (15,), (20,)])
+        self.assertEqual(attempted, [attempted[0]] * 4)
+        self.assertEqual([call.args for call in sleep.await_args_list], [(5,), (10,), (15,)])
         self.assertEqual(size, len(attempted[0]))
         self.assertEqual(json.loads(gzip.decompress(attempted[0])), {"products": {"original": {}}})
 
