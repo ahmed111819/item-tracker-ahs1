@@ -11,12 +11,19 @@ export async function dispatchNext({ watchdog, current, list, dispatch, wait = s
         console.log('Another run is active or queued. Skipping dispatch.');
         return;
       }
-      if (watchdog && (!latest || latest.conclusion === 'cancelled')) {
-        console.log('No continuous chain to resume, or it was cancelled.');
+      if (watchdog && (!latest || runs[0].id !== latest.id ||
+          !['success', 'failure', 'timed_out', 'startup_failure', 'stale'].includes(latest.conclusion))) {
+        console.log('Latest run does not permit automatic recovery.');
         return;
       }
       if (!watchdog && latest && latest.id > Number(current)) return;
-      await dispatch();
+      // A successful parent may have queued a successor that isn't visible yet.
+      if (watchdog && latest.conclusion === 'success' &&
+          Date.now() - Date.parse(latest.updated_at) < 120000) {
+        console.log('Waiting for the successor to become visible.');
+        return;
+      }
+      await dispatch(watchdog ? String(latest.id) : '');
       console.log('Next scan requested.');
       return;
     } catch (error) {
@@ -42,6 +49,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   await dispatchNext({
     watchdog: process.argv.includes('--watchdog'), current: GITHUB_RUN_ID,
     list: () => api('/runs?branch=main&event=workflow_dispatch&per_page=100'),
-    dispatch: () => api('/dispatches', { ref: 'main', inputs: { send_alerts: 'true', continuous: 'true' } }),
+    dispatch: recovered => api('/dispatches', {
+      ref: 'main', inputs: { send_alerts: 'true', continuous: 'true', ...(recovered && { recovered }) },
+    }),
   });
 }

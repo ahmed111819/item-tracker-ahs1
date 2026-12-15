@@ -14,6 +14,10 @@ on:
       - .github/workflows/hmarket-scanner.yml
   workflow_dispatch:
     inputs:
+      recovered:
+        description: "Previous run ID (reserved for automatic recovery)"
+        type: string
+        default: ""
       send_alerts:
         description: "Save prices and send Telegram alerts"
         type: boolean
@@ -92,6 +96,15 @@ jobs:
       - name: Restore the last recorded prices
         if: steps.telegram.outputs.configured == 'true'
         run: bash scripts/setup-hmarket-state.sh
+      - name: Notify Telegram once the recovered scan has started
+        if: steps.telegram.outputs.configured == 'true' && inputs.continuous && inputs.recovered != '' && github.run_attempt == '1' && github.actor == 'github-actions[bot]'
+        continue-on-error: true
+        env:
+          HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN || (secrets.HUNGERSTATION_TELEGRAM_CHAT_ID == '' && secrets.HMARKET_TELEGRAM_BOT_TOKEN) || '' }}
+          HMARKET_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
+          HMARKET_TELEGRAM_TOPIC_ID: "43025"
+          RECOVERED_RUN: ${{ inputs.recovered }}
+        run: timeout 90s node hmarket-scanner.mjs --restarted
       - id: catalog
         name: Scan all stores, send photo alerts, and process product buttons in parallel
         if: steps.telegram.outputs.configured == 'true'

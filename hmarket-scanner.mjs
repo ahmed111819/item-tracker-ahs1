@@ -649,7 +649,8 @@ async function main() {
   const env = process.env;
   const buttonsOnly = process.argv.includes('--buttons-only');
   const healthOnly = process.argv.includes('--health');
-  const live = healthOnly || buttonsOnly || process.argv.includes('--send');
+  const restarted = process.argv.includes('--restarted');
+  const live = restarted || healthOnly || buttonsOnly || process.argv.includes('--send');
   const path = env.HMARKET_STATE_PATH || 'hmarket-state.json';
   const limit = Number(env.HMARKET_SAMPLE_SECTIONS || 0);
   if (!Number.isSafeInteger(limit) || limit < 0 || (live && limit)) throw new Error('Invalid sample setting');
@@ -657,14 +658,18 @@ async function main() {
     throw new Error('Configure HMARKET Telegram secrets before enabling delivery');
   }
   const session = { state: loadState(path) };
-  if (healthOnly) {
-    return recordHealth(session.state, env.GITHUB_RUN_ID, env.SCAN_RESULT, env.SCAN_REASON,
-      () => checkpoint(path, session.state),
-      text => retryTelegram(() => telegramApi('sendMessage', {
+  if (healthOnly || restarted) {
+    const notify = text => retryTelegram(() => telegramApi('sendMessage', {
         chat_id: env.HMARKET_TELEGRAM_CHAT_ID, message_thread_id: Number(env.HMARKET_TELEGRAM_TOPIC_ID),
         text: `${text}\n${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`,
         link_preview_options: { is_disabled: true },
-      }, env)));
+      }, env));
+    if (restarted) {
+      if (!/^\d+$/.test(env.RECOVERED_RUN ?? '')) throw new Error('Invalid recovery run ID');
+      return notify('🔄 أعاد المراقب تشغيل فحص هنقرستيشن بعد توقف الجولات التلقائية.');
+    }
+    return recordHealth(session.state, env.GITHUB_RUN_ID, env.SCAN_RESULT, env.SCAN_REASON,
+      () => checkpoint(path, session.state), notify);
   }
   const controller = new AbortController();
   if (live && !buttonsOnly) console.log('Telegram button worker started alongside scanning and delivery');
