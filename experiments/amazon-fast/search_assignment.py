@@ -8,10 +8,29 @@ SEARCH_TRANSFERS = (
 )
 
 
+# Append after transfers so existing report link numbers stay unchanged.
+EXTRA_SEARCHES = {
+    # Today's Deals from SAR 31 through 150. Amazon's p_36 uses halalas.
+    "fast-test-bot2": (
+        "https://www.amazon.sa/s?i=merchant-items&me=A2XPWB6MYN7ZDK"
+        "&rh=p_n_deal_type%3A26902956031%2Cp_36%3A3100-15000&s=exact-aware-popularity-rank&dc"
+    ),
+    # Beauty best sellers sold by Amazon.sa, using the original seller filter.
+    "fast-test-bot3": (
+        "https://www.amazon.sa/s?i=beauty&rh=n%3A12462991031%2Cp_98%3A16895730031"
+        "%2Cp_n_deal_type%3A26902957031%2Cp_6%3AA2XPWB6MYN7ZDK&s=exact-aware-popularity-rank&dc&fs=true"
+    ),
+}
+
+
 def assigned_search_urls(bot_id, urls):
     outgoing = {url for source, _destination, url, _estimate in SEARCH_TRANSFERS if source == bot_id}
     incoming = [url for _source, destination, url, _estimate in SEARCH_TRANSFERS if destination == bot_id]
-    return [url for url in urls if url not in outgoing] + incoming
+    assigned = [url for url in urls if url not in outgoing] + incoming
+    extra = EXTRA_SEARCHES.get(bot_id)
+    if extra and extra not in assigned:
+        assigned.append(extra)
+    return assigned
 
 
 def merge_product_history(current, incoming):

@@ -6,6 +6,7 @@ from collections import Counter
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
 
 from search_assignment import SEARCH_TRANSFERS, assigned_search_urls, restore_moved_search_history
 
@@ -14,7 +15,7 @@ HERE = Path(__file__).parent
 
 
 class SearchAssignmentTests(unittest.TestCase):
-    def test_all_48_links_remain_assigned_exactly_once(self):
+    def test_48_existing_links_keep_positions_and_two_popularity_searches_are_appended(self):
         original = []
         assigned = []
         for bot in (1, 2, 3):
@@ -31,12 +32,24 @@ class SearchAssignmentTests(unittest.TestCase):
             original.extend(urls)
             assigned.append(assigned_search_urls(expected_id, urls))
 
-        self.assertEqual(Counter(original), Counter(url for group in assigned for url in group))
+        existing = [assigned[0], assigned[1][:-1], assigned[2][:-1]]
+        self.assertEqual(Counter(original), Counter(url for group in existing for url in group))
+        self.assertEqual(len({url for group in assigned for url in group}), 50)
+        deals, beauty = [parse_qs(urlsplit(group[-1]).query) for group in assigned[1:]]
+        for query in (deals, beauty):
+            self.assertEqual(query["s"], ["exact-aware-popularity-rank"])
+            self.assertNotIn("k", query)
+        self.assertEqual(deals["i"], ["merchant-items"])
+        self.assertEqual(deals["me"], ["A2XPWB6MYN7ZDK"])
+        self.assertEqual(deals["rh"], ["p_n_deal_type:26902956031,p_36:3100-15000"])
+        self.assertEqual(beauty["i"], ["beauty"])
+        self.assertIn("n:12462991031", beauty["rh"][0].split(","))
+        self.assertIn("p_6:A2XPWB6MYN7ZDK", beauty["rh"][0].split(","))
         self.assertEqual(len(set(original)), 48)
-        self.assertEqual([len(group) for group in assigned], [22, 10, 16])
+        self.assertEqual([len(group) for group in assigned], [22, 11, 17])
         for source, destination, url, _ in SEARCH_TRANSFERS:
             self.assertNotIn(url, assigned[int(source[-1]) - 1])
-            self.assertIn(url, assigned[int(destination[-1]) - 1])
+            self.assertEqual(url, existing[int(destination[-1]) - 1][-1])
 
     def test_moved_search_keeps_existing_destination_history_and_restores_missing_records(self):
         source, destination, url, estimate = SEARCH_TRANSFERS[0]
