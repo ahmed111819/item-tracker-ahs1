@@ -1,5 +1,5 @@
 name: Android emulator check
-run-name: ${{ github.event.head_commit.message == 'Start continuous Keemart scans' && 'Start recurring Keemart scans' || inputs.continuous && 'Keemart · 79 categories · 16 readers · recurring' || github.event.head_commit.message == 'Check stored Keemart reader offline' && 'Test stored Keemart reader offline' || github.event.head_commit.message == 'Build and verify Keemart OCR cache' && 'Prepare and test cached Arabic OCR' || github.event.head_commit.message == 'Recover Keemart reader 12 for scan 49396914613' && 'Keemart · replacement reader 12 · scan 49396914613' || github.event.head_commit.message == 'Verify Keemart product titles without delivery' && 'Keemart · Oral Care · full category without delivery' || github.event.head_commit.message == 'Verify Keemart eligible product details' && 'Keemart native product details test' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery"]'), github.event.head_commit.message)) && 'Keemart · 79 categories · 16 readers · app recovery and More replay' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
+run-name: ${{ github.event.head_commit.message == 'Start continuous Keemart scans' && 'Start recurring Keemart scans' || inputs.continuous && 'Keemart · 79 categories · 16 readers · recurring' || github.event.head_commit.message == 'Check stored Keemart reader offline' && 'Test stored Keemart reader offline' || github.event.head_commit.message == 'Build and verify Keemart OCR cache' && 'Prepare and test cached Arabic OCR' || github.event.head_commit.message == 'Recover Keemart reader 12 for scan 49396914613' && 'Keemart · replacement reader 12 · scan 49396914613' || github.event.head_commit.message == 'Verify Keemart product titles without delivery' && 'Keemart · Arabic perfume details and retry checks without delivery' || github.event.head_commit.message == 'Verify Keemart eligible product details' && 'Keemart native product details test' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery"]'), github.event.head_commit.message)) && 'Keemart · 79 categories · 16 readers · app recovery and More replay' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
 
 on:
   push:
@@ -965,6 +965,9 @@ jobs:
                   deliveryTypes[mode]++;
                   const previewId = photoName || null;
                   console.log("Keemart alert delivered (" + mode + "). Topic: " + topic + ". Message: " + messageId + ".");
+                  console.log("Keemart receipt", messageId, "prices", price, "card",cardKey,
+                    "detail photo",Boolean(photoName && photoName===row.details?.photo),"card photo",Boolean(row.photo),
+                    "link",Boolean(product),"Arabic title",/[ء-ي]/.test(title));
                   if (product) console.log("Keemart delivery verified product key: " + product.key + ".");
                   if (mode === "photo" && previewId) console.log("Keemart alert preview: " + previewId + ".");
                   try {
@@ -1489,8 +1492,15 @@ jobs:
             exit 1
           fi
           adb emu geo fix 46.6753758 24.7118668
+          if [[ "$KEEMART_SKIN_SPLIT" == true ]]; then
+            adb shell cmd locale set-app-locales "$app" --user 0 --locales ar-SA || true
+          fi
           launch_keeta() {
-            for attempt in 1 2; do
+            for attempt in 1 2 3 4; do
+              if (( attempt > 1 )); then
+                adb shell am force-stop "$app" || true
+                sleep "$((attempt*2))"
+              fi
               timeout 35 adb shell am start -W -a android.intent.action.MAIN \
                 -c android.intent.category.LAUNCHER -n "$launcher" || true
               sleep 8
@@ -1501,7 +1511,7 @@ jobs:
             adb shell logcat -b crash -d -t 60 |
               sed -nE '/Process: com\.sankuai\.sailor\.afooddelivery([, ]|$)/p; s/^.*(Caused by: [A-Za-z0-9_.$]+).*$/\1/p' |
               tail -n 8 || true
-            echo "::error::Keeta did not stay running after two launch attempts."
+            echo "::error::Keeta did not stay running after four launch attempts."
             return 1
           }
 
@@ -1609,7 +1619,7 @@ jobs:
           if [[ "$KEEMART_SKU_ALERTS" == true ]]; then retry_delay=120; fi
           if [[ "$KEEMART_SKIN_SPLIT" == true ]]; then retry_delay=$((35 + RANDOM % 21)); fi
           scan_budget_minutes=320
-          if [[ "$KEEMART_NAMES_PROBE" == true ]]; then scan_budget_minutes=52; fi
+          if [[ "$KEEMART_NAMES_PROBE" == true ]]; then scan_budget_minutes=32; fi
           scan_deadline=$((SECONDS + scan_budget_minutes * 60))
           while true; do
             remaining=$((scan_deadline - SECONDS))
