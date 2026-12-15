@@ -165,6 +165,9 @@ async def read_snapshot(bot_id, read):
         f"{bot_id}: received {size:,} tracking bytes in {chunks} chunks "
         f"({transferred - started:.2f}s transfer, {monotonic() - transferred:.2f}s decode)."
     )
+    if os.getenv("FAST_BACKUP_DIR"):
+        import fast_backup
+        fast_backup.confirmed(bot_id, packed)
     return payload
 
 
@@ -233,7 +236,17 @@ async def save_state(bot_id, payload):
         # Playwright needs the main Proactor loop; psycopg needs a Selector loop.
         await asyncio.to_thread(_write_with_selector, bot_id, packed)
     else:
-        await _write_snapshot(bot_id, packed)
+        try:
+            await _write_snapshot(bot_id, packed)
+        except Exception:
+            if os.getenv("FAST_BACKUP_DIR"):
+                import fast_backup
+                await asyncio.to_thread(fast_backup.stage, bot_id, packed)
+            raise
+        if os.getenv("FAST_BACKUP_DIR"):
+            import fast_backup
+            fast_backup.confirmed(bot_id, packed)
+            fast_backup.note(f"{bot_id} — saved to PostgreSQL ({len(packed):,} compressed bytes).")
     print(
         f"{bot_id}: saved {len(packed):,} tracking bytes "
         f"({frozen - started:.2f}s serialize, {compressed - frozen:.2f}s compress, "
@@ -248,7 +261,7 @@ def _write_with_selector(bot_id, packed):
 
 
 async def _write_snapshot(bot_id, packed):
-    writer = SnapshotReader(*snapshot_connection(60000), timeout=75, retry_delays=RETRY_DELAYS_SECONDS)
+    writer = SnapshotReader(*snapshot_connection(60000), timeout=75, retry_delays=RETRY_DELAYS_SECONDS[:3])
     try:
         await writer.read(SAVE_SNAPSHOT, (bot_id, packed), f"{bot_id} snapshot save")
     finally:
