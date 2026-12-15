@@ -1267,7 +1267,12 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     w,h = source.size
                     region = (w//4,h//9,w*3//4,h*36//100)
                 tile = source.crop(region).convert("RGB").resize((48,48))
-                return sum(min(rgb)<195 or max(rgb)-min(rgb)>34 for rgb in tile.getdata()) >= 48
+                ink = sum(min(rgb)<195 or max(rgb)-min(rgb)>34 for rgb in tile.getdata())
+            if ink >= 48:
+                return True
+            # White packaging can have little dark ink. Check texture outside the grey logo.
+            gray = tile.convert("L")
+            return ink>=10 and sum(gray.getpixel((x,y))<188 for x in range(6,42) for y in (*range(2,15),*range(34,46)))>=9
 
         def save_alert_photos(capture, offers, card_bounds):
             import hashlib
@@ -1275,7 +1280,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             with Image.open(io.BytesIO(capture)) as source:
                 w, h = source.size
                 for item in sorted(offers):
-                    if item in verified_alert_photos or item[4] or item not in card_bounds:
+                    if verified_alert_photos.get(item) or item[4] or item not in card_bounds:
                         continue
                     x0, y0, x1, y1 = card_bounds[item]
                     y1 = min(y1, h * 541 // 640)
@@ -2168,7 +2173,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 alternatives = [v for v in prices if v>current and int(v)==int(original)
                                 and abs(v-original)<1 and abs(100-current*100/v-offer[3])<=1
                                 and sum(x!=y for x,y in zip(f"{original:.2f}",f"{v:.2f}"))==1]
-                if not anchored or len(alternatives)!=1 or len(prices)!=2:
+                if not anchored or len(alternatives)!=1 or len([v for v in prices if v>current])!=1:
                     return None
                 original = alternatives[0]
             if not any(re.search(r"أضف إلى السلة|إضافة إلى السلة|أضف للسلة|اضف الى السلة|add to cart|add to basket",x,re.I) for x in labels):
@@ -2178,7 +2183,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 # Only the prominent title inside the opened product page is a name source.
                 width = max((int(m[1]) for n in nodes if (m:=re.search(r"\]\[(\d+),",n.get("bounds","")))),default=0)
                 for n in nodes:
-                    label = caption(n)
+                    label = re.sub(r"\s*قد يختلف شكل العبوة\s*"," ",caption(n)).strip()
                     rect = list(map(int,re.findall(r"\d+",n.get("bounds",""))))
                     if not width or not height or len(rect)!=4 or not title_line(label):
                         continue
@@ -2410,7 +2415,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
 
         def save_detail_photo(capture, verified=False):
             import hashlib
-            if verified and not product_image_ready(capture):
+            if verified and (address_button_tile(capture) is not None or not product_image_ready(capture)):
                 return None
             if not detail_share_icon(capture):
                 if not verified:
@@ -2486,8 +2491,12 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 # Re-locate this card in the same emulator after a shifted return from details.
                 matches = {}
                 read_colored_card_offers(current,card_bounds=matches)
-                boxes = [box for item,box in matches.items() if item == offer or (item[1:]==offer[1:] and same_packaging(
-                    verified_alert_colors.get(offer),verified_alert_colors.get(item)))]
+                with Image.open(io.BytesIO(current)) as shot:
+                    boxes = [box for item,box in matches.items() if item == offer or (
+                        item[1:]==offer[1:] and same_packaging(verified_alert_colors.get(offer),
+                        card_color_profile(shot.crop(box).convert("RGB"))))]
+                if not boxes:
+                    print("- No unique card after viewport change",category,flush=True)
                 if len(boxes)!=1:
                     return None,True,current
                 bounds = boxes[0]
@@ -2502,6 +2511,13 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 for detail_attempt in range(4 if direct_scan else 3):
                     nodes = keeta_ui(compressed_only=detail_attempt<2, dump_timeout=6)
                     details = native_product_details(nodes, offer)
+                    if not details and offer and detail_attempt in (0,2):
+                        check = capture_scan_screen(timeout=6)
+                        if address_button_tile(check) is not None:
+                            _,tapped = confirm_address_prompt(nodes,set(),capture=check)
+                            if tapped:
+                                print("- Confirmed address during product verification",category,flush=True)
+                                continue
                     if not details and detail_attempt==3 and offer:
                         footer_text = " ".join(visible_labels(nodes)).translate(normalized_digits)
                         print("- Detail verification failed: cart",bool(re.search(r"السلة|add to cart|add to basket",footer_text,re.I)),
@@ -2521,9 +2537,16 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     if sku_alert_scan:
                         details["photo"] = save_detail_photo(detail_screen, verified=True)
                         if direct_scan and not details["photo"]:
-                            for _ in range(2):
-                                time.sleep(.7)
-                                details["photo"] = save_detail_photo(capture_scan_screen(timeout=6), verified=True)
+                            for delay in (1.1,2.1):
+                                time.sleep(delay)
+                                updated = capture_scan_screen(timeout=6)
+                                if address_button_tile(updated) is not None:
+                                    confirm_address_prompt(keeta_ui(compressed_only=True,dump_timeout=5),set(),capture=updated)
+                                    continue
+                                verified = native_product_details(keeta_ui(compressed_only=True,dump_timeout=6),offer)
+                                if not verified or verified["name"]!=details["name"]:
+                                    break
+                                details["photo"] = save_detail_photo(updated, verified=True)
                                 if details["photo"]:
                                     break
                 if details and (product_link_probe or sku_alert_scan or not details["share_link"]):
@@ -2611,7 +2634,11 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             best = None
             score = 0
             restored, aligned = False, None
-            for attempt in range(1,4):
+            prior_attempt, prior_item, _ = deferred_details.pop(offer,(0,None,None))
+            if prior_item:
+                best = prior_item
+                score = 1 + int(bool(best.get("photo"))) + 2*int(bool(best.get("share_link") and best.get("product_id")))
+            for attempt in range(prior_attempt+1,4):
                 try:
                     # Each tap rechecks the original card viewport and both native detail prices.
                     item, restored, aligned = inspect_visible_offer(capture, offer, bounds, category)
@@ -2632,8 +2659,12 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 if not direct_scan:
                     break
                 print("- Detail attempt",attempt,"of 3 incomplete",category,flush=True)
+                if not restored and attempt<3:
+                    deferred_details[offer]=(attempt,best,category)
+                    print("- Resume detail on category recovery", category, attempt,flush=True)
+                    break
                 if attempt<3:
-                    time.sleep(.6)
+                    time.sleep(1.2)
             return best, restored, aligned
 
         def collect_visible_alerts(capture, eligible, card_bounds, *, followup=None, rejections=None):
@@ -3977,7 +4008,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                             aligned_capture = refreshed
                                             break
                                         # Never send a grey placeholder. Still try opening the live detail.
-                                        verified_alert_photos[offer] = None
+                                        verified_alert_photos.setdefault(offer,None)
                                     else:
                                         save_alert_photos(capture, {offer}, native_boxes)
                                     if direct_scan and not new_direct_offer(offer):
@@ -4001,6 +4032,13 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                     detail_links += int(linked)
                                     if names_probe:
                                         print("- Complete alert",category,linked, bool(details and details.get("photo")),flush=True)
+                                    if names_probe and linked and details.get("photo") and re.search(r"[ء-ي]",details["name"]):
+                                        probe_complete.add(details["product_id"])
+                                        if len(probe_complete)>=3:
+                                            print("- Passed three distinct Arabic detail photos and SKU links without delivery.",flush=True)
+                                            raise SystemExit(0)
+                                    if offer in deferred_details:
+                                        break
                                     if direct_scan and (not linked or not details.get("photo")):
                                         if details:
                                             verified_alert_details[offer] = details if linked else dict(details,share_link=None,product_id=None)
@@ -4222,6 +4260,17 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     collect_queued_frame()
                 queue_metrics["final_drain_seconds"] = round(time.monotonic() - drain_started, 3)
             save_position(force=True)
+            if direct_scan and stop_reason=="no_screen_movement":
+                for pending_offer,(count_used,partial,group) in list(deferred_details.items()):
+                    if group!=category:
+                        continue
+                    del deferred_details[pending_offer]
+                    if partial:
+                        verified_alert_details[pending_offer]=partial
+                    if partial or verified_alert_photos.get(pending_offer):
+                        verified_alerts.add(pending_offer)
+                        print("- Recovered category fallback",category,count_used,flush=True)
+                publish_verified_alerts()
             if names_probe:
                 print("- Probe rejects",category,alert_rejections,flush=True)
                 print("- Title check finished",category, len(detail_attempted), "attempts",detail_links,"links",flush=True)
@@ -4572,7 +4621,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     all_names = coverage["planned_categories"]
                     if len(set(all_names)) != 79:
                         raise SystemExit(64)
-                    plan = ["Oral Care"] if names_probe else ["Skin & Face Care#head","Skin & Face Care#tail"] if demo else balanced_ribbon_parts(all_names,0)
+                    plan = ["Perfumes"] if names_probe else ["Skin & Face Care#head","Skin & Face Care#tail"] if demo else balanced_ribbon_parts(all_names,0)
                     def initialize(groups):
                         if groups:
                             return None
@@ -5698,6 +5747,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             work = {"item":list(offer), "visual":verified_alert_fingerprints.get(offer),
                     "colors":verified_alert_colors.get(offer)}
             from scripts.keemart_work import same_card
+            if offer in deferred_details:
+                return True
             if offer in queued_cards or any(same_card(prev, work) for prev in direct_seen):
                 return False
             if not names_probe and sent_before(work):
@@ -5794,11 +5845,25 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             demo = os.environ.get("KEEMART_QUEUE_MODE","direct") == "pilot"
             queue_api = CatalogWork(ScanCheckpoint(ribbon_part),ribbon_part)
             queued_cards = set()
+            deferred_details = {}
+            probe_complete = set()
             direct_seen = []
             consecutive_failures = 0
 
         if coverage_only:
             while time.monotonic() < deadline:
+                if direct_scan and not storefront_has_arabic_ui(storefront):
+                    for _ in range(2):
+                        time.sleep(1)
+                        storefront=keeta_ui(compressed_only=True,dump_timeout=6)
+                        if storefront_has_arabic_ui(storefront):
+                            break
+                    if not storefront_has_arabic_ui(storefront):
+                        storefront=prepare_pilot_language(storefront,sizes)
+                    if not storefront_has_arabic_ui(storefront):
+                        print("- Returning reader for Arabic startup before claiming a category.",flush=True)
+                        raise SystemExit(75)
+                    arabic_catalog=True
                 sequential_ribbon_trial(storefront)
                 groups,_ = queue_api.read("categories")
                 if groups and all(task["state"]=="done" for task in groups.values()):
