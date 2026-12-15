@@ -1,5 +1,5 @@
 name: Android emulator check
-run-name: ${{ github.event.head_commit.message == 'Check stored Keemart reader offline' && 'Test stored Keemart reader offline' || github.event.head_commit.message == 'Build and verify Keemart OCR cache' && 'Prepare and test cached Arabic OCR' || github.event.head_commit.message == 'Recover Keemart reader 12 for scan 49396914613' && 'Keemart · replacement reader 12 · scan 49396914613' || github.event.head_commit.message == 'Verify Keemart product titles without delivery' && 'Keemart Arabic and cross-language duplicate checks without delivery' || github.event.head_commit.message == 'Verify Keemart eligible product details' && 'Keemart native product details test' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery"]'), github.event.head_commit.message)) && 'Keemart · 79 categories · 16 readers · Arabic and duplicate checks' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
+run-name: ${{ github.event.head_commit.message == 'Check stored Keemart reader offline' && 'Test stored Keemart reader offline' || github.event.head_commit.message == 'Build and verify Keemart OCR cache' && 'Prepare and test cached Arabic OCR' || github.event.head_commit.message == 'Recover Keemart reader 12 for scan 49396914613' && 'Keemart · replacement reader 12 · scan 49396914613' || github.event.head_commit.message == 'Verify Keemart product titles without delivery' && 'Keemart · Oral Care · full category without delivery' || github.event.head_commit.message == 'Verify Keemart eligible product details' && 'Keemart native product details test' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery"]'), github.event.head_commit.message)) && 'Keemart · 79 categories · 16 readers · Arabic and duplicate checks' || github.event.head_commit.message == 'Verify complete Keemart cards on four emulators' && 'Keemart four-emulator photo test' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && 'Keemart full scan · 50%+ photo alerts' || 'Android emulator check' }}
 
 on:
   push:
@@ -378,7 +378,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Recover Keemart reader 12 for scan 49396914613' && '[12]' || github.event.head_commit.message == 'Verify Keemart product titles without delivery' && '[0,1,2]' || ((github.event.head_commit.message == 'Run Arabic Keemart scan after initial region setup' || github.event.head_commit.message == 'Recover Keemart reader 12 for scan 49396914613') || github.event.head_commit.message == 'Verify Keemart product titles without delivery') && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]' || github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || ((github.event.head_commit.message == 'Run Arabic Keemart scan after initial region setup' || github.event.head_commit.message == 'Recover Keemart reader 12 for scan 49396914613') || github.event.head_commit.message == 'Verify Keemart product titles without delivery')) && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
+        ribbon_part: ${{ fromJSON(github.event.head_commit.message == 'Recover Keemart reader 12 for scan 49396914613' && '[12]' || github.event.head_commit.message == 'Verify Keemart product titles without delivery' && '[0]' || ((github.event.head_commit.message == 'Run Arabic Keemart scan after initial region setup' || github.event.head_commit.message == 'Recover Keemart reader 12 for scan 49396914613') || github.event.head_commit.message == 'Verify Keemart product titles without delivery') && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]' || github.event.head_commit.message == 'Resume Keemart saved categories on worker four' && '[3]' || (github.event.head_commit.message == 'Resume remaining Keemart saved categories' || ((github.event.head_commit.message == 'Run Arabic Keemart scan after initial region setup' || github.event.head_commit.message == 'Recover Keemart reader 12 for scan 49396914613') || github.event.head_commit.message == 'Verify Keemart product titles without delivery')) && '[0]' || github.event.head_commit.message == 'Verify Keemart product share control' && '[0]' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' && '[0,1]' || github.event.head_commit.message == 'Benchmark Arabic Keemart Makeup baseline' && '[0]' || (github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery"]'), github.event.head_commit.message)) && '[0,1,2,3,4,5,6,7]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1,2,3]' || contains(fromJSON('["Run full Keemart scan with queued reading","Benchmark fast Keemart on Makeup and Cookies","Benchmark Arabic Keemart Makeup baseline","Validate Keemart speed on the same emulator","Run validated Keemart scan on eight emulators","Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery","Resume both Keemart scan parts from checkpoint","Continue both Keemart parts past blocked categories","Verify Keemart live card alerts","Verify matching Keemart reader on GitHub","Verify high-resolution Keemart photos","Verify Keemart eligible product details","Verify Keemart product share control","Verify complete Keemart cards on four emulators"]'), github.event.head_commit.message) && '[0,1]' || '[0]') }}
     steps:
       - name: Restore shared encrypted installer
         if: ${{ contains(fromJSON('["Resume Keemart saved categories on worker four","Resume remaining Keemart saved categories","Run Arabic Keemart scan after initial region setup","Recover Keemart reader 12 for scan 49396914613","Verify Keemart product titles without delivery"]'), github.event.head_commit.message) || github.event.head_commit.message == 'Run validated Keemart scan on eight emulators' || github.event.head_commit.message == 'Verify Keemart eligible product details' || github.event.head_commit.message == 'Validate Keemart speed on the same emulator' }}
@@ -520,6 +520,8 @@ jobs:
           const minimumDiscount = Number(process.env.KEEMART_MIN_DISCOUNT);
           const delivered = new Set();
           const attempted = new Set();
+          const pendingHistory = new Set();
+          let extraPasses = 0;
           let failed = 0;
           const deliveryTypes = { photo: 0, text: 0 };
 
@@ -543,7 +545,7 @@ jobs:
 
           async function claimAlert(key) {
             const path = ledgerPath(key);
-            for (let attempt = 1; attempt <= 4; attempt++) {
+            for (let attempt = 1; attempt <= 9; attempt++) {
               try {
                 const create = await fetch(path, {
                   method: "PUT", headers: ledgerHeaders, body: ledgerPayload("reserved"),
@@ -561,9 +563,9 @@ jobs:
                 if (existing.ok) return null;
                 if (existing.status !== 404) throw new Error("Ledger reconciliation HTTP " + existing.status);
               } catch (error) {
-                if (attempt === 4) throw error;
+                if (attempt === 9) throw error;
               }
-              await sleep(attempt * 320);
+              await sleep(Math.floor(350 + Math.random()*Math.min(7000, 550*2**attempt)));
             }
             throw new Error("Ledger reservation did not settle");
           }
@@ -915,6 +917,7 @@ jobs:
                   const priorKeys = [...new Set([cardKey, previousKey])].filter(prior => prior !== key);
                   const prior = await Promise.all(priorKeys.map(alertAlreadyRecorded));
                   reservation = prior.some(Boolean) ? null : await claimAlert(key);
+                  pendingHistory.delete(key);
                   if (reservation && profile) {
                     visualReserved = await updateVisualReservation(price, profile, true, product?.key);
                     if (!visualReserved) {
@@ -925,7 +928,7 @@ jobs:
                     }
                   }
                 } catch (error) {
-                  failed++;
+                  pendingHistory.add(key);
                   if (reservation && !visualReserved) {
                     await releaseRejectedDelivery(key, reservation).catch(() => {});
                   }
@@ -977,7 +980,10 @@ jobs:
                   }
                 }
               }
-              if (scanFinished) return;
+              if (scanFinished && (!pendingHistory.size || ++extraPasses >= 4)) {
+                failed += pendingHistory.size;
+                return;
+              }
               await sleep(750);
             }
           }
@@ -1595,7 +1601,7 @@ jobs:
           if [[ "$KEEMART_SKU_ALERTS" == true ]]; then retry_delay=120; fi
           if [[ "$KEEMART_SKIN_SPLIT" == true ]]; then retry_delay=$((35 + RANDOM % 21)); fi
           scan_budget_minutes=320
-          if [[ "$KEEMART_NAMES_PROBE" == true ]]; then scan_budget_minutes=22; fi
+          if [[ "$KEEMART_NAMES_PROBE" == true ]]; then scan_budget_minutes=52; fi
           scan_deadline=$((SECONDS + scan_budget_minutes * 60))
           while true; do
             remaining=$((scan_deadline - SECONDS))
