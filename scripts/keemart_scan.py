@@ -1292,7 +1292,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             if names_probe:
                 return
             pending = alert_report.with_suffix(".tmp")
-            rows = [{"name": (verified_alert_details.get(item,{}).get("name") or item[0]), "current": item[1], "original": item[2] or None,
+            rows = [{"name": (verified_alert_details.get(item,{}).get("name") or item[0]), "current": item[1], "original": verified_alert_details.get(item,{}).get("original") or item[2] or None,
                      "percent": item[3], "first_order": item[4], "photo": verified_alert_photos.get(item),
                      "visual": verified_alert_fingerprints.get(item), "visual_colors": verified_alert_colors.get(item),
                      "details": verified_alert_details.get(item), "link_required": sku_alert_scan and not skin_pilot}
@@ -2138,12 +2138,26 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             height = max((bottom for _,bottom,_ in footer),default=0)
             bottom_labels = [text for top,_,text in footer if height and top>=height*.84]
             anchored = any(re.search(r"السلة|add to cart|add to basket",line,re.I) for line in bottom_labels)
-            price_labels = bottom_labels if anchored and any(re.search(r"\d+\.\d{2}",line) for line in bottom_labels) else normalized
-            prices = {Decimal(match) for line in price_labels
-                      for match in re.findall(r"(?<![\d.])\d{1,4}\.\d{2}(?![\d.])", line)}
+            price_labels = bottom_labels if anchored else normalized
+            prices = set()
+            for line in price_labels:
+                line = re.sub(r"(?<=\d),(?=\d{1,2}(?!\d))",".",line)
+                prices.update(Decimal(v) for v in re.findall(r"(?<![\d.])\d{1,4}\.\d{1,2}(?![\d.%٪])",line))
+                whole = re.fullmatch(r"\s*(?:SAR|ريال|﷼|⃁)?\s*(\d{1,4})\s*(?:SAR|ريال|﷼|⃁)?\s*",line,re.I)
+                if whole and anchored:
+                    prices.add(Decimal(whole[1]))
             expected = arabic_tab_key(offer[0])
-            if not {Decimal(offer[1]),Decimal(offer[2])} <= prices:
+            current, original = map(Decimal,offer[1:3])
+            if current not in prices:
                 return None
+            if original not in prices:
+                # A strike-through may corrupt a single fractional digit on the grid.
+                alternatives = [v for v in prices if v>current and int(v)==int(original)
+                                and abs(v-original)<1 and abs(100-current*100/v-offer[3])<=1
+                                and sum(x!=y for x,y in zip(f"{original:.2f}",f"{v:.2f}"))==1]
+                if not anchored or len(alternatives)!=1 or len(prices)!=2:
+                    return None
+                original = alternatives[0]
             if not any(re.search(r"أضف إلى السلة|إضافة إلى السلة|أضف للسلة|اضف الى السلة|add to cart|add to basket",x,re.I) for x in labels):
                 return None
             titles = []
@@ -2157,12 +2171,12 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         continue
                     left,top,right,bottom = rect
                     if not (.38*height <= top < .81*height and bottom<=.865*height
-                            and .028*height <= bottom-top <= .21*height and right-left>=width*.34):
+                            and .019*height <= bottom-top <= .24*height and right-left>=width*.29):
                         continue
                     if (len(label)>240 or "…" in label or "..." in label or
                         re.search(r"https?://|٪|%|التوصيل|الدقائق|ضمان|الوقت المحدد|عروض مميزة|تقييم|التفاصيل|إرشادات التخزين|بلد المنشأ|قد يختلف شكل العبوة$|guarantee|delivery|on.time|super deals|details|origin|storage|\d+\.\d\d\s*(?:SAR|ريال)",label,re.I)):
                         continue
-                    if len(arabic_tab_key(label))>=3:
+                    if len(arabic_tab_key(label))>=3 and not re.search(r"أضف|السلة|عرض التفاصيل|add to (cart|basket)",label,re.I):
                         titles.append(((right-left)*(bottom-top),-top,label))
             for label in ([] if direct_scan else labels):
                 if len(label)>240 or "…" in label or "..." in label or re.search(r"https?://",label,re.I):
@@ -2199,7 +2213,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     if explicit:
                         product_id = "sku:" + explicit[1] if line.upper().startswith("SKU") else "product:" + explicit[1]
                         break
-            return {"name": title, "size": size, "product_id": product_id, "share_link": link}
+            return {"name": title, "size": size, "product_id": product_id, "share_link": link, "original": f"{original:.2f}"}
 
         def detail_share_icon(capture):
             with Image.open(io.BytesIO(capture)) as shot:
@@ -2301,6 +2315,18 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 position = detail_share_icon(capture_scan_screen(timeout=6))
                 if position:
                     opened = try_android_input("tap", *map(str, position))
+            if not opened and direct_scan and not reopened_chooser:
+                # A dark product photo can obscure the icon. Use the verified cart side.
+                for n in nodes:
+                    if not re.search(r"السلة|add to cart|add to basket",caption(n),re.I):
+                        continue
+                    rect = list(map(int,re.findall(r"\d+",n.get("bounds",""))))
+                    with Image.open(io.BytesIO(capture_scan_screen(timeout=6))) as frame:
+                        w,h = frame.size
+                    if len(rect)==4 and rect[1]>=h*.84 and rect[2]-rect[0]<w*.65:
+                        x = 112 if rect[0]+rect[2]<w else 208
+                        opened = try_android_input("tap",str(x*w//320),str(48*h//640))
+                        break
             if not opened:
                 return None, None, False, False
             if not chooser:
@@ -2320,7 +2346,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     returned = capture_scan_screen(timeout=6)
                     with Image.open(io.BytesIO(returned)) as shot:
                         dark_header = shot.convert("L").resize((32,64)).getpixel((16,4)) < 160
-                    if detail_copy_icon(returned) or dark_header:
+                    if detail_copy_icon(returned) or (dark_header and not copied and not detail_share_icon(returned)):
                         try_android_input("keyevent", "KEYCODE_BACK")
                         time.sleep(.7)
                     return copied, copied_id, True, True
@@ -2415,14 +2441,21 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             if names_probe and offer:
                 record_issue("title-card-"+str(offer[1])+"-"+str(bounds[0]), category, capture)
             current = capture_scan_screen(timeout=6)
+            if offer and address_button_tile(current) is not None:
+                _, tapped = confirm_address_prompt(keeta_ui(compressed_only=True,dump_timeout=5),set(),capture=current)
+                if tapped:
+                    current = capture_scan_screen(timeout=6)
             if not same_offer_viewport(anchor, grid_fingerprint(current)):
                 nearby = nearby_offer_viewport(anchor, current, category)
                 if not nearby:
-                    return None,False,None
+                    if not direct_scan or category_for_tab(selected_category_tab(current),tolerate_ocr=True)!=category:
+                        print("- Detail retry stopped outside original category",category,flush=True)
+                        return None,False,None
                 # Re-locate this card in the same emulator after a shifted return from details.
                 matches = {}
                 read_colored_card_offers(current,card_bounds=matches)
-                boxes = [box for item,box in matches.items() if item == offer]
+                boxes = [box for item,box in matches.items() if item == offer or (item[1:]==offer[1:] and same_packaging(
+                    verified_alert_colors.get(offer),verified_alert_colors.get(item)))]
                 if len(boxes)!=1:
                     return None,True,current
                 bounds = boxes[0]
@@ -2441,6 +2474,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         footer_text = " ".join(visible_labels(nodes)).translate(normalized_digits)
                         print("- Detail verification failed: cart",bool(re.search(r"السلة|add to cart|add to basket",footer_text,re.I)),
                               "current",offer[1] in footer_text,"old",offer[2] in footer_text,flush=True)
+                    if not details and detail_attempt==3 and direct_scan:
+                        record_issue("detail-rejected-"+str(offer[1]), category, capture_scan_screen(timeout=6))
                     if names_probe and (details or detail_attempt == 3):
                         print("- Title check detail:", details and details["name"], "labels:", len(visible_labels(nodes)), flush=True)
                         record_issue("title-detail-"+str(offer[1])+"-"+str(bounds[0]), category, capture_scan_screen(timeout=6))
@@ -2467,7 +2502,9 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         link, product_id, opened, copied = None,None,False,False
                     if direct_scan:
                         initial = details.get("product_id") or ""
-                        if not link and not details.get("share_link"):
+                        if not product_id:
+                            print("- Share incomplete",category,"opened",opened,"copy pressed",copied,flush=True)
+                        if not product_id and not details.get("product_id"):
                             try:
                                 latest = capture_scan_screen(timeout=6)
                                 chooser = latest if detail_copy_icon(latest) else None
@@ -2493,11 +2530,17 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                             details["second_product_id"] = second_id
                             details["same_link_twice"] = bool(repeated and repeated == link)
                             details["same_product_id_twice"] = bool(product_id and second_id == product_id)
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                print("- Detail processing interrupted", category, type(error).__name__,flush=True)
             finally:
                 restored = False
                 aligned_capture = None
                 for remaining in range(4):
                     fresh = capture_scan_screen(timeout=6)
+                    if offer and address_button_tile(fresh) is not None:
+                        _, tapped = confirm_address_prompt(keeta_ui(compressed_only=True,dump_timeout=5),set(),capture=fresh)
+                        if tapped:
+                            continue
                     if same_offer_viewport(anchor, grid_fingerprint(fresh)):
                         restored = True
                         break
@@ -2512,7 +2555,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         time.sleep(.85)
                         continue
                     visible = keeta_ui(compressed_only=True, dump_timeout=5)
-                    inside_product = bool(native_product_details(visible, offer))
+                    inside_product = bool(native_product_details(visible, offer)) or any(re.search(r"أضف إلى السلة|إضافة إلى السلة|add to cart|add to basket",x,re.I) for x in visible_labels(visible))
                     sharing = any(re.search(r"share with friends|شارك مع الأصدقاء|نسخ الرابط|copy link", label, re.I)
                                   for label in visible_labels(visible))
                     if (inside_product or sharing) and try_android_input("keyevent", "KEYCODE_BACK"):
@@ -3606,7 +3649,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
 
             if optimize_grid:
                 from itertools import count
-                pages = range(35) if names_probe else count()
+                pages = count()
             else:
                 pages = range(4 if speed_check else 70 if full_scan else 28)
             from collections import deque
@@ -3873,9 +3916,6 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                         print(f"- Keemart detail trial could not verify the required product data after {elapsed:.1f}s.", flush=True)
                                     if not restored or aligned_capture is not None:
                                         break
-                                if names_probe and len(detail_attempted)>=2:
-                                    stop_reason = "title_probe_complete"
-                                    break
                                 if detail_pilot and (completed_detail_checks >= 3 or len(detail_attempted) >= 6):
                                         stop_reason = "detail_pilot_complete"
                                         break
@@ -4062,7 +4102,6 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
             if names_probe:
                 print("- Probe rejects",category,alert_rejections,flush=True)
                 print("- Title check finished",category, len(detail_attempted), "attempts",detail_links,"links",flush=True)
-                raise SystemExit(0)
             if skin_pilot:
                 print("- Skin lane result: " + json.dumps({
                     "role": "coverage" if coverage_only else "links", "worker": ribbon_part,
@@ -4167,7 +4206,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                 "Healthy Drinks": 765,
                 "Canned Food": 759,
                 "Deodorants": 737,
-                "Oral Care": 734,
+                "Oral Care": 3050,
                 "Juices": 718,
                 "Soft Drinks": 704,
                 "Milk": 696,
@@ -4410,7 +4449,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                     all_names = coverage["planned_categories"]
                     if len(set(all_names)) != 79:
                         raise SystemExit(64)
-                    plan = ["Skin & Face Care","Body & Shower","Perfumes"] if names_probe else ["Skin & Face Care#head","Skin & Face Care#tail"] if demo else balanced_ribbon_parts(all_names,0)
+                    plan = ["Oral Care"] if names_probe else ["Skin & Face Care#head","Skin & Face Care#tail"] if demo else balanced_ribbon_parts(all_names,0)
                     def initialize(groups):
                         if groups:
                             return None
@@ -4938,6 +4977,8 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         record_issue("ribbon-tab-not-verified", name, failure_frame)
                         if full_queue_scan:
                             print(f"- Deferring tab {name} after two verification attempts.", flush=True)
+                        if direct_scan:
+                            return None, "required_next_tab_not_verified"
                         save_progress()
                         if failure_frame and has_keemart_header(failure_frame):
                             return None, "ribbon_returned_to_storefront"
@@ -5114,7 +5155,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                 print("- Released stalled ribbon task for another reader.",flush=True)
                                 record_issue("stalled-ribbon",checkpoint.current_job[0])
                                 raise SystemExit(75)
-                    retry_missing = bool(full_queue_scan and state == "ribbon_scroll_stopped"
+                    retry_missing = bool(full_queue_scan and (not direct_scan or not screen_recoveries) and state == "ribbon_scroll_stopped"
                                          and len(passed) < len(coverage["planned_categories"])
                                          and not retried_missing_tabs)
                     recoverable = {"ribbon_unavailable", "ribbon_labels_unreadable", "ribbon_address_blocked"}
@@ -5122,7 +5163,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                         recoverable.update(("ribbon_returned_to_storefront", "required_next_tab_not_verified",
                                             "ribbon_next_tab_not_found", "ribbon_swipe_failed",
                                             "ribbon_device_unavailable", "ribbon_stopped_without_other_tabs"))
-                    recover_screen = screen_recoveries < (12 if full_queue_scan else 1) and state in recoverable
+                    recover_screen = screen_recoveries < (1 if direct_scan else 12 if full_queue_scan else 1) and state in recoverable
                     if not category and time.monotonic() < trial_stop and (recover_screen or retry_missing):
                         screen_recoveries += int(recover_screen)
                         retried_missing_tabs |= retry_missing
@@ -5172,7 +5213,7 @@ elif mode in {"catalog-benchmark", "catalog-alerts"}:
                                     break
                                 time.sleep(2)
                         if reopened:
-                            if retry_missing or not full_queue_scan:
+                            if retry_missing or direct_scan or not full_queue_scan:
                                 attempted[:] = passed
                             category, state = entry_category, "ribbon_recovered"
                         else:
