@@ -460,3 +460,18 @@ test('watchdog only resumes a stopped continuous chain', async () => {
   await check({ ...chain, conclusion: 'failure' });
   assert.equal(calls, 1);
 });
+
+test('backup respects manual mode, cancellation, active scans and dispatch propagation', async () => {
+  const calls = [];
+  const check = (...runs) => dispatchNext({ watchdog: true, current: '99',
+    list: () => runs, dispatch: id => calls.push(id) });
+  const old = { ...chain, conclusion: 'success', updated_at: '2025-01-01T00:00:00Z' };
+  await check({ ...old, id: 2, display_title: 'HMarket single scan' }, old);
+  await check({ ...old, id: 2, conclusion: 'cancelled' }, old);
+  await check({ ...old, id: 2, status: 'queued' }, old);
+  await check({ ...old, updated_at: new Date().toISOString() });
+  assert.deepEqual(calls, []);
+  await check(old);
+  await check({ ...old, id: 3, conclusion: 'timed_out' });
+  assert.deepEqual(calls, ['1', '3']);
+});

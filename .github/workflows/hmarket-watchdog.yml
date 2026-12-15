@@ -1,5 +1,9 @@
 name: HungerStation continuity check
 on:
+  workflow_run:
+    workflows: ["Amazon.sa fast scanners (test)"]
+    types: [completed]
+    branches: [main]
   schedule:
     - cron: '13,43 * * * *'
 
@@ -13,12 +17,19 @@ concurrency:
 
 jobs:
   watchdog:
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event.workflow_run.event == 'workflow_dispatch' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: main
           persist-credentials: false
+          sparse-checkout: hmarket-dispatch.mjs
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
