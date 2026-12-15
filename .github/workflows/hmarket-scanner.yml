@@ -1,9 +1,13 @@
 name: HungerStation Market offers
 
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.send_alerts && (inputs.continuous && 'HMarket continuous' || 'HMarket single scan') || 'HMarket verification' }}
+
 on:
   pull_request:
     paths:
       - hmarket-scanner.mjs
+      - hmarket-dispatch.mjs
+      - .github/workflows/hmarket-watchdog.yml
       - tests/hmarket-scanner.test.mjs
       - tests/fixtures/hmarket-rate-limit.mjs
       - scripts/setup-hmarket-state.sh
@@ -18,13 +22,9 @@ on:
         description: "Start the next scan after a random rest"
         type: boolean
         default: true
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/hmarket-scanner.yml
 
 concurrency:
-  group: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.send_alerts)) && 'hmarket-live-chain' || format('hmarket-verify-{0}', github.run_id) }}
+  group: ${{ (github.event_name == 'workflow_dispatch' && inputs.send_alerts) && 'hmarket-live-chain' || format('hmarket-verify-{0}', github.run_id) }}
   cancel-in-progress: false
 
 permissions:
@@ -44,7 +44,7 @@ jobs:
           node-version: 22
       - run: node --test tests/hmarket-scanner.test.mjs
       - run: bash -n scripts/setup-hmarket-state.sh
-      - name: Verify both public catalogs from GitHub Actions
+      - name: Verify all public catalogs from GitHub Actions
         if: github.event_name == 'pull_request'
         env:
           HMARKET_SAMPLE_SECTIONS: "4"
@@ -56,11 +56,11 @@ jobs:
   scan:
     if: >-
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && inputs.send_alerts))
+      github.event_name == 'workflow_dispatch' && inputs.send_alerts
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
+      reason: ${{ steps.catalog.outputs.reason }}
       configured: ${{ steps.telegram.outputs.configured }}
     concurrency:
       group: hmarket-live-state
@@ -92,7 +92,8 @@ jobs:
       - name: Restore the last recorded prices
         if: steps.telegram.outputs.configured == 'true'
         run: bash scripts/setup-hmarket-state.sh
-      - name: Scan both stores, send photo alerts, and process product buttons in parallel
+      - id: catalog
+        name: Scan all stores, send photo alerts, and process product buttons in parallel
         if: steps.telegram.outputs.configured == 'true'
         env:
           HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN || (secrets.HUNGERSTATION_TELEGRAM_CHAT_ID == '' && secrets.HMARKET_TELEGRAM_BOT_TOKEN) || '' }}
@@ -104,9 +105,9 @@ jobs:
     needs: scan
     if: >-
       ${{ always() && !cancelled() && needs.scan.outputs.configured == 'true' &&
-      (github.event_name == 'push' || inputs.continuous) }}
+      inputs.continuous }}
     runs-on: ubuntu-latest
-    timeout-minutes: 14
+    timeout-minutes: 18
     concurrency:
       group: hmarket-live-state
       cancel-in-progress: false
@@ -127,6 +128,15 @@ jobs:
           node-version: 22
       - name: Restore Telegram button state
         run: bash scripts/setup-hmarket-state.sh
+      - name: Record consecutive scan failures and notify on incident or recovery
+        continue-on-error: true
+        env:
+          HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN || (secrets.HUNGERSTATION_TELEGRAM_CHAT_ID == '' && secrets.HMARKET_TELEGRAM_BOT_TOKEN) || '' }}
+          HMARKET_TELEGRAM_CHAT_ID: ${{ secrets.HUNGERSTATION_TELEGRAM_CHAT_ID || (secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN == '' && secrets.HMARKET_TELEGRAM_CHAT_ID) || '' }}
+          HMARKET_TELEGRAM_TOPIC_ID: "43025"
+          SCAN_RESULT: ${{ needs.scan.result }}
+          SCAN_REASON: ${{ needs.scan.outputs.reason }}
+        run: timeout 175s node hmarket-scanner.mjs --health
       - name: Listen for Telegram buttons during the rest
         env:
           HMARKET_TELEGRAM_BOT_TOKEN: ${{ secrets.HUNGERSTATION_TELEGRAM_BOT_TOKEN || (secrets.HUNGERSTATION_TELEGRAM_CHAT_ID == '' && secrets.HMARKET_TELEGRAM_BOT_TOKEN) || '' }}
@@ -152,4 +162,4 @@ jobs:
         run: |
           remaining=$((REST_DEADLINE - $(date +%s)))
           if [ "$remaining" -gt 0 ]; then sleep "$remaining"; fi
-          gh workflow run hmarket-scanner.yml --repo "$GITHUB_REPOSITORY" --ref main -f send_alerts=true -f continuous=true
+          node hmarket-dispatch.mjs

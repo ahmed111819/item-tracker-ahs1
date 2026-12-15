@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
@@ -109,56 +109,78 @@ export function productFrom(item) {
   };
 }
 
-export async function scanCatalog(catalog, { request = get, pace = 275, limit, onProgress, onSection } = {}) {
+async function readSection(catalog, id, products, request, pace) {
+  const seen = new Set();
+  const changed = new Map();
+  let total;
+  for (let page = 1; ; page++) {
+    if (page > 100) throw new Error(`Too many pages in section ${id}`);
+    const query = new URLSearchParams({
+      vendorId: catalog.vendor, isDarkstore: catalog.darkstore, locale: 'ar-SA',
+      page: String(page), perPage: '100', categoryId: id,
+    });
+    const response = await request(`${origin}/cw-api/category-products?${query}`);
+    const { items, meta } = await response.json();
+    if (!Array.isArray(items) || !Number.isSafeInteger(meta?.totalCount) ||
+        typeof meta.isLastPage !== 'boolean' || (total !== undefined && total !== meta.totalCount)) {
+      throw new Error(`Invalid product listing in section ${id}, page ${page}`);
+    }
+    total = meta.totalCount;
+    const before = seen.size;
+    for (const item of items) {
+      if (typeof item.sku !== 'string' || !safeSku.test(item.sku)) {
+        throw new Error(`Missing SKU in section ${id}, page ${page}`);
+      }
+      seen.add(item.sku);
+      const product = productFrom(item);
+      if (!product) continue;
+      const previous = changed.get(item.sku) ?? products.get(product.sku);
+      if (!previous || product.price < previous.price) {
+        changed.set(product.sku, product);
+      } else if (product.price === previous.price) {
+        const quantityOffers = distinctQuantityOffers([...previous.quantityOffers, ...product.quantityOffers]);
+        const image = previous.image ?? product.image;
+        if (image !== previous.image || JSON.stringify(quantityOffers) !== JSON.stringify(previous.quantityOffers)) {
+          const merged = { ...previous, image, quantityOffers };
+          changed.set(product.sku, merged);
+        }
+      }
+    }
+    await sleep(pace);
+    if (meta.isLastPage) {
+      if (seen.size !== total) throw new Error(`Incomplete listing in section ${id}: ${seen.size}/${total}`);
+      break;
+    }
+    if (seen.size <= before || seen.size >= total) throw new Error(`Pagination stalled in section ${id}`);
+  }
+  return changed;
+}
+
+export async function scanCatalog(catalog, { request = get, pace = 275, limit, onProgress, onSection, onIncomplete } = {}) {
   const products = new Map();
   const sections = limit ? catalog.sections.slice(0, limit) : catalog.sections;
   for (const [index, id] of sections.entries()) {
-    const seen = new Set();
-    const changed = new Map();
-    let total;
-    for (let page = 1; ; page++) {
-      if (page > 100) throw new Error(`Too many pages in section ${id}`);
-      const query = new URLSearchParams({
-        vendorId: catalog.vendor, isDarkstore: catalog.darkstore, locale: 'ar-SA',
-        page: String(page), perPage: '100', categoryId: id,
-      });
-      const response = await request(`${origin}/cw-api/category-products?${query}`);
-      const { items, meta } = await response.json();
-      if (!Array.isArray(items) || !Number.isSafeInteger(meta?.totalCount) ||
-          typeof meta.isLastPage !== 'boolean' || (total !== undefined && total !== meta.totalCount)) {
-        throw new Error(`Invalid product listing in section ${id}, page ${page}`);
-      }
-      total = meta.totalCount;
-      const before = seen.size;
-      for (const item of items) {
-        if (typeof item.sku !== 'string' || !safeSku.test(item.sku)) {
-          throw new Error(`Missing SKU in section ${id}, page ${page}`);
-        }
-        seen.add(item.sku);
-        const product = productFrom(item);
-        if (!product) continue;
-        const previous = products.get(product.sku);
-        if (!previous || product.price < previous.price) {
-          products.set(product.sku, product);
-          changed.set(product.sku, product);
-        } else if (product.price === previous.price) {
-          const quantityOffers = distinctQuantityOffers([...previous.quantityOffers, ...product.quantityOffers]);
-          const image = previous.image ?? product.image;
-          if (image !== previous.image || JSON.stringify(quantityOffers) !== JSON.stringify(previous.quantityOffers)) {
-            const merged = { ...previous, image, quantityOffers };
-            products.set(product.sku, merged);
-            changed.set(product.sku, merged);
-          }
-        }
-      }
-      await sleep(pace);
-      if (meta.isLastPage) {
-        if (seen.size !== total) throw new Error(`Incomplete listing in section ${id}: ${seen.size}/${total}`);
+    let changed;
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      try {
+        changed = await readSection(catalog, id, products, request, pace);
         break;
+      } catch (error) {
+        if (!/^(Incomplete listing|Invalid product listing|Pagination stalled|terminated)/.test(error.message) &&
+            !(error instanceof SyntaxError)) throw error;
+        if (attempt === 4) {
+          if (!onIncomplete) throw error;
+          onIncomplete(id, error);
+          break;
+        }
+        console.warn(`Section ${id} attempt ${attempt}/4: ${error.message}`);
+        await sleep(pace ? attempt * 1000 : 0);
       }
-      if (seen.size <= before || seen.size >= total) throw new Error(`Pagination stalled in section ${id}`);
     }
-    await onSection?.(changed);
+    if (changed) {
+      for (const [sku, product] of changed) products.set(sku, product);
+      await onSection?.(changed);
+    }
     await onProgress?.(index + 1, sections.length, products.size);
   }
   if (!products.size) throw new Error('The scan did not return any priced products');
@@ -386,13 +408,14 @@ class TelegramDeliveryUnconfirmed extends Error {
 
 class TelegramPhotoRejected extends Error {}
 
-async function retryTelegram(request, signal) {
+async function retryTelegram(request, signal, onLimit) {
   let waitBudget = 61000;
   for (let attempt = 0; ; attempt++) {
     try {
       return await request();
     } catch (error) {
       const rateLimited = error instanceof TelegramRateLimit;
+      if (rateLimited) onLimit?.(error.retryAt);
       const connectionFailed = error instanceof TelegramDeliveryUnconfirmed && error.safeToRetry;
       const photoRejected = error instanceof TelegramPhotoRejected;
       if ((!rateLimited && !connectionFailed && !photoRejected) || attempt + 1 >= maxTelegramAttempts) throw error;
@@ -451,10 +474,10 @@ function editProductKeyboard(env, messageId, markup, signal) {
   }, env, signal);
 }
 
-async function pollProductButtons(currentState, path, env, signal) {
+async function pollProductButtons(currentState, path, env, signal, rememberLimit) {
   const updates = await retryTelegram(() => telegramApi('getUpdates', {
     offset: currentState().telegramOffset, timeout: 5, allowed_updates: ['callback_query'],
-  }, env, signal), signal);
+  }, env, signal), signal, rememberLimit);
   if (!Array.isArray(updates)) throw new Error('Invalid Telegram update response');
   for (const update of updates) {
     if (signal.aborted) return;
@@ -466,12 +489,12 @@ async function pollProductButtons(currentState, path, env, signal) {
       try {
         await retryTelegram(() => telegramApi('answerCallbackQuery', {
           callback_query_id: callback.id, text: change.note,
-        }, env, signal), signal);
+        }, env, signal), signal, rememberLimit);
       } catch (error) {
         if (error instanceof TelegramRateLimit || signal.aborted) throw error;
         console.warn(error.message);
       }
-      await retryTelegram(() => editProductKeyboard(env, change.messageId, change.markup, signal), signal);
+      await retryTelegram(() => editProductKeyboard(env, change.messageId, change.markup, signal), signal, rememberLimit);
     }
     const state = currentState();
     const previous = state.telegramOffset;
@@ -486,6 +509,15 @@ async function pollProductButtons(currentState, path, env, signal) {
 }
 
 async function runButtonWorker(currentState, path, env, signal) {
+  function rememberLimit(retryAt) {
+    const state = currentState();
+    state.telegramButtonRetryAt = retryAt;
+    try {
+      checkpoint(path, state);
+    } catch (error) {
+      console.warn(`Telegram button worker: ${error.message}`);
+    }
+  }
   while (!signal.aborted) {
     try {
       const cooldown = Math.max(0, (currentState().telegramButtonRetryAt ?? 0) - Date.now());
@@ -493,12 +525,12 @@ async function runButtonWorker(currentState, path, env, signal) {
         await sleep(Math.min(cooldown, 60000), undefined, { signal });
         continue;
       }
-      await pollProductButtons(currentState, path, env, signal);
+      await pollProductButtons(currentState, path, env, signal, rememberLimit);
       const edit = currentState().telegramKeyboardEdits?.[0];
       if (edit && !signal.aborted) {
         const store = stores.find(item => item.key === edit.store);
         const markup = productKeyboard(edit.sku, edit.price, 'open', store, edit.name);
-        await retryTelegram(() => editProductKeyboard(env, edit.messageId, markup, signal), signal);
+        await retryTelegram(() => editProductKeyboard(env, edit.messageId, markup, signal), signal, rememberLimit);
         const state = currentState();
         state.telegramKeyboardEdits.shift();
         try {
@@ -512,15 +544,7 @@ async function runButtonWorker(currentState, path, env, signal) {
     } catch (error) {
       if (signal.aborted) return;
       console.warn(`Telegram button worker: ${error.message}`);
-      if (error instanceof TelegramRateLimit) {
-        const state = currentState();
-        state.telegramButtonRetryAt = error.retryAt;
-        try {
-          checkpoint(path, state);
-        } catch (saveError) {
-          console.warn(`Telegram button worker: ${saveError.message}`);
-        }
-      }
+      if (error instanceof TelegramRateLimit) continue;
       await sleep(5000, undefined, { signal }).catch(() => {});
     }
   }
@@ -603,10 +627,29 @@ function checkpoint(path, state) {
   }
 }
 
+export async function recordHealth(state, run, result, reason, save, notify) {
+  if (!['success', 'failure'].includes(result) || !run) return;
+  const last = state.scanHealth ?? { count: 0, notified: false };
+  if (last.run === run || (result === 'success' && !last.count && !last.notified)) return;
+  const count = result === 'failure' ? last.count + 1 : 0;
+  const health = state.scanHealth = { run, count, notified: last.notified };
+  save();
+  if (count >= 3 && !health.notified) {
+    await notify(`⚠️ تعذّر إكمال فحص هنقرستيشن ${count} جولات متتالية.\nآخر سبب: ${reason || 'تعذّر إكمال مهمة الفحص'}`);
+    health.notified = true;
+    save();
+  } else if (!count && health.notified) {
+    await notify('✅ عاد فحص هنقرستيشن للعمل واكتملت الجولة بنجاح.');
+    health.notified = false;
+    save();
+  }
+}
+
 async function main() {
   const env = process.env;
   const buttonsOnly = process.argv.includes('--buttons-only');
-  const live = buttonsOnly || process.argv.includes('--send');
+  const healthOnly = process.argv.includes('--health');
+  const live = healthOnly || buttonsOnly || process.argv.includes('--send');
   const path = env.HMARKET_STATE_PATH || 'hmarket-state.json';
   const limit = Number(env.HMARKET_SAMPLE_SECTIONS || 0);
   if (!Number.isSafeInteger(limit) || limit < 0 || (live && limit)) throw new Error('Invalid sample setting');
@@ -614,6 +657,15 @@ async function main() {
     throw new Error('Configure HMARKET Telegram secrets before enabling delivery');
   }
   const session = { state: loadState(path) };
+  if (healthOnly) {
+    return recordHealth(session.state, env.GITHUB_RUN_ID, env.SCAN_RESULT, env.SCAN_REASON,
+      () => checkpoint(path, session.state),
+      text => retryTelegram(() => telegramApi('sendMessage', {
+        chat_id: env.HMARKET_TELEGRAM_CHAT_ID, message_thread_id: Number(env.HMARKET_TELEGRAM_TOPIC_ID),
+        text: `${text}\n${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`,
+        link_preview_options: { is_disabled: true },
+      }, env)));
+  }
   const controller = new AbortController();
   if (live && !buttonsOnly) console.log('Telegram button worker started alongside scanning and delivery');
   const worker = live ? runButtonWorker(() => session.state, path, env, controller.signal) : null;
@@ -633,6 +685,11 @@ async function main() {
 }
 
 async function runScans(session, path, env, live, limit) {
+  const failures = new Set();
+  function failure(reason) {
+    failures.add(reason);
+    process.exitCode = 1;
+  }
   const queue = new Map();
   const sentCounts = new Map();
   if (live && !session.state.bulkAlertVendors) {
@@ -644,7 +701,7 @@ async function runScans(session, path, env, live, limit) {
   let scanning = true;
   const delivery = live ? runPhotoQueue(queue, sentCounts, () => scanning, session, path, env).catch(error => {
     console.error(`Telegram delivery paused: ${error.message}`);
-    process.exitCode = 1;
+    failure('تعذّر إرسال تنبيهات تلقرام');
   }) : null;
   for (const store of stores) {
     try {
@@ -665,8 +722,14 @@ async function runScans(session, path, env, live, limit) {
       const sent = new Map();
       const totalSections = limit ? Math.min(limit, catalog.sections.length) : catalog.sections.length;
       console.log(`Scanning ${totalSections} sections for ${store.name} / ${catalog.city} / ${catalog.district}`);
+      let incomplete = 0;
       const products = await scanCatalog(catalog, {
         limit,
+        onIncomplete(id, error) {
+          incomplete++;
+          console.error(`${store.name}: skipped section ${id} after 4 attempts: ${error.message}`);
+          failure(`${store.name} — قسم ناقص بعد 4 محاولات (${id})`);
+        },
         onSection: live ? changed => {
           session.state = reconcile(session.state, catalog, changed, {
             baseline, keepUnseen: true, sent, now: scanStartedAt,
@@ -697,11 +760,12 @@ async function runScans(session, path, env, live, limit) {
           }
         },
       });
-      if (!live) session.state = reconcile(session.state, catalog, products, { now: scanStartedAt });
+      if (!live) session.state = reconcile(session.state, catalog, products, { now: scanStartedAt, keepUnseen: !!incomplete });
+      if (incomplete) console.warn(`${store.name}: retained unseen prices and pending alerts for ${incomplete} skipped sections`);
       const pending = session.state.vendors[catalog.vendor].pending;
       if (live) {
         for (const sku of Object.keys(pending)) {
-          if (!products.has(sku)) delete pending[sku];
+          if (!incomplete && !products.has(sku)) delete pending[sku];
         }
         if (store.key === 'othaim' && !session.state.othaimRun239Recovered && existsSync(othaimRecoveryFile)) {
           const recovery = JSON.parse(readFileSync(othaimRecoveryFile, 'utf8'));
@@ -722,11 +786,16 @@ async function runScans(session, path, env, live, limit) {
       }
     } catch (error) {
       console.error(`${store.name}: ${error.message}`);
-      process.exitCode = 1;
+      const detail = error.message.match(/^(Catalog HTTP \d+|Catalog request failed|Could not persist scanner state)/)?.[0];
+      failure(`${store.name} — ${detail || 'تعذّر إكمال الفحص'}`);
     }
   }
   scanning = false;
   await delivery;
+  if (live && failures.size && env.GITHUB_OUTPUT) {
+    const reason = [...failures].slice(0, 3).join('، ').replace(/[\r\n]/g, ' ').slice(0, 350);
+    appendFileSync(env.GITHUB_OUTPUT, `reason=${reason}\n`);
+  }
   if (!live) return;
   for (const vendor of Object.keys(session.state.bulkAlertVendors)) {
     if (!Object.keys(session.state.vendors[vendor]?.pending ?? {}).length) delete session.state.bulkAlertVendors[vendor];
