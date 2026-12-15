@@ -676,7 +676,17 @@ jobs:
               outer+=diff;
               if (x>=3 && x<9) inner+=diff;
             }
-            return outer<=240*3.6 && inner<=180*2.5;
+            if (outer<=240*3.6 && inner<=180*2.5) return true;
+            if (inner>180*7) return false;
+            let sa=0,sb=0,aa=0,bb=0,ab=0;
+            const colors=[0,0,0];
+            for(let y=1;y<11;y++) for(let x=3;x<9;x++) for(let c=0;c<3;c++){
+              const i=3*(12*y+x)+c, u=a[i], v=b[i];
+              sa+=u; sb+=v; aa+=u*u; bb+=v*v; ab+=u*v; colors[c]+=u-v;
+            }
+            if(colors.some(diff=>Math.abs(diff)>60*6.5)) return false;
+            const va=aa-sa*sa/180, vb=bb-sb*sb/180;
+            return Math.min(va,vb)>=180*15*15 && ab-sa*sb/180>=.965*Math.sqrt(va*vb);
           }
 
           function matchingVisual(first, second) {
@@ -1492,9 +1502,6 @@ jobs:
             exit 1
           fi
           adb emu geo fix 46.6753758 24.7118668
-          if [[ "$KEEMART_SKIN_SPLIT" == true ]]; then
-            adb shell cmd locale set-app-locales "$app" --user 0 --locales ar-SA || true
-          fi
           launch_keeta() {
             for attempt in 1 2 3 4; do
               if (( attempt > 1 )); then
@@ -1619,7 +1626,7 @@ jobs:
           if [[ "$KEEMART_SKU_ALERTS" == true ]]; then retry_delay=120; fi
           if [[ "$KEEMART_SKIN_SPLIT" == true ]]; then retry_delay=$((35 + RANDOM % 21)); fi
           scan_budget_minutes=320
-          if [[ "$KEEMART_NAMES_PROBE" == true ]]; then scan_budget_minutes=32; fi
+          if [[ "$KEEMART_NAMES_PROBE" == true ]]; then scan_budget_minutes=21; fi
           scan_deadline=$((SECONDS + scan_budget_minutes * 60))
           while true; do
             remaining=$((scan_deadline - SECONDS))
