@@ -139,6 +139,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Check Amazon continuity during the rest
+        if: github.ref == 'refs/heads/main' && inputs.continuous
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: timeout 40s node hmarket-dispatch.mjs --watchdog --amazon
       - name: Restore Telegram button state
         run: bash scripts/setup-hmarket-state.sh
       - name: Record consecutive scan failures and notify on incident or recovery
