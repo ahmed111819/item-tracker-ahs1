@@ -31,6 +31,7 @@ OFFER_END = (
     r'add\s+to\s+cart\b|only\s+\d+\s+left\b|tomorrow\b|'
     r'(?:ال)?توصيل\s+مجاني|شحن\s+مجاني|إضافة\s+إلى\s+عربة|غدا\b))'
 )
+TERMINAL_NUMBER_DOT = re.compile(r'(?<=\d)\.' + OFFER_END, re.I)
 PRIME_PRICE = (
     r'^(?:join\s+(?:amazon\s+)?prime\s+to\s+buy\s+this\s+(?:item|product)\s+(?:at|for)'
     r'|انضم\s+(?:إلى|الى)\s+(?:أمازون\s+|امازون\s+)?برايم\s+لشراء\s+هذا\s+المنتج\s+ب(?:سعر)?)\s*'
@@ -131,6 +132,9 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
             offers.append(candidate)
 
     for text in clauses:
+        # Amazon ends quantity badges with a full stop, sometimes glued to
+        # "FREE delivery". Only strip it at a verified end, never in 2.50.
+        text = TERMINAL_NUMBER_DOT.sub('', text)
         text = re.sub(rf'({BUY})\s*(?:قطعتين|منتجين|اثنين|اثنتين)\b', r'\1 2 قطع', text, flags=re.I)
         text = re.sub(rf'({BUY})\s*(?:خمسة|خمس)\b', r'\1 5', text, flags=re.I)
         badge = SAVINGS_BADGE.fullmatch(text)

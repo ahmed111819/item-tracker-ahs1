@@ -14,6 +14,33 @@ def read(text, price=20):
 
 
 class OfferRulesTests(unittest.TestCase):
+    def test_full_stop_in_real_beauty_card(self):
+        text = (
+            "4.24.2 out of 5 stars (620) 1K+ bought in past monthPrice, product page "
+            "SAR 157.70SAR157.70 List: SAR 180.00List: SAR 180.00SAR180.00 "
+            "Get 3 for the price of 2. FREE delivery Fri, 18 Dec Add to cart"
+        )
+        deals = classify_deals(current_price=157.70, reference_price=180, card_text=text)
+        offer = select_qualifying_offer(deals, 30, 30)
+        self.assertEqual(offer["type"], "quantity_price_offer")
+        self.assertEqual(offer["quantity"], 3)
+        self.assertEqual(offer["regular_total"], 473.10)
+        self.assertEqual(offer["pay_price"], 315.40)
+        self.assertEqual(offer["saving"], 157.70)
+        self.assertEqual(offer["discount_percent"], 33.33)
+        self.assertEqual(len(deals["offers"]), 1)
+
+    def test_bundle_punctuation_variants(self):
+        for text in ("Get 3 for the price of 2.FREE delivery", "Get 3 for 2.",
+                     "احصل على ٣ بسعر ٢. توصيل مجاني", "Buy 3 for the price of 2."):
+            with self.subTest(text=text):
+                self.assertEqual(read(text)["promotion"]["pay_price"], 40)
+        for text in ("Get 3 for the price of 2.50", "Get 3 for 2.99FREE delivery",
+                     "Get 3 for the price of 2. Prime members only",
+                     "Get 3 for the price of 2.50 SAR", "3 for 2.5% off"):
+            with self.subTest(text=text):
+                self.assertIsNone(select_qualifying_offer(read(text), 30, 30))
+
     def test_short_bundle_next_to_shipping(self):
         for text in ("Get 3 for 2FREE delivery Thu, 17 Dec", "3 for 2Add to cart",
                      "احصل على ٣ بسعر ٢توصيل مجاني", "3 for 2 Tomorrow"):
