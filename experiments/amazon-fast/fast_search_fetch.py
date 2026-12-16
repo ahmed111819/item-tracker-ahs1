@@ -48,6 +48,12 @@ async url => {
     }
     const cards = Array.from(root.querySelectorAll('[data-component-type="s-search-result"]'));
     result.cards = cards.map(card => {
+        const diagnostic = card.getAttribute('data-asin') === 'B0CVQS9NK4' ? {
+            raw_card: card.textContent,
+            labels: Array.from(card.querySelectorAll('[aria-label], [title], [alt]'),
+                n => n.getAttribute('aria-label') || n.getAttribute('title') || n.getAttribute('alt'))
+                .filter(t => t && !t.includes('://')),
+        } : {};
         const currentOffer = card.querySelector('[data-cy="price-recipe"]') || card;
         const otherOffers = Array.from(card.querySelectorAll('[data-cy="multi-offer-display"]'));
         const nowOffers = otherOffers.filter(offer => /أمازون ناو|Amazon Now/i.test(read(offer)));
@@ -87,7 +93,7 @@ async url => {
             } catch (_) {}
         }
         return {
-            asin: card.getAttribute('data-asin'), title: titleText, text: read(card),
+            ...diagnostic, asin: card.getAttribute('data-asin'), title: titleText, text: read(card),
             ...extractPrices(currentOffer), image_url: imageUrl || null, amazon_now: amazonNow,
             promotion_links: Array.from(card.querySelectorAll('a[href*="/promotion/psp/"]'), link => ({
                 url: new URL(link.getAttribute('href'), response.url).href, label: read(link),
