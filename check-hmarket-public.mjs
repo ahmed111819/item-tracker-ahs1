@@ -15,6 +15,30 @@ const entries = [
     "https://hungerstation.com/sa-ar/supermarkets/panda-59709/category/خضروات-وفواكه-طازجة-1b7be4db-e9c2-4dda-ae08-000a5b539e2c"
   ]
 ];
+
+// Public product requests seen in Chrome, made before opening any store page.
+const listings = {
+  hmarket: 'https://hungerstation.com/cw-api/category-products?vendorId=6f2f8ff4-c375-49cb-8ea2-d1a8ed179900&isDarkstore=true&locale=ar-SA&page=1&perPage=100&categoryId=25b208c8-a78f-446e-abde-769171bb5028',
+  othaim: 'https://hungerstation.com/cw-api/category-products?vendorId=f539b3d8-ab7c-472c-8240-e6b82b0b9e87&isDarkstore=false&locale=ar-SA&page=1&perPage=100&categoryId=a1c9933b-5394-4da0-9007-d7f52ebd9a00',
+  panda: 'https://hungerstation.com/cw-api/category-products?vendorId=89cf69ce-dad6-4251-86c7-03d652a07b73&isDarkstore=false&locale=ar-SA&page=1&perPage=100&categoryId=a1c9933b-5394-4da0-9007-d7f52ebd9a00',
+};
+for (const [store, url] of Object.entries(listings)) {
+  try {
+    const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(20000) });
+    const type = response.headers.get('content-type')?.split(';')[0] || 'unknown';
+    const challenge = response.headers.get('cf-mitigated') === 'challenge';
+    const data = response.ok && type === 'application/json' ? await response.json() : null;
+    const items = Array.isArray(data?.items) ? data.items : [];
+    const priced = items.filter(item => Number.isFinite(item.price)).length;
+    console.log('DIRECT_GET', store, response.status, type, JSON.stringify({
+      challenge, items: items.length, priced, total: data?.meta?.totalCount, last: data?.meta?.isLastPage,
+    }));
+    if (!data) await response.body?.cancel();
+  } catch (error) {
+    console.log('DIRECT_GET', store, error.name, error.cause?.code || 'no usable response');
+  }
+}
+
 const browser = await chromium.launch({ channel: 'chrome' });
 try {
   for (const [name, url] of entries.slice(0,1)) {
