@@ -17,8 +17,8 @@ const entries = [
 ];
 const browser = await chromium.launch({ channel: 'chrome' });
 try {
-  for (const [name, url] of entries) {
-    const page = await browser.newPage();
+  for (const [name, url] of entries.slice(0,1)) {
+    const page = await browser.newPage({viewport: {width: 1120, height: 710}});
     try {
       const response = await page.goto(url, { waitUntil: 'load', timeout: 30000 });
       console.log(name, 'public page', response.status(), 'challenge:', response.headers()['cf-mitigated'] === 'challenge');
@@ -26,6 +26,9 @@ try {
       if (new URL(page.url()).origin !== 'https://hungerstation.com') throw Error('Unexpected site');
       const data = await page.content();
       console.log(name, 'finished loading, challenge page:', /<title>Just a moment/i.test(data), 'has site data:', data.includes('__NEXT_DATA__'));
+      const png = await page.screenshot({path: 'hmarket-public.png'});
+      console.log('Screenshot of the signed-out public page (PNG):');
+      for (const chunk of png.toString('base64').match(/.{1,2000}/g)) console.log('SCREEN_PNG ' + chunk);
       const catalog = readCatalog(data);
       console.log(name, 'sections:', catalog.sections.length);
       const products = await scanCatalog(catalog, {
