@@ -57,10 +57,10 @@ PRODUCT_PROMOTION_LINKS = (
 )
 FIVE_PERCENT = r"(?:5(?:\.0+)?\s*%|%\s*5(?:\.0+)?)"
 FIVE_PERCENT_TERMS = re.compile(
-    rf"(?:(?:buy\s+\d+(?:\s+(?:items?|or more))?\s+(?:and\s+)?)?"
-    rf"(?:save|get\s+extra)\s+{FIVE_PERCENT}(?:\s+off)?"
+    rf"(?:(?:buy\s+(?:any\s+)?\d+(?:\s+(?:items?|or more))?[,،]?\s*(?:and\s+)?)?"
+    rf"(?:save|get(?:\s+extra)?)\s+{FIVE_PERCENT}(?:\s+off)?"
     rf"(?:\s+(?:at checkout|on (?:any )?\d+(?: or more)?))?"
-    rf"|(?:اشتر(?:ي)?\s+\d+(?:\s+(?:أو أكثر|او اكثر))?\s+و?)?"
+    rf"|(?:اشتر(?:ي)?\s+\d+(?:\s+(?:قطع|منتجات|أو أكثر|او اكثر))?[,،]?\s*و?)?"
     rf"(?:خصم(?:\s+إضافي)?|وفر)\s+{FIVE_PERCENT}"
     rf"(?:\s+(?:عند الدفع|على (?:أي من )?\d+(?: أو أكثر)?))?)"
     r"(?:\s*(?:خصم من أمازون|الشروط)\s*)*\.?",
@@ -104,6 +104,7 @@ def record_promotion_links(bot_id, snapshots):
     folder = os.getenv("SCAN_REPORT_DIR")
     if not folder:
         return
+    bot_id = bot_id.removeprefix("fast-test-")
     rows = []
     candidates = []
     asins = set()
@@ -539,43 +540,80 @@ def saving_for(title, price):
 
 
 def campaign_quantity_alerts(promotions, observed_asins, threshold):
-    """Use confirmed page membership when the card only shows a campaign link."""
-    from fast_product_alerts import ProductAlert, offer_signature, quantity_notices
+    """Collect confirmed products once per Amazon campaign, retaining normal alerts."""
+    from fast_product_alerts import ProductAlert, offer_signature
 
-    for campaign in promotions.values():
-        if not campaign.complete:
+    for code, campaign in promotions.items():
+        if not campaign.complete or not observed_asins.intersection(campaign.products):
             continue
         wording = clean_offer_title(campaign.title)
+        notices = {}
+        regular = []
         for asin, (title, price) in campaign.products.items():
-            if asin not in observed_asins or not number(price):
+            if not number(price) or not re.fullmatch(r"[A-Z0-9]{10}", asin):
                 continue
             deals = classify_offers(price, None, wording)
             if deals["unrecognized"]:
                 continue
-            for signature, notice in quantity_notices(deals, threshold):
-                yield ProductAlert(asin, "quantity_notice", signature, title, float(price), notice, None)
             for offer in deals["offers"]:
-                if offer["quantity_condition"] and offer_rate(offer) >= threshold:
-                    signature = offer_signature(float(price), offer)
-                    yield ProductAlert(asin, "coupon", signature, title, float(price), offer, None)
+                if not offer["quantity_condition"]:
+                    continue
+                if offer_rate(offer) >= threshold:
+                    if asin in observed_asins:
+                        signature = offer_signature(float(price), offer)
+                        regular.append(ProductAlert(asin, "coupon", signature, title, float(price), offer, None))
+                elif offer["discount_percent"] != 5 and offer["stated_discount_percent"] != 5:
+                    previous = notices.get(asin)
+                    if previous is None or offer_rate(offer) > offer_rate(previous.offer):
+                        notices[asin] = ProductAlert(asin, "campaign", code, title, float(price), offer, None)
+        yield code, regular, notices
+
+
+def campaign_notice_text(campaign, notices):
+    ranked = sorted(notices, key=lambda item: (-offer_rate(item.offer), item.asin))
+    lines = ["🎁 <b>عرض كمية</b>", offer_anchor(campaign), "الإجمالي التقديري عند شراء قطع متساوية السعر"]
+    for item in ranked[:10]:
+        offer = item.offer
+        title = html.escape(" ".join((item.title or item.asin).split())[:75])
+        lines.append(f'<a href="https://www.amazon.sa/dp/{item.asin}">{title}</a>\n'
+                     f'{offer["quantity"]} قطع بـ {offer["pay_price"]:.2f} ريال · توفير {offer["discount_percent"]:.2f}%')
+    if len(ranked) > 10:
+        lines.append(f'<a href="{campaign.url}">شيّك البانر للباقي</a> ({len(ranked) - 10} منتج)')
+    return "\n\n".join(lines)
 
 
 def queue_campaign_quantities(promotions, observed_asins):
     from fast_telegram_queue import enqueue
     from telegram_product_buttons import product_keyboard
     from fast_product_alerts import FAST_PROMOTION_THRESHOLD
+    from postgres_storage import _connect
 
-    for alert in campaign_quantity_alerts(promotions, observed_asins, FAST_PROMOTION_THRESHOLD):
-        offer = alert.offer
-        prefix = "ℹ️ عرض كمية أقل من حد التنبيه المعتاد\n" if offer.get("quantity_notice") else ""
-        text = (prefix + f"🎁 <b>{html.escape(offer['description'])}</b>\n"
-                f"📝 {html.escape(alert.title or alert.asin)}\n"
-                f"💰 السعر الحالي: {alert.price:.2f} SAR\n"
-                f"🏷️ نسبة الخصم على الإجمالي: {offer['discount_percent']:.2f}%\n"
-                + offer_payable_details(offer)
-                + f'\n🔗 <a href="https://www.amazon.sa/dp/{alert.asin}">رابط المنتج</a>')
-        enqueue(alert.key, priority=offer["discount_percent"], text=text,
-                keyboard=product_keyboard(alert.asin, price=alert.price))
+    grouped = set()
+    for code, regular, notices in campaign_quantity_alerts(promotions, observed_asins, FAST_PROMOTION_THRESHOLD):
+        if notices:
+            grouped.add(code)
+            with _connect() as connection:
+                blocked = connection.execute(
+                    "SELECT asin FROM public.product_blocks WHERE asin = ANY(%s)", (list(notices),)
+                ).fetchall()
+            for row in blocked:
+                notices.pop(row["asin"], None)
+            if notices:
+                message = campaign_notice_text(promotions[code], notices.values())
+                queued = enqueue(f"digest|quantity|{code}", priority=max(x.offer["discount_percent"] for x in notices.values()),
+                                 text=message)
+                print(f"Quantity campaign {code}: {len(notices)} products, queued={queued}.")
+        for alert in regular:
+            offer = alert.offer
+            text = (f"🎁 <b>{html.escape(offer['description'])}</b>\n"
+                    f"📝 {html.escape(alert.title or alert.asin)}\n"
+                    f"💰 السعر الحالي: {alert.price:.2f} SAR\n"
+                    f"🏷️ نسبة الخصم على الإجمالي: {offer['discount_percent']:.2f}%\n"
+                    + offer_payable_details(offer)
+                    + f'\n🔗 <a href="https://www.amazon.sa/dp/{alert.asin}">رابط المنتج</a>')
+            enqueue(alert.key, priority=offer["discount_percent"], text=text,
+                    keyboard=product_keyboard(alert.asin, price=alert.price))
+    return grouped
 
 
 def overlap_blocks(promotions, diagnostics=None, observed_asins=None):
@@ -746,7 +784,9 @@ if __name__ == "__main__":
                 offers[code] = Promotion(saved["url"], saved["title"], saved["products"], complete=True)
         include_tracked_pages(offers)
         if os.getenv("FAST_TELEGRAM_QUEUE") == "true":
-            queue_campaign_quantities(offers, observed_asins)
+            grouped = queue_campaign_quantities(offers, observed_asins)
+            offers = {code: item for code, item in offers.items() if code not in grouped}
+            discovered_codes -= grouped
         messages = build_messages(
             offers, os.getenv("GITHUB_RUN_NUMBER", ""),
             os.getenv("SCAN_OUTCOME") != "success",
