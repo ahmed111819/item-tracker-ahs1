@@ -46,45 +46,59 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Check two published HungerStation pages
+      - name: Verify public HMarket prices and images with the bot parser
         if: github.event_name == 'pull_request'
         run: |
           npm install --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           @'
           import { chromium } from 'playwright-core';
-          const host = 'https://hungerstation.com';
-          const addresses = {
-            othaim_produce: host + encodeURI('/sa-ar/supermarkets/al-othaim-65969/category/خضروات-وفواكه-طازجة-1b7be4db-e9c2-4dda-ae08-000a5b539e2c'),
-            panda_frozen: host + encodeURI('/sa-ar/supermarkets/panda-59709/category/الأطعمة-المجمدة-a43a2d27-5b5a-4d87-902d-85f758e7bd25'),
-          };
+          import { productFrom } from './hmarket-scanner.mjs';
+          
           const browser = await chromium.launch({ channel: 'chrome', headless: false });
+          const host = 'https://hungerstation.com';
+          const reference = '/sa-ar/hmarket/category/';
+          const snackPath = reference + 'عروض-التسالي-1b4d27ed-7520-4b4e-909d-71376cb05019';
+          const frozenPath = reference + 'الأطعمة-المجمدة-a43a2d27-5b5a-4d87-902d-85f758e7bd25';
           try {
-            for (const [name, url] of Object.entries(addresses)) {
+            for (const [name, path] of [['snack_offers', snackPath], ['hmarket_frozen', frozenPath]]) {
               const context = await browser.newContext();
               try {
                 const page = await context.newPage();
-                const response = await page.goto(url, {waitUntil: 'commit', timeout: 20000});
-                if (!response) throw new Error('No document response');
-                const challenge = (await response.headerValue('cf-mitigated')) === 'challenge';
+                const response = await page.goto(host + encodeURI(path), { waitUntil: 'commit', timeout: 20000 });
+                if (!response) throw new Error('No page response');
                 const status = response.status();
-                const summary = {status, challenge, contentType: await response.headerValue('content-type')};
-                if (!challenge && status === 200 && new URL(response.url()).origin === host) {
-                  await page.waitForLoadState('domcontentloaded', {timeout: 8000});
-                  Object.assign(summary, await page.evaluate(() => {
-                    const body = document.body.innerText;
-                    const links = [...document.querySelectorAll('a[href]')].map(a => a.getAttribute('href'));
-                    return {
-                      storesMentioned: ['هنقرستيشن ماركت', 'العثيم', 'بندة'].filter(store => body.includes(store)),
-                      productLinks: links.filter(href => /\/products?\//.test(href)).length,
-                      discountLabels: (body.match(/\d+%\s*off/gi) || []).length,
-                    };
-                  }));
+                const challenge = (await response.headerValue('cf-mitigated')) === 'challenge';
+                if (status !== 200 || challenge || new URL(response.url()).origin !== host) {
+                  console.log('PRICE_PROBE', name, JSON.stringify({ status, challenge }));
+                  if (name === 'snack_offers') break;
+                  continue;
                 }
-                console.log('PUBLIC_PAGE', name, JSON.stringify(summary));
+                const html = await response.text();
+                const script = html.match(/<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+                const props = script ? JSON.parse(script[1]).props?.pageProps : null;
+                const listing = props?.initialProductsList;
+                const items = Array.isArray(listing?.items) ? listing.items : [];
+                const products = [...new Map(items.map(productFrom).filter(Boolean).map(product => [product.sku, product])).values()];
+                const discounted = products.filter(product => product.original > product.price);
+                const withImage = discounted.filter(product => product.image);
+                const summary = { status, challenge, items: items.length, priced: products.length,
+                  discounted: discounted.length, productImages: products.filter(product => product.image).length,
+                  discountedWithImage: withImage.length, reportedTotal: listing?.meta?.totalCount, isLastPage: listing?.meta?.isLastPage };
+                if (withImage.length) {
+                  const item = withImage[0];
+                  const photo = await fetch(item.image, { redirect: 'manual', signal: AbortSignal.timeout(8000) }).catch(() => null);
+                  const imageType = photo?.headers.get('content-type');
+                  summary.sample = { name: item.name, price: item.price / 100, original: item.original / 100,
+                    percent: Math.round(100 * (item.original - item.price) / item.original), imageStatus: photo?.status, imageType };
+                  await photo?.body?.cancel();
+                }
+                console.log('PRICE_PROBE', name, JSON.stringify(summary));
+                if (name === 'snack_offers' && !withImage.length) break;
               } catch (error) {
-                console.log('PUBLIC_PAGE_ERROR', name, error.name);
+                console.log('PRICE_PROBE_ERROR', name, error.name, error.message.split('\n')[0]);
                 process.exitCode = 1;
+                if (name === 'snack_offers') break;
               } finally {
                 await context.close();
               }
