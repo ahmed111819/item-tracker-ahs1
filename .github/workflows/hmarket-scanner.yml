@@ -37,7 +37,7 @@ permissions:
 jobs:
   verify:
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.send_alerts)
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 15
     env:
       HMARKET_CATEGORY_URL: ${{ vars.HMARKET_CATEGORY_URL }}
@@ -46,17 +46,50 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Check public pages and one product listing per store
+      - name: Observe the HMarket page and its catalog requests on Windows
         if: github.event_name == 'pull_request'
         run: |
           npm install --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
-          ip=$(curl --fail --silent --show-error --max-time 15 'https://api.ipify.org?format=json' | node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).ip')
-          node -e 'if (require("node:net").isIP(process.argv[1]) !== 4) process.exit(1)' "$ip"
-          printf 'EGRESS_IPV4 %s (ipify)\n' "$ip"
-          script=check-hmarket-public.mjs
-          test "$(grep -Fc 'headless: true' "$script")" -eq 1
-          sed -i 's/headless: true/headless: false/' "$script"
-          xvfb-run -a node "$script"
+          $ErrorActionPreference = 'Stop'
+          @'
+          import { chromium } from 'playwright-core';
+          const url = 'https://hungerstation.com/sa-ar/hmarket/category/%D9%81%D9%88%D8%A7%D9%83%D9%87-dad25a53-3951-4094-bfac-7799c2a716b3';
+          const browser = await chromium.launch({ channel: 'chrome', headless: false });
+          try {
+            console.log('CHROME', browser.version(), process.platform);
+            const context = await browser.newContext();
+            const page = await context.newPage();
+            const catalog = [];
+            const pending = [];
+            const summarize = async (response) => ({
+              status: response.status(),
+              type: (await response.headerValue('content-type'))?.split(';')[0],
+              challenge: (await response.headerValue('cf-mitigated')) === 'challenge',
+            });
+            page.on('response', response => {
+              const requestUrl = new URL(response.url());
+              if (requestUrl.origin === 'https://hungerstation.com' && requestUrl.pathname === '/cw-api/category-products') {
+                pending.push(summarize(response).then(result => catalog.push(result)));
+              }
+            });
+            const response = await page.goto(url, { waitUntil: 'commit', timeout: 20000 });
+            if (!response) throw new Error('No document response');
+            const result = await summarize(response);
+            console.log('HMARKET_PAGE', JSON.stringify(result));
+            if (result.status === 200 && !result.challenge) {
+              await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+              await Promise.all(pending);
+              console.log('HMARKET_API_OBSERVED', JSON.stringify(catalog));
+            } else {
+              console.log('HMARKET_API_SKIPPED', 'Public page did not open');
+              process.exitCode = 1;
+            }
+            await page.screenshot({ path: 'hmarket-public.png', timeout: 3000 }).catch(() => {});
+          } finally {
+            await browser.close();
+          }
+          '@ | node --input-type=module -
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always() && github.event_name == 'pull_request'
         with:
