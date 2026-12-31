@@ -37,7 +37,7 @@ permissions:
 jobs:
   verify:
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.send_alerts)
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 15
     env:
       HMARKET_CATEGORY_URL: ${{ vars.HMARKET_CATEGORY_URL }}
@@ -50,8 +50,17 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           npm install --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
-          sed -i 's/headless: true/headless: false/' check-hmarket-public.mjs
-          xvfb-run -a node check-hmarket-public.mjs
+          $ErrorActionPreference = 'Stop'
+          $ip = (Invoke-RestMethod -Uri 'https://api.ipify.org?format=json' -TimeoutSec 15).ip
+          $parsedIp = $null
+          if (-not [System.Net.IPAddress]::TryParse($ip, [ref]$parsedIp)) { throw 'Could not verify runner egress address' }
+          Write-Output "EGRESS_IPV4 $parsedIp (ipify)"
+          $script = 'check-hmarket-public.mjs'
+          $source = Get-Content -LiteralPath $script -Raw
+          if ([regex]::Matches($source, 'headless: true').Count -ne 1) { throw 'Unexpected Chrome launch settings' }
+          $source.Replace('headless: true', 'headless: false') | Set-Content -LiteralPath $script -Encoding utf8
+          node $script
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always() && github.event_name == 'pull_request'
         with:
