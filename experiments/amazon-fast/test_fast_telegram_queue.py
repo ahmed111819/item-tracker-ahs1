@@ -6,9 +6,8 @@ from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from deal_offer_rules import classify_offers, select_qualifying_offer
-from fast_product_alerts import ProductAlert, ProductAlertBuffer, quantity_notices
-from promotion_digest import Promotion, campaign_quantity_alerts
+from promotion_digest import Promotion, campaign_notice_text, campaign_quantity_alerts, queue_campaign_quantities
+from fast_telegram_queue import suppress_legacy_quantity_notices
 from fast_telegram_queue import deliver, enqueue, recover_stale_deliveries, telegram_payload, update_delivery
 
 
@@ -27,35 +26,56 @@ def message(key, priority, *, photo=False, retry_at=0):
 
 
 class QuantityNoticeTests(unittest.TestCase):
-    def test_notice_shared_across_scans_and_campaigns(self):
-        asin = "B07T4JJZYN"
-        buffer = ProductAlertBuffer(None, None)
-        for price, wording in ((30.46, "Buy 3, Save SAR 27.00"), (31, "اشتر ٣ ووفر ٢٧ ريال")):
-            deals = classify_offers(price, None, wording)
-            self.assertIsNone(select_qualifying_offer(deals, 30, 30))
-            signature, offer = next(quantity_notices(deals, 30))
-            buffer.submit(ProductAlert(asin, "quantity_notice", signature, "Bath", price, offer, None))
-        self.assertEqual(buffer.queue.qsize(), 1)
-        self.assertEqual(buffer.duplicates, 1)
-        campaign = Promotion("https://www.amazon.sa/promotion/psp/A3B5D52TPMUQFP",
-                             "Buy 3, Save SAR 27.00.", {asin: ("Bath", 30.46)}, complete=True)
-        alert = next(campaign_quantity_alerts({"campaign": campaign}, {asin}, 30))
-        self.assertIn(alert.key, buffer.seen)
-        self.assertEqual(alert.offer["discount_percent"], 29.55)
-        self.assertFalse(list(campaign_quantity_alerts({"campaign": campaign}, set(), 30)))
-        campaign.complete = False
-        self.assertFalse(list(campaign_quantity_alerts({"campaign": campaign}, {asin}, 30)))
+    def test_one_campaign_key_across_scans_and_products(self):
+        code = "A3B5D52TPMUQFP"
+        products = {f"B{i:09d}": (f"Bath & care {i}", 31 + i) for i in range(13)}
+        products["B08CFWR2CC"] = ("Regular alert", 26.94)
+        campaign = Promotion("https://www.amazon.sa/promotion/psp/" + code,
+                             "Buy 3, Save SAR 27.00.", products, complete=True)
+        connection = Mock()
+        connection.execute.return_value.fetchall.return_value = [{"asin": "B000000000"}]
+        storage = SimpleNamespace(_connect=lambda: nullcontext(connection))
+        delivered = {}
+        def enqueue_once(key, **details):
+            if key in delivered:
+                return False
+            delivered[key] = details
+            return True
 
-    def test_notices_only_for_verified_quantity_offers(self):
-        for text in ("Save 20% with coupon", "Save 25% at checkout", "Buy 2 get a free gift",
-                     "Buy 2, Save SAR 15.00 with bank card", "Buy any 2, Get 1 free"):
-            with self.subTest(text=text):
-                self.assertFalse(list(quantity_notices(classify_offers(30, None, text), 30)))
-        deals = classify_offers(30, None, "Buy 2, Save SAR 15; Save 40% with coupon")
-        self.assertEqual(select_qualifying_offer(deals, 30, 30)["type"], "percent_coupon")
-        self.assertEqual(next(quantity_notices(deals, 30))[1]["discount_percent"], 25)
-        self.assertFalse(list(quantity_notices(classify_offers(30, None, "Buy 2, Save SAR 15",
-                                                              regular_price_verified=False), 30)))
+        with patch.dict(sys.modules, {"postgres_storage": storage}), \
+                patch("fast_telegram_queue.enqueue", side_effect=enqueue_once):
+            for _ in range(2):
+                self.assertEqual(queue_campaign_quantities({code: campaign}, set(products)), {code})
+                products["B000000001"] = ("Changed price", 32.5)
+        self.assertEqual(len(delivered), 2)
+        self.assertTrue(any(key.startswith("B08CFWR2CC|coupon|") for key in delivered))
+        message = delivered["digest|quantity|" + code]["text"]
+        self.assertEqual(message.count("/dp/"), 10)
+        self.assertIn("شيّك البانر للباقي", message)
+        self.assertIn("Bath &amp; care 1", message)
+        self.assertNotIn("B000000000", message)
+        self.assertNotIn("B000000012", message)
+        self.assertNotIn("B08CFWR2CC", message)
+        self.assertLess(len(message), 4096)
+
+    def test_exclude_five_percent_and_unverified_products(self):
+        asin = "B07T4JJZYN"
+        campaign = Promotion("https://www.amazon.sa/promotion/psp/A3B5D52TPMUQFP",
+                             "", {asin: ("Bath", 30.46)}, complete=True)
+        for title in ("Buy 2, save 5%", "Save 5% on any 2 or more", "وفر ٥٪ على أي من ٢ أو أكثر",
+                      "Buy 2 get a free gift", "Buy 2, Save SAR 15 with bank card"):
+            campaign.title = title
+            with self.subTest(title=title):
+                _, regular, notices = next(campaign_quantity_alerts({"code": campaign}, {asin}, 30))
+                self.assertFalse(regular or notices)
+        campaign.title = "Buy 3, Save SAR 27.00."
+        _, regular, notices = next(campaign_quantity_alerts({"code": campaign}, {asin}, 30))
+        self.assertFalse(regular)
+        self.assertEqual(notices[asin].offer["discount_percent"], 29.55)
+        self.assertNotIn("البانر", campaign_notice_text(campaign, notices.values()))
+        self.assertFalse(list(campaign_quantity_alerts({"code": campaign}, set(), 30)))
+        campaign.complete = False
+        self.assertFalse(list(campaign_quantity_alerts({"code": campaign}, {asin}, 30)))
 
 
 class TelegramQueueTests(unittest.TestCase):
@@ -281,6 +301,17 @@ class SharedRegistryTests(unittest.TestCase):
         with storage:
             self.assertTrue(update_delivery("fast-test|digest|1|2", "sending"))
         self.assertEqual(connection.execute.call_count, 2)
+
+    def test_retire_only_pending_individual_notices(self):
+        connection, storage = self.connect()
+        connection.execute.side_effect = None
+        connection.execute.return_value.rowcount = 4
+        with storage:
+            self.assertEqual(suppress_legacy_quantity_notices(), 4)
+        query, values = connection.execute.call_args.args
+        self.assertIn("split_part(alert_key, '|', 3) = 'quantity_notice'", query)
+        self.assertIn("details->>'delivery' = 'pending'", query)
+        self.assertEqual(values, ("fast-test|%",))
 
     def test_stale_sends_are_quarantined_without_requeueing(self):
         connection, storage = self.connect()

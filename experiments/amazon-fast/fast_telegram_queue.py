@@ -74,6 +74,23 @@ def enqueue_digest(messages):
         enqueue(key, priority=-1, text=message)
 
 
+def suppress_legacy_quantity_notices():
+    """Retire pending per-product notices created before campaign grouping."""
+    from postgres_storage import _connect
+
+    with _connect() as connection:
+        return connection.execute(
+            """
+            UPDATE public.alert_registry
+            SET details = details || '{"delivery":"suppressed","reason":"campaign_grouping"}'::jsonb,
+                updated_at = now()
+            WHERE status = 'reserved' AND details->>'delivery' = 'pending'
+              AND alert_key LIKE %s AND split_part(alert_key, '|', 3) = 'quantity_notice'
+            """,
+            (PREFIX + "%",),
+        ).rowcount
+
+
 def pending_messages():
     from postgres_storage import _connect
 
@@ -296,6 +313,8 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
             sent += 1
             priority = details["priority"]
             label = f"{priority:.2f}% discount" if priority >= 0 else "promotion digest"
+            if key.startswith(PREFIX + "digest|quantity|"):
+                label = f"quantity campaign {key.rsplit('|', 1)[-1]}"
             print(f"Telegram sent: {label}.", flush=True)
             continue
         reply_code = reply.get("error_code")
@@ -345,6 +364,9 @@ def main():
     if scan_done:
         print("Telegram sender is watching the queue while scanners run.", flush=True)
     recover_stale_deliveries()
+    retired = suppress_legacy_quantity_notices()
+    if retired:
+        print(f"Retired {retired} pending per-product quantity notices.", flush=True)
     with requests.Session() as session:
         def send(details, photo):
             method = "sendPhoto" if photo else "sendMessage"

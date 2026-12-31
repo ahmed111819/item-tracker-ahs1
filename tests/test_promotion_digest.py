@@ -15,6 +15,12 @@ from scan_link_report import summarize
 
 
 class PromotionDigestTests(unittest.TestCase):
+    def test_skip_five_percent_badges_in_fast_digest(self):
+        for wording in ("Buy 2, save 5%", "Buy any 3, Get 5% off", "اشتر ٢، ووفر ٥٪"):
+            with self.subTest(wording=wording):
+                self.assertFalse(promotion_hint(wording))
+                self.assertFalse(build_messages({"code": Promotion("https://www.amazon.sa/promotion/psp/A3B5D52TPMUQFP", wording)}, "1"))
+
     def test_quantity_campaign_savings(self):
         for price, rate in ((26.94, 33.41), (30.46, 29.55), (37, 24.32), (28.47, 31.61)):
             with self.subTest(price=price):
@@ -27,8 +33,8 @@ class PromotionDigestTests(unittest.TestCase):
         url = "https://www.amazon.sa/promotion/psp/A1WSIDJI0UEOX0"
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"SCAN_REPORT_DIR": temp}):
             for bot, link in (
-                ("bot1", f"{url}?redirectAsin=B0DWT7PWHN"),
-                ("bot2", url.replace("/promotion", "/-/en/promotion")),
+                ("fast-test-bot1", f"{url}?redirectAsin=B0DWT7PWHN"),
+                ("fast-test-bot2", url.replace("/promotion", "/-/en/promotion")),
                 ("bot3", "https://www.amazon.sa/dp/B0DWT7PWHN"),
             ):
                 record_promotion_links(bot, [{
