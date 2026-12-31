@@ -15,7 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from deal_offer_rules import classify_offers, number
+from deal_offer_rules import classify_offers, number, offer_payable_details, offer_rate
 from deal_parser_v2 import normalize_text
 
 PROMOTION_PATH = re.compile(r"(/-/[a-z]{2})?/promotion/psp/([A-Z0-9]{8,24})/?", re.I)
@@ -534,8 +534,48 @@ def saving_for(title, price):
                and offer["type"] != "prime_price_promotion"]
     if not options or deals["unrecognized"]:
         return None
-    rate = max(number(offer["effective_basket_discount_percent"]) for offer in options)
+    rate = max(number(offer_rate(offer)) for offer in options)
     return rate, False
+
+
+def campaign_quantity_alerts(promotions, observed_asins, threshold):
+    """Use confirmed page membership when the card only shows a campaign link."""
+    from fast_product_alerts import ProductAlert, offer_signature, quantity_notices
+
+    for campaign in promotions.values():
+        if not campaign.complete:
+            continue
+        wording = clean_offer_title(campaign.title)
+        for asin, (title, price) in campaign.products.items():
+            if asin not in observed_asins or not number(price):
+                continue
+            deals = classify_offers(price, None, wording)
+            if deals["unrecognized"]:
+                continue
+            for signature, notice in quantity_notices(deals, threshold):
+                yield ProductAlert(asin, "quantity_notice", signature, title, float(price), notice, None)
+            for offer in deals["offers"]:
+                if offer["quantity_condition"] and offer_rate(offer) >= threshold:
+                    signature = offer_signature(float(price), offer)
+                    yield ProductAlert(asin, "coupon", signature, title, float(price), offer, None)
+
+
+def queue_campaign_quantities(promotions, observed_asins):
+    from fast_telegram_queue import enqueue
+    from telegram_product_buttons import product_keyboard
+    from fast_product_alerts import FAST_PROMOTION_THRESHOLD
+
+    for alert in campaign_quantity_alerts(promotions, observed_asins, FAST_PROMOTION_THRESHOLD):
+        offer = alert.offer
+        prefix = "ℹ️ عرض كمية أقل من حد التنبيه المعتاد\n" if offer.get("quantity_notice") else ""
+        text = (prefix + f"🎁 <b>{html.escape(offer['description'])}</b>\n"
+                f"📝 {html.escape(alert.title or alert.asin)}\n"
+                f"💰 السعر الحالي: {alert.price:.2f} SAR\n"
+                f"🏷️ نسبة الخصم على الإجمالي: {offer['discount_percent']:.2f}%\n"
+                + offer_payable_details(offer)
+                + f'\n🔗 <a href="https://www.amazon.sa/dp/{alert.asin}">رابط المنتج</a>')
+        enqueue(alert.key, priority=offer["discount_percent"], text=text,
+                keyboard=product_keyboard(alert.asin, price=alert.price))
 
 
 def overlap_blocks(promotions, diagnostics=None, observed_asins=None):
@@ -705,6 +745,8 @@ if __name__ == "__main__":
             if code not in offers and observed_asins.intersection(saved["products"]):
                 offers[code] = Promotion(saved["url"], saved["title"], saved["products"], complete=True)
         include_tracked_pages(offers)
+        if os.getenv("FAST_TELEGRAM_QUEUE") == "true":
+            queue_campaign_quantities(offers, observed_asins)
         messages = build_messages(
             offers, os.getenv("GITHUB_RUN_NUMBER", ""),
             os.getenv("SCAN_OUTCOME") != "success",

@@ -157,8 +157,60 @@ class OfferRulesTests(unittest.TestCase):
 
     def test_arabic_second_item_at_purchase(self):
         o = read('خصم 50% عند شراء المنتج الثاني')['promotion']
-        self.assertEqual(o['discount_percent'],50)
+        self.assertEqual(o['discount_percent'],25)
+        self.assertEqual(o['stated_discount_percent'],50)
         self.assertEqual(o['effective_basket_discount_percent'],25)
+
+    def test_fixed_savings_use_the_group_total(self):
+        for text, quantity, saving in (
+            ('Buy 3, Save SAR 27.00', 3, 27),
+            ('Buy 2, Save SAR 15.00', 2, 15),
+            ('Buy 3 items and save 27 SAR at checkout', 3, 27),
+            ('Buy 3,\nSave SAR 27.00', 3, 27),
+            ('Buy any 2 or more, save SAR 15', 2, 15),
+            ('Save SAR 15.00 on any 2 or more', 2, 15),
+            ('اشتر ٣ قطع، ووفر ٢٧٫٠٠ ريال سعودي', 3, 27),
+            ('اشتر قطعتين واحصل على خصم بقيمة ١٥ ر.س.', 2, 15),
+            ('وفر ١٥ ريال عند شراء قطعتين', 2, 15),
+        ):
+            with self.subTest(text=text):
+                deals = read(text, 30)
+                self.assertEqual(len(deals['offers']), 1)
+                offer = deals['promotion']
+                self.assertEqual(offer['type'], 'quantity_cash_promotion')
+                self.assertEqual(offer['regular_total'], quantity * 30)
+                self.assertEqual(offer['pay_price'], quantity * 30 - saving)
+                self.assertEqual(offer['saving'], saving)
+                self.assertEqual(offer['discount_percent'], 30 if quantity == 3 else 25)
+                self.assertEqual(bool(select_qualifying_offer(deals, 30, 30)), quantity == 3)
+
+    def test_fast_cards_with_shipping_and_other_badges(self):
+        for text, price, kind, payable in (
+            ('Price, product page SAR 28.00SAR28.00 Buy any 2, Get 1 free FREE delivery on your first order', 28, 'free_items_promotion', 56),
+            ('Price, product page SAR 509.96SAR509.96 Buy 2, save SAR 15.00 Add to cart', 509.96, 'quantity_cash_promotion', 1004.92),
+            ('Get any 3 for SAR 30.00 FREE delivery', 11.61, 'bundle_offer', 30),
+            ('Save SAR 15 at checkout', 30, 'checkout_promotion', 15),
+            ('خصم ١٥ ريال عند الدفع', 30, 'checkout_promotion', 15),
+            ('Save SAR 15 with coupon', 30, 'cash_coupon', 15),
+            ('Buy 1 Get 10%, Buy 2 Get 15% Off on Toys FREE delivery', 20, 'quantity_tier_promotion', 34),
+            ('اشتر قطعتين واحصل على واحدة مجانا', 20, 'free_items_promotion', 40),
+        ):
+            with self.subTest(text=text):
+                deals = read(text, price)
+                offer = deals['coupon'] or deals['promotion']
+                self.assertEqual((offer['type'], offer['pay_price']), (kind, payable))
+
+    def test_restricted_or_invalid_savings_do_not_trigger(self):
+        for text in ('Buy 2, Save SAR 15.00 each', 'Buy 3, Save SAR 27.00 with bank card',
+                     'Buy 2, Save SAR 15.00 on selected products', 'Buy 2, Save SAR 15.001',
+                     'Buy 2, Save SAR 60.01', 'Buy 0, Save SAR 15.00', 'Buy 2 get a free gift',
+                     'Buy 2, save SAR 15 with coupon', 'Buy 2, Save SAR 15.00 minimum spend SAR 100'):
+            with self.subTest(text=text):
+                self.assertFalse(read(text, 30)['offers'])
+        self.assertFalse(read('Buy 3, Save SAR 27.00', None)['offers'])
+        self.assertFalse(select_qualifying_offer(read('50% off the second item'), 30, 30))
+        self.assertEqual(select_qualifying_offer(read('60% off the second item'), 30, 30)['discount_percent'], 30)
+        self.assertFalse(select_qualifying_offer(read('Buy 2, Save SAR 15', 25.001), 30, 30))
 
     def test_fixed_savings_on_quantity(self):
         for text in ['Save SAR 50 when you buy 5','وفر 50 ريال عند شراء 5 قطع']:

@@ -15,6 +15,14 @@ from scan_link_report import summarize
 
 
 class PromotionDigestTests(unittest.TestCase):
+    def test_quantity_campaign_savings(self):
+        for price, rate in ((26.94, 33.41), (30.46, 29.55), (37, 24.32), (28.47, 31.61)):
+            with self.subTest(price=price):
+                result = saving_for("Buy 3, Save SAR\u00a027.00.", price)
+                self.assertEqual(round(result[0], 2), Decimal(str(rate)))
+                self.assertFalse(result[1])
+        self.assertIsNone(saving_for("Buy 3, Save SAR 27.00", None))
+
     def test_observations_deduplicate_across_bots_and_keep_report_compatible(self):
         url = "https://www.amazon.sa/promotion/psp/A1WSIDJI0UEOX0"
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"SCAN_REPORT_DIR": temp}):
