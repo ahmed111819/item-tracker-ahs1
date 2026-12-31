@@ -78,6 +78,7 @@ class Promotion:
     title: str = ""
     products: dict = field(default_factory=dict)
     complete: bool = False
+    banner_read: bool = False
 
 
 def promotion_link(url):
@@ -201,11 +202,13 @@ def refresh_discoveries(discoveries, cache, now, results=None):
     recent = {
         code: saved for code, saved in cache.items()
         if now - saved["checked_at"] < CACHE_SECONDS
+        and (saved.get("banner_read") or not BANNER_MAX.fullmatch(clean_offer_title(saved["title"])))
     }
     for code, offer in discoveries.items():
         if code in recent:
             saved = recent[code]
             offer.title = offer.title or saved["title"]
+            offer.banner_read = bool(saved.get("banner_read"))
             for asin, product in saved["products"].items():
                 if asin not in offer.products or offer.products[asin][1] is None:
                     offer.products[asin] = product
@@ -217,6 +220,7 @@ def refresh_discoveries(discoveries, cache, now, results=None):
                 "checked_at": recent.get(code, {}).get("checked_at", now),
                 "url": offer.url,
                 "title": offer.title,
+                "banner_read": offer.banner_read,
                 "products": offer.products,
             }
     return recent
@@ -270,6 +274,47 @@ def promotion_read_error(error):
     return type(error).__name__
 
 
+SELLER_PURCHASE = re.compile(
+    r'(\d+(?:\.\d+)?)\s*%\s*off\s+SAR\s*([\d,]+(?:\.\d+)?)\s+purchase from this seller\.?', re.I
+)
+BANNER_MAX = re.compile(r'(?:up to|خصم يصل إلى|خصم حتى)\s*(\d+(?:\.\d+)?)\s*%\s*'
+                        r'(?:off if you qualify|إذا كنت مؤهلا)?\.?', re.I)
+BANNER_TIER = re.compile(r'(?:خصم\s*)?(\d+(?:\.\d+)?)\s*%\s*(?:off any|على أي|عند شراء)\s*'
+                         r'(\d+)(?:\s*(?:قطع|منتجات))?', re.I)
+
+
+def banner_terms(heading, claim):
+    """Only expand a conditional maximum if the entire tier schedule is explicit."""
+    heading = clean_offer_title(heading)
+    ceiling = BANNER_MAX.fullmatch(heading)
+    if not ceiling:
+        return heading
+    tiers = []
+    for part in re.split(r'[,،;؛]', normalize_text(claim)):
+        match = BANNER_TIER.fullmatch(part.strip().rstrip('.'))
+        if not match:
+            return heading
+        rate, qty = number(match[1]), int(match[2])
+        if not 0 < rate <= 100 or not 1 <= qty <= 1000:
+            return heading
+        if tiers and (qty <= tiers[-1][0] or rate <= tiers[-1][1]):
+            return heading
+        tiers.append((qty, rate))
+    if len(tiers) < 2 or tiers[-1][1] != number(ceiling[1]):
+        return heading
+    return ", ".join(f"Buy {qty} Get {rate}%" for qty, rate in tiers)
+
+
+def read_campaign_header(page):
+    heading, claim, body = page.evaluate("""() => {
+        const visible = selector => [...document.querySelectorAll(selector)]
+            .find(el => el.getClientRects().length && !el.closest('[data-asin]'))?.innerText?.trim() || '';
+        return [visible('#promotionTitle h1') || visible('#promotionTitle') || visible('h1'),
+                visible('.promotionHowToClaimMessage'), document.body?.innerText || ''];
+    }""")
+    return banner_terms(heading, claim), body
+
+
 def scan_page(url, output):
     from green_promotion_tracker import collect_products, parse_expiry_date
     from datetime import datetime
@@ -284,15 +329,19 @@ def scan_page(url, output):
             document_title = clean_offer_title(title)
             expiry = parse_expiry_date(body)
             today = datetime.now(ZoneInfo("Asia/Riyadh")).date()
-            offer_title = document_title if document_title and document_title.lower() != "amazon.sa" else heading
-            write({"title": offer_title, "expired": bool(expiry and expiry < today)})
+            offer_title = clean_offer_title(heading) or document_title
+            if offer_title.lower() in {"amazon.sa", "amazon", "robot check", "sorry!"}:
+                offer_title = ""
+            ended = re.search(r'(?im)^\s*(?:promotion has ended|this promotion has ended|انتهى (?:هذا )?العرض)\b', body)
+            write({"title": offer_title, "expired": bool(ended or (expiry and expiry < today))})
 
         def remember_products(products):
             write({"products": {asin: [item[0], float(item[1])] for asin, item in products.items()}})
 
         try:
             collect_products(url, remember_products, remember_title,
-                             browser_channel=os.getenv("AMAZON_BROWSER_CHANNEL") or None)
+                             browser_channel=os.getenv("AMAZON_BROWSER_CHANNEL") or None,
+                             read_header=read_campaign_header)
         except Exception as error:
             write({"error": promotion_read_error(error)})
         else:
@@ -326,6 +375,7 @@ def apply_promotion_page(offer, output):
             return True
         if row.get("title"):
             offer.title = row["title"]
+            offer.banner_read = True
         offer.products.update(row.get("products", {}))
         offer.complete |= row.get("complete", False)
     return False
@@ -754,7 +804,7 @@ def queue_new_pages(promotions, discovered_codes, run_number, partial_run):
     from fast_telegram_queue import enqueue_page_digest
 
     candidates = set()
-    unreadable = set()
+    labels = {}
     for code in discovered_codes:
         offer = promotions[code]
         title = clean_offer_title(offer.title)
@@ -775,20 +825,25 @@ def queue_new_pages(promotions, discovered_codes, run_number, partial_run):
             best = saving_for(title, min(prices))
             if best and best[0] < MIN_RATE:
                 continue
-        known_rate = FLAT_RATE.fullmatch(title) or (prices and CAPPED_RATE.fullmatch(title))
-        if not offer.complete or not title or (parsed["unrecognized"] and not known_rate):
-            # A failed read gets a link, never a claim based on partial terms.
-            # Keep the same identity as a later photo or a successful scan.
-            unreadable.add(code)
-        elif any(item["quantity_condition"] for item in parsed["offers"]):
+        # Reading the banner, computing a basket and finishing pagination
+        # are independent. Never substitute a product-card guess for a banner.
+        if not title or not (offer.complete or offer.banner_read):
+            labels[code] = "رابط العرض · تعذر قراءة التفاصيل"
+        elif seller := SELLER_PURCHASE.fullmatch(title):
+            labels[code] = f"خصم {seller[1]}% على مشتريات بقيمة {seller[2]} ريال من هذا البائع"
+        elif offer.complete and not parsed["unrecognized"] and any(
+                item["quantity_condition"] for item in parsed["offers"]):
             continue
+        elif parsed["unrecognized"] and not FLAT_RATE.fullmatch(title):
+            labels[code] = f"{title} · حسب شروط العرض"
         candidates.add(code)
 
     def render(codes):
         pages = {}
         for code in sorted(codes):
             offer = promotions[code]
-            pages[code] = offer if code not in unreadable else Promotion(offer.url, "رابط العرض · تعذر قراءة التفاصيل")
+            pages[code] = Promotion(offer.url, labels.get(code, offer.title), offer.products,
+                                    complete=offer.complete, banner_read=offer.banner_read)
         messages = build_messages(pages, run_number, partial_run, observed_asins=set())
         return [message_prefix() + message for message in messages]
 
@@ -796,7 +851,10 @@ def queue_new_pages(promotions, discovered_codes, run_number, partial_run):
     print(f"Promotion list: {len(candidates)} eligible, {len(queued)} new, "
           f"{len(discovered_codes) - len(candidates)} deferred or excluded.")
     for code in sorted(queued):
+        offer = promotions[code]
         print(f"Grouped promotion page queued: {code}.")
+        print(f"Promotion {code}: title={clean_offer_title(offer.title)[:160]!r}, "
+              f"banner={offer.banner_read}, products_complete={offer.complete}.")
     return queued
 
 
