@@ -9,7 +9,7 @@ import os
 import time
 import uuid
 from collections import Counter
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,7 +32,7 @@ def shared_alert_key(queue_key):
     return None if key.startswith("digest|") else key
 
 
-def enqueue(key, *, priority, text, image_url=None, keyboard=None, source=None):
+def enqueue(key, *, priority, text, image_url=None, keyboard=None, source=None, transaction=None):
     from postgres_storage import _connect
 
     if not math.isfinite(priority) or not -1 <= priority <= 100:
@@ -46,7 +46,7 @@ def enqueue(key, *, priority, text, image_url=None, keyboard=None, source=None):
         "source": source,
     }, ensure_ascii=False, allow_nan=False)
     queue_key = PREFIX + key
-    with _connect() as connection:
+    with (_connect() if transaction is None else nullcontext(transaction)) as connection:
         result = connection.execute(
             """
             INSERT INTO public.alert_registry
@@ -66,6 +66,40 @@ def enqueue(key, *, priority, text, image_url=None, keyboard=None, source=None):
             (queue_key, TELEGRAM_SENDER_ID, payload, shared_alert_key(queue_key)),
         ).fetchone()
     return result is not None
+
+
+def enqueue_page_digest(codes, render):
+    """Claim each page once, atomically with all parts of its grouped message."""
+    from postgres_storage import _connect
+
+    if not codes:
+        return set()
+    batch = f"digest|pages|{uuid.uuid4()}"
+    claimed = set()
+    with _connect() as connection:
+        # Share the photo sender's campaign identity. These are membership
+        # records, never pending messages. Sorted keys avoid lock inversion.
+        for code in sorted(codes):
+            row = connection.execute(
+                """
+                INSERT INTO public.alert_registry
+                    (alert_key, status, bot_id, reserved_at, details, updated_at)
+                VALUES (%s, 'reserved', %s, now(), %s::jsonb, now())
+                ON CONFLICT (alert_key) DO NOTHING RETURNING alert_key
+                """,
+                (PREFIX + "digest|quantity|" + code, TELEGRAM_SENDER_ID,
+                 json.dumps({"delivery": "grouped", "batch": PREFIX + batch})),
+            ).fetchone()
+            if row:
+                claimed.add(code)
+        if claimed:
+            messages = render(claimed)
+            if not messages:
+                raise ValueError("No digest rendered for claimed promotion pages.")
+            for index, message in enumerate(messages, start=1):
+                if not enqueue(f"{batch}|{index}", priority=-1, text=message, transaction=connection):
+                    raise RuntimeError("Could not queue the full promotion digest.")
+    return claimed
 
 
 def enqueue_digest(messages):
