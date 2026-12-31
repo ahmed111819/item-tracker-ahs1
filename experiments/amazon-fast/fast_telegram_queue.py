@@ -85,7 +85,16 @@ def suppress_legacy_quantity_notices():
             SET details = details || '{"delivery":"suppressed","reason":"campaign_grouping"}'::jsonb,
                 updated_at = now()
             WHERE status = 'reserved' AND details->>'delivery' = 'pending'
-              AND alert_key LIKE %s AND split_part(alert_key, '|', 3) = 'quantity_notice'
+              AND alert_key LIKE %s AND (
+                  split_part(alert_key, '|', 3) = 'quantity_notice'
+                  OR (split_part(alert_key, '|', 3) = 'coupon'
+                      AND split_part(alert_key, '|', 5) IN (
+                          'quantity_cash_promotion', 'quantity_price_offer', 'free_items_promotion',
+                          'quantity_promotion', 'bundle_offer', 'second_item_promotion',
+                          'partial_quantity_promotion', 'capped_quantity_promotion', 'quantity_tier_promotion'
+                      ) AND split_part(alert_key, '|', 9) ~ '^[0-9]+$'
+                      AND split_part(alert_key, '|', 9) <> '1')
+              )
             """,
             (PREFIX + "%",),
         ).rowcount
@@ -238,6 +247,14 @@ def telegram_payload(details, chat, thread, photo):
     return payload
 
 
+def telegram_request(details, chat, thread, photo):
+    payload = telegram_payload(details, chat, thread, photo)
+    if photo and isinstance(payload["photo"], bytes):
+        jpeg = payload.pop("photo")
+        return {"data": payload, "files": {"photo": ("campaign.jpg", jpeg, "image/jpeg")}}
+    return {"json": payload}
+
+
 def utc_timestamp(seconds):
     return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat(timespec="seconds")
 
@@ -293,6 +310,17 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
             continue
 
         attempts[key] += 1
+        if key.startswith(PREFIX + "digest|quantity|") and not details.get("text_only"):
+            from promotion_digest import campaign_photo
+            code = key.rsplit("|", 1)[-1]
+            try:
+                jpeg = campaign_photo(f"https://www.amazon.sa/promotion/psp/{code}")
+            except Exception as error:
+                print(f"Campaign screenshot {code} unavailable ({type(error).__name__}).")
+                jpeg = None
+            # Keep the screenshot local to this attempt. A pending notice from
+            # an earlier scanner version uses the same campaign key.
+            details = {**details, "image_url": jpeg}
         photo = bool(details["image_url"]) and not details.get("text_only")
         try:
             response = send(details, photo)
@@ -314,7 +342,7 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
             priority = details["priority"]
             label = f"{priority:.2f}% discount" if priority >= 0 else "promotion digest"
             if key.startswith(PREFIX + "digest|quantity|"):
-                label = f"quantity campaign {key.rsplit('|', 1)[-1]}"
+                label = f"quantity campaign {key.rsplit('|', 1)[-1]} photo={photo}"
             print(f"Telegram sent: {label}.", flush=True)
             continue
         reply_code = reply.get("error_code")
@@ -372,7 +400,7 @@ def main():
             method = "sendPhoto" if photo else "sendMessage"
             return session.post(
                 f"https://api.telegram.org/bot{token}/{method}",
-                json=telegram_payload(details, chat, thread, photo),
+                **telegram_request(details, chat, thread, photo),
                 timeout=20,
             )
 

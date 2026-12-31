@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from time import monotonic
 
+from deal_offer_rules import select_qualifying_offer
 from fast_telegram_queue import PREFIX
 
 FAST_PROMOTION_THRESHOLD = 30.0
@@ -25,6 +26,12 @@ class ProductAlert:
     @property
     def key(self):
         return f"{self.asin}|{self.kind}|{self.signature}"
+
+
+def select_individual_offer(deals, coupon_threshold, promotion_threshold):
+    """Quantity offers go through the campaign queue, even above the threshold."""
+    individual = [offer for offer in deals["offers"] if not offer["quantity_condition"]]
+    return select_qualifying_offer({"offers": individual}, coupon_threshold, promotion_threshold)
 
 
 def offer_signature(price, offer):
