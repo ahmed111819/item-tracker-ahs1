@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from promotion_digest import (
+    apply_promotion_page, banner_terms, read_campaign_header, scan_page,
     CACHE_SECONDS, Promotion, build_messages, load_discoveries, load_observed_asins,
     PRODUCT_MISS_SECONDS, PROMOTION_RESULTS, merge_product_misses, overlap_blocks,
     promotion_hint, promotion_link, record_promotion_links,
@@ -15,6 +16,37 @@ from scan_link_report import summarize
 
 
 class PromotionDigestTests(unittest.TestCase):
+    def test_verified_banner_tiers_replace_only_matching_ceiling(self):
+        title = "Up to 25% off if you qualify"
+        claim = "15% off any 2, 20% off any 3, 25% off any 5"
+        terms = banner_terms(title, claim)
+        self.assertEqual(terms, "Buy 2 Get 15%, Buy 3 Get 20%, Buy 5 Get 25%")
+        self.assertEqual(saving_for(terms, 30), (25, False))
+        for invalid in ("", claim + " with selected cards", "15% off any 2, 20% off any 3",
+                        "15% off any 2, 25% off any 2", "20% off any 2, 25% off any 1"):
+            self.assertEqual(banner_terms(title, invalid), title)
+        self.assertEqual(banner_terms("خصم حتى ٢٠٪", "١٥٪ على أي ١، ٢٠٪ على أي ٣"),
+                         "Buy 1 Get 15%, Buy 3 Get 20%")
+
+    def test_banner_survives_product_pagination_failure_and_explicit_expiry(self):
+        url = "https://www.amazon.sa/promotion/psp/A1Q0GS7CPKOSMO"
+        def collect(url, batch, remember, *, browser_channel, read_header):
+            self.assertIs(read_header, read_campaign_header)
+            remember("Buy 2 Get 15%, Buy 5 Get 25%", body, "Amazon.sa: Up to 25% off if you qualify")
+            raise RuntimeError("Could not load next batch")
+        with tempfile.TemporaryDirectory() as temp, patch("green_promotion_tracker.collect_products", collect):
+            output = Path(temp) / "page.jsonl"
+            body = "How to claim"
+            scan_page(url, output)
+            page = Promotion(url)
+            self.assertFalse(apply_promotion_page(page, output))
+            self.assertTrue(page.banner_read)
+            self.assertFalse(page.complete)
+            self.assertEqual(page.title, "Buy 2 Get 15%, Buy 5 Get 25%")
+            for body in ("Promotion has ended Terms", "انتهى العرض"):
+                scan_page(url, output)
+                self.assertTrue(apply_promotion_page(Promotion(url), output))
+
     def test_skip_five_percent_badges_in_fast_digest(self):
         for wording in ("Buy 2, save 5%", "Buy any 3, Get 5% off", "اشتر ٢، ووفر ٥٪"):
             with self.subTest(wording=wording):

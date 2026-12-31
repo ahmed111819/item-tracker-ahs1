@@ -1346,7 +1346,8 @@ def inspect_initial_empty_grid(page, url):
         return state
 
 
-def collect_products(url, on_batch, on_offer_title, browser_channel=None, *, observed_asins=None):
+def collect_products(url, on_batch, on_offer_title, browser_channel=None, *, observed_asins=None,
+                     read_header=None):
     products = {}
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, channel=browser_channel)
@@ -1374,9 +1375,12 @@ def collect_products(url, on_batch, on_offer_title, browser_channel=None, *, obs
             except PlaywrightTimeout:
                 pass  # Read the available cards or report the page error below.
 
-            offer_title, page_text = page.evaluate(
-                "() => [document.querySelector('h1')?.innerText?.trim() || '', document.body?.innerText || '']"
-            )
+            if read_header is not None:
+                offer_title, page_text = read_header(page)
+            else:
+                offer_title, page_text = page.evaluate(
+                    "() => [document.querySelector('h1')?.innerText?.trim() || '', document.body?.innerText || '']"
+                )
             on_offer_title(offer_title, page_text, page.title())
             empty_state = None
             for batch in range(100):

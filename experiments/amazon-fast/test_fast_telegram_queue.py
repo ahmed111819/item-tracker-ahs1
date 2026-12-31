@@ -87,6 +87,31 @@ class PageDigestTests(unittest.TestCase):
         self.assertNotIn("SAR 27", messages[0])
         self.assertIn("تعذر", messages[0])
 
+    def test_readable_seller_and_conditional_titles_survive_classification(self):
+        code = "A1H8DWUHCUOPBC"
+        page = Promotion("https://www.amazon.sa/promotion/psp/" + code,
+                         "10% off SAR 3.00 Purchase from this seller", complete=True)
+        messages = []
+        def capture(codes, render):
+            messages.extend(render(codes))
+            return codes
+
+        with patch("fast_telegram_queue.enqueue_page_digest", side_effect=capture):
+            queue_new_pages({code: page}, {code}, "1", False)
+            self.assertIn("خصم 10% على مشتريات بقيمة 3.00 ريال من هذا البائع", messages[0])
+            self.assertNotIn("تعذر", messages[0])
+            page.title = "Extra 15% off up to SAR 50.00 | Code:NEW15"
+            queue_new_pages({code: page}, {code}, "2", False)
+            self.assertIn("Code:NEW15", messages[1])
+            self.assertNotIn("تعذر", messages[1])
+            page.complete = False
+            page.banner_read = True
+            page.title = "Buy 2 Get 10%, Buy 3 Get 15%, Buy 5 Get 20%"
+            queue_new_pages({code: page}, {code}, "3", False)
+            self.assertIn("Buy 5 Get 20%", messages[2])
+            self.assertIn("تعذر استكمال قراءة منتجات", messages[2])
+            self.assertNotIn("تعذر قراءة التفاصيل", messages[2])
+
     def test_quantity_or_five_percent_cannot_fall_back_to_the_page_list(self):
         code = "A3B5D52TPMUQFP"
         page = Promotion("https://www.amazon.sa/promotion/psp/" + code, "", {"B000000001": ("X", 30)}, True)
