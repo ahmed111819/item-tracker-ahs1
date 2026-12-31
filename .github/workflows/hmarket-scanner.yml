@@ -46,56 +46,54 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Observe the HMarket page and its catalog requests on Windows
+      - name: Check two published HungerStation pages
         if: github.event_name == 'pull_request'
         run: |
           npm install --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
-          $ErrorActionPreference = 'Stop'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           @'
           import { chromium } from 'playwright-core';
-          const url = 'https://hungerstation.com/sa-ar/hmarket/category/%D9%81%D9%88%D8%A7%D9%83%D9%87-dad25a53-3951-4094-bfac-7799c2a716b3';
+          const host = 'https://hungerstation.com';
+          const addresses = {
+            regional_directory: host + encodeURI('/sa-ar/supermarkets/regions/الرياض/العمل'),
+            hmarket_snack_offers: host + encodeURI('/sa-ar/hmarket/category/عروض-التسالي-1b4d27ed-7520-4b4e-909d-71376cb05019'),
+          };
           const browser = await chromium.launch({ channel: 'chrome', headless: false });
           try {
-            console.log('CHROME', browser.version(), process.platform);
-            const context = await browser.newContext();
-            const page = await context.newPage();
-            const catalog = [];
-            const pending = [];
-            const summarize = async (response) => ({
-              status: response.status(),
-              type: (await response.headerValue('content-type'))?.split(';')[0],
-              challenge: (await response.headerValue('cf-mitigated')) === 'challenge',
-            });
-            page.on('response', response => {
-              const requestUrl = new URL(response.url());
-              if (requestUrl.origin === 'https://hungerstation.com' && requestUrl.pathname === '/cw-api/category-products') {
-                pending.push(summarize(response).then(result => catalog.push(result)));
+            for (const [name, url] of Object.entries(addresses)) {
+              const context = await browser.newContext();
+              try {
+                const page = await context.newPage();
+                const response = await page.goto(url, {waitUntil: 'commit', timeout: 20000});
+                if (!response) throw new Error('No document response');
+                const challenge = (await response.headerValue('cf-mitigated')) === 'challenge';
+                const status = response.status();
+                const summary = {status, challenge, contentType: await response.headerValue('content-type')};
+                if (!challenge && status === 200 && new URL(response.url()).origin === host) {
+                  await page.waitForLoadState('domcontentloaded', {timeout: 8000});
+                  Object.assign(summary, await page.evaluate(() => {
+                    const body = document.body.innerText;
+                    const links = [...document.querySelectorAll('a[href]')].map(a => a.getAttribute('href'));
+                    return {
+                      storesMentioned: ['هنقرستيشن ماركت', 'العثيم', 'بندة'].filter(store => body.includes(store)),
+                      productLinks: links.filter(href => /\/products?\//.test(href)).length,
+                      discountLabels: (body.match(/\d+%\s*off/gi) || []).length,
+                    };
+                  }));
+                }
+                console.log('PUBLIC_PAGE', name, JSON.stringify(summary));
+              } catch (error) {
+                console.log('PUBLIC_PAGE_ERROR', name, error.name);
+                process.exitCode = 1;
+              } finally {
+                await context.close();
               }
-            });
-            const response = await page.goto(url, { waitUntil: 'commit', timeout: 20000 });
-            if (!response) throw new Error('No document response');
-            const result = await summarize(response);
-            console.log('HMARKET_PAGE', JSON.stringify(result));
-            if (result.status === 200 && !result.challenge) {
-              await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
-              await Promise.all(pending);
-              console.log('HMARKET_API_OBSERVED', JSON.stringify(catalog));
-            } else {
-              console.log('HMARKET_API_SKIPPED', 'Public page did not open');
-              process.exitCode = 1;
             }
-            await page.screenshot({ path: 'hmarket-public.png', timeout: 3000 }).catch(() => {});
           } finally {
             await browser.close();
           }
           '@ | node --input-type=module -
           exit $LASTEXITCODE
-      - uses: actions/upload-artifact@v4
-        if: always() && github.event_name == 'pull_request'
-        with:
-          name: hmarket-public-page
-          path: hmarket-public.png
-          retention-days: 1
       - run: node --test tests/hmarket-scanner.test.mjs
       - run: bash -n scripts/setup-hmarket-state.sh
       - name: Scan the catalog without Telegram or price writes
