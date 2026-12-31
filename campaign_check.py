@@ -15,8 +15,8 @@ original = g.load_next_promotion_batch
 def checked(page,previous):
     if g.show_more_button(page) is None:
         page.evaluate("window.scrollTo(0,document.body.scrollHeight)")
-        page.wait_for_timeout(4500)
-        print("GRID",len(previous),page.locator("[data-asin]").count(),page.evaluate("document.body.innerText.slice(0,2100)"),page.evaluate("document.body.innerText.slice(-1800)"))
+        page.wait_for_timeout(6000)
+        print("GRID",len(previous),page.locator("[data-asin]").count(),page.evaluate("document.body.innerText.slice(0,2700)"),page.evaluate("document.body.innerText.slice(-1800)"))
         if page.evaluate(g.NEXT_PROMOTION_BATCH, previous): return True
     return original(page,previous)
 g.load_next_promotion_batch=checked
