@@ -55,8 +55,8 @@ jobs:
           import { chromium } from 'playwright-core';
           const host = 'https://hungerstation.com';
           const addresses = {
-            regional_directory: host + encodeURI('/sa-ar/supermarkets/regions/الرياض/العمل'),
-            hmarket_snack_offers: host + encodeURI('/sa-ar/hmarket/category/عروض-التسالي-1b4d27ed-7520-4b4e-909d-71376cb05019'),
+            othaim_produce: host + encodeURI('/sa-ar/supermarkets/al-othaim-65969/category/خضروات-وفواكه-طازجة-1b7be4db-e9c2-4dda-ae08-000a5b539e2c'),
+            panda_frozen: host + encodeURI('/sa-ar/supermarkets/panda-59709/category/الأطعمة-المجمدة-a43a2d27-5b5a-4d87-902d-85f758e7bd25'),
           };
           const browser = await chromium.launch({ channel: 'chrome', headless: false });
           try {
