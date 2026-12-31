@@ -37,7 +37,7 @@ permissions:
 jobs:
   verify:
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.send_alerts)
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       HMARKET_CATEGORY_URL: ${{ vars.HMARKET_CATEGORY_URL }}
@@ -50,17 +50,13 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           npm install --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
-          $ErrorActionPreference = 'Stop'
-          $ip = (Invoke-RestMethod -Uri 'https://api.ipify.org?format=json' -TimeoutSec 15).ip
-          $parsedIp = $null
-          if (-not [System.Net.IPAddress]::TryParse($ip, [ref]$parsedIp)) { throw 'Could not verify runner egress address' }
-          Write-Output "EGRESS_IPV4 $parsedIp (ipify)"
-          $script = 'check-hmarket-public.mjs'
-          $source = Get-Content -LiteralPath $script -Raw
-          if ([regex]::Matches($source, 'headless: true').Count -ne 1) { throw 'Unexpected Chrome launch settings' }
-          $source.Replace('headless: true', 'headless: false') | Set-Content -LiteralPath $script -Encoding utf8
-          node $script
-          exit $LASTEXITCODE
+          ip=$(curl --fail --silent --show-error --max-time 15 'https://api.ipify.org?format=json' | node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).ip')
+          node -e 'if (require("node:net").isIP(process.argv[1]) !== 4) process.exit(1)' "$ip"
+          printf 'EGRESS_IPV4 %s (ipify)\n' "$ip"
+          script=check-hmarket-public.mjs
+          test "$(grep -Fc 'headless: true' "$script")" -eq 1
+          sed -i 's/headless: true/headless: false/' "$script"
+          xvfb-run -a node "$script"
       - uses: actions/upload-artifact@v4
         if: always() && github.event_name == 'pull_request'
         with:
