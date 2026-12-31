@@ -21,15 +21,18 @@ try {
       page.on('response', response => {
         if (response.request() === firstRequest) firstResponse = response;
       });
-      await page.goto(url, { waitUntil: 'commit', timeout: 20000 });
-      if (!firstResponse || firstRequest.method() !== 'GET' || firstRequest.url() !== url) {
+      const response = await page.goto(url, { waitUntil: 'commit', timeout: 20000 });
+      if (!response || !firstResponse || firstRequest.method() !== 'GET' || firstRequest.url() !== url) {
         throw new Error('Unexpected first request');
       }
-      const status = firstResponse.status();
-      const type = (await firstResponse.headerValue('content-type'))?.split(';')[0] || 'unknown';
-      const challenge = (await firstResponse.headerValue('cf-mitigated')) === 'challenge';
-      console.log('CHROME_DIRECT', store, 'first=GET', status, type, 'challenge=' + challenge);
+      const status = response.status();
+      console.log('CHROME_FIRST', store, firstRequest.method(), firstResponse.status(),
+        firstResponse.statusText(), 'sameUrl=' + (response.url() === url));
+      const type = (await response.headerValue('content-type'))?.split(';')[0] || 'unknown';
+      const challenge = (await response.headerValue('cf-mitigated')) === 'challenge';
+      console.log('CHROME_FINAL', store, status, type, 'challenge=' + challenge);
       if (store === 'hmarket') {
+        await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
         await page.screenshot({ path: 'hmarket-public.png', timeout: 5000 })
           .catch(error => console.warn('Screenshot unavailable', error.name));
       }
@@ -37,7 +40,7 @@ try {
         process.exitCode = 1;
         continue;
       }
-      const data = await firstResponse.json();
+      const data = await response.json();
       const items = Array.isArray(data?.items) ? data.items : [];
       const priced = items.filter(item => Number.isFinite(item?.price)).length;
       console.log('CHROME_ITEMS', store, JSON.stringify({
