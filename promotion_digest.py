@@ -58,17 +58,18 @@ PRODUCT_PROMOTION_LINKS = (
     '#promotions_feature_div a[href*="/promotion/psp/"], '
     '[id^="promoMessage"] a[href*="/promotion/psp/"]'
 )
-FIVE_PERCENT = r"(?:5(?:\.0+)?\s*%|%\s*5(?:\.0+)?)"
-FIVE_PERCENT_TERMS = re.compile(
-    rf"(?:{FIVE_PERCENT}\s+off\s+promotion available|(?:buy\s+(?:any\s+)?\d+(?:\s+(?:items?|or more))?[,،]?\s*(?:and\s+)?)?"
-    rf"(?:save|get(?:\s+extra)?)\s+{FIVE_PERCENT}(?:\s+off)?"
-    rf"(?:\s+(?:at checkout|on (?:any )?\d+(?: or more)?))?"
-    rf"|(?:اشتر(?:ي)?\s+\d+(?:\s+(?:قطع|منتجات|أو أكثر|او اكثر))?[,،]?\s*و?)?"
-    rf"(?:خصم(?:\s+إضافي)?|وفر)\s+{FIVE_PERCENT}"
-    rf"(?:\s+(?:عند الدفع|على (?:أي من )?\d+(?: أو أكثر)?))?)"
-    r"(?:\s*(?:خصم من أمازون|الشروط)\s*)*\.?",
-    re.I,
-)
+PERCENTAGES = re.compile(r'(\d+(?:\.\d+)?)\s*%|%\s*(\d+(?:\.\d+)?)')
+
+
+def only_low_rates(title):
+    """Keep mixed tiers when at least one advertised rate exceeds the cutoff."""
+    rates = PERCENTAGES.findall(title)
+    return bool(rates) and all(number(a or b) < MIN_RATE for a, b in rates)
+
+
+def low_basket_rate(offer):
+    return (offer_rate(offer) < MIN_RATE
+            or offer["stated_discount_percent"] < MIN_RATE)
 
 
 @dataclass
@@ -107,7 +108,7 @@ def promotion_hint(text):
             badge = OFFER_HINT.search(tail)
             if badge:
                 label = tail[badge.start():].strip()
-        if len(label) <= 180 and OFFER_HINT.match(label) and not FIVE_PERCENT_TERMS.fullmatch(label):
+        if len(label) <= 180 and OFFER_HINT.match(label) and not only_low_rates(label):
             return label.casefold()
     return ""
 
@@ -134,8 +135,8 @@ def record_promotion_links(bot_id, snapshots):
             if link:
                 has_link = True
                 label = clean_offer_title(label)
-                confirmed_five = label if FIVE_PERCENT_TERMS.fullmatch(label) else ""
-                rows.append((link[1], asin, title, price, confirmed_five))
+                confirmed_low = label if only_low_rates(label) else ""
+                rows.append((link[1], asin, title, price, confirmed_low))
         if not has_link and (hint := promotion_hint(card.get("text"))):
             candidates.append((asin, title, price, hint))
     if asins:
@@ -452,7 +453,7 @@ def watch_discoveries(folder):
                 return
             saved = cache.get(code)
             if (code in attempted or (saved and time.time() - saved["checked_at"] < CACHE_SECONDS)
-                    or FIVE_PERCENT_TERMS.fullmatch(clean_offer_title(offer.title))):
+                    or only_low_rates(clean_offer_title(offer.title))):
                 continue
             attempted.add(code)
             print(f"Reading discovered promotion during scanner run: {code}")
@@ -496,7 +497,7 @@ def complete_discoveries(promotions, results=None):
 
     def fetch(entry):
         code, offer = entry
-        if offer.complete or FIVE_PERCENT_TERMS.fullmatch(clean_offer_title(offer.title)):
+        if offer.complete or only_low_rates(clean_offer_title(offer.title)):
             return None
         prefetched = results / f"{code}.jsonl" if results is not None else None
         if prefetched is not None and prefetched.exists():
@@ -552,7 +553,7 @@ def saving_for(title, price):
 
 
 def campaign_quantity_alerts(promotions, observed_asins):
-    """One group per verified campaign, regardless of product or savings rate."""
+    """One group per verified campaign with eligible basket savings."""
     from fast_product_alerts import ProductAlert
 
     for code, campaign in promotions.items():
@@ -568,7 +569,7 @@ def campaign_quantity_alerts(promotions, observed_asins):
             if deals["unrecognized"]:
                 continue
             for offer in deals["offers"]:
-                if not offer["quantity_condition"] or 5 in (offer["discount_percent"], offer["stated_discount_percent"]):
+                if not offer["quantity_condition"] or low_basket_rate(offer):
                     continue
                 previous = notices.get(asin)
                 if previous is None or offer_rate(offer) > offer_rate(previous.offer):
@@ -723,7 +724,7 @@ def build_messages(promotions, run_number, partial_run=False, *,
     discoveries = [
         offer for code, offer in promotions.items()
         if (discovered_codes is None or code in discovered_codes)
-        and not FIVE_PERCENT_TERMS.fullmatch(clean_offer_title(offer.title))
+        and not only_low_rates(clean_offer_title(offer.title))
     ]
     coverage = sum(not offer.complete for offer in discoveries)
     run_label = f" · التشغيل {html.escape(run_number)}" if run_number else ""
@@ -749,32 +750,45 @@ def build_messages(promotions, run_number, partial_run=False, *,
 
 
 def queue_new_pages(promotions, discovered_codes, run_number, partial_run):
-    """Keep incomplete pages retryable and separate from product overlap alerts."""
+    """List a failed page once without advertising unverified terms."""
     from fast_telegram_queue import enqueue_page_digest
 
     candidates = set()
+    unreadable = set()
     for code in discovered_codes:
         offer = promotions[code]
         title = clean_offer_title(offer.title)
         link = promotion_link(offer.url)
-        if not offer.complete or not title or not link or link[0] != code:
+        if not link or link[0] != code:
             continue
-        rates = re.findall(r'(\d+(?:\.\d+)?)\s*%|%\s*(\d+(?:\.\d+)?)', title)
-        if FIVE_PERCENT_TERMS.fullmatch(title) or (rates and all(number(a or b) == 5 for a, b in rates)):
+        if only_low_rates(title):
             continue
-        # A quantity page skipped for a blocked product, a missing price or
-        # an effective 5% must never fall back to the generic list.
-        price = max((number(p) for _, p in offer.products.values() if number(p)), default=None)
-        if not price and re.search(r'\b(?:buy|purchase|get any)\b|اشتر|بسعر|\d+\s+for\s+', title, re.I):
-            continue
+        prices = {number(p) for _, p in offer.products.values()} - {None, 0}
+        price = max(prices, default=None)
         parsed = classify_offers(price, None, title, estimate_campaign_basket=True)
-        if (any(item["quantity_condition"] for item in parsed["offers"])
-                or any(x["reason"] == "missing_price_or_invalid_equation" for x in parsed["unrecognized"])):
+        if parsed["offers"] and all(low_basket_rate(item) for item in parsed["offers"]):
+            # A fixed saving can exceed the cutoff on a cheaper eligible item.
+            if not any(not low_basket_rate(item) for p in prices - {price}
+                       for item in classify_offers(p, None, title, estimate_campaign_basket=True)["offers"]):
+                continue
+        if CAPPED_RATE.fullmatch(title) and prices:
+            best = saving_for(title, min(prices))
+            if best and best[0] < MIN_RATE:
+                continue
+        known_rate = FLAT_RATE.fullmatch(title) or (prices and CAPPED_RATE.fullmatch(title))
+        if not offer.complete or not title or (parsed["unrecognized"] and not known_rate):
+            # A failed read gets a link, never a claim based on partial terms.
+            # Keep the same identity as a later photo or a successful scan.
+            unreadable.add(code)
+        elif any(item["quantity_condition"] for item in parsed["offers"]):
             continue
         candidates.add(code)
 
     def render(codes):
-        pages = {code: promotions[code] for code in sorted(codes)}
+        pages = {}
+        for code in sorted(codes):
+            offer = promotions[code]
+            pages[code] = offer if code not in unreadable else Promotion(offer.url, "رابط العرض · تعذر قراءة التفاصيل")
         messages = build_messages(pages, run_number, partial_run, observed_asins=set())
         return [message_prefix() + message for message in messages]
 
