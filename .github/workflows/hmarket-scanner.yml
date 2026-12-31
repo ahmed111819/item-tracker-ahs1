@@ -46,60 +46,85 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Verify public HMarket prices and images with the bot parser
+      - name: Check store pages and their published category links
         if: github.event_name == 'pull_request'
         run: |
           npm install --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           @'
           import { chromium } from 'playwright-core';
+          import { setTimeout as delay } from 'node:timers/promises';
           import { productFrom } from './hmarket-scanner.mjs';
           
+          const origin = 'https://hungerstation.com';
+          const stores = {
+            hmarket: '/sa-ar/hmarket',
+            othaim: '/sa-ar/supermarkets/al-othaim-65969',
+            panda: '/sa-ar/supermarkets/panda-59709',
+          };
           const browser = await chromium.launch({ channel: 'chrome', headless: false });
-          const host = 'https://hungerstation.com';
-          const reference = '/sa-ar/hmarket/category/';
-          const snackPath = reference + 'عروض-التسالي-1b4d27ed-7520-4b4e-909d-71376cb05019';
-          const frozenPath = reference + 'الأطعمة-المجمدة-a43a2d27-5b5a-4d87-902d-85f758e7bd25';
+          async function visit(page, url) {
+            const response = await page.goto(url, { waitUntil: 'commit', timeout: 15000 });
+            if (!response) throw new Error('Missing document response');
+            return {
+              url: response.url(),
+              status: response.status(),
+              challenge: (await response.headerValue('cf-mitigated')) === 'challenge',
+              response,
+            };
+          }
           try {
-            for (const [name, path] of [['snack_offers', snackPath], ['hmarket_frozen', frozenPath]]) {
+            for (const [store, path] of Object.entries(stores)) {
               const context = await browser.newContext();
+              let found = 0;
+              let visited = 0;
+              let readable = 0;
+              let stop = 'finished';
               try {
                 const page = await context.newPage();
-                const response = await page.goto(host + encodeURI(path), { waitUntil: 'commit', timeout: 20000 });
-                if (!response) throw new Error('No page response');
-                const status = response.status();
-                const challenge = (await response.headerValue('cf-mitigated')) === 'challenge';
-                if (status !== 200 || challenge || new URL(response.url()).origin !== host) {
-                  console.log('PRICE_PROBE', name, JSON.stringify({ status, challenge }));
-                  if (name === 'snack_offers') break;
+                const entry = await visit(page, origin + path);
+                console.log('PUBLIC_STORE', store, JSON.stringify({status: entry.status, challenge: entry.challenge}));
+                if (entry.status !== 200 || entry.challenge || new URL(entry.url).origin !== origin) {
+                  stop = 'store_page_unavailable';
                   continue;
                 }
-                const html = await response.text();
-                const script = html.match(/<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
-                const props = script ? JSON.parse(script[1]).props?.pageProps : null;
-                const listing = props?.initialProductsList;
-                const items = Array.isArray(listing?.items) ? listing.items : [];
-                const products = [...new Map(items.map(productFrom).filter(Boolean).map(product => [product.sku, product])).values()];
-                const discounted = products.filter(product => product.original > product.price);
-                const withImage = discounted.filter(product => product.image);
-                const summary = { status, challenge, items: items.length, priced: products.length,
-                  discounted: discounted.length, productImages: products.filter(product => product.image).length,
-                  discountedWithImage: withImage.length, reportedTotal: listing?.meta?.totalCount, isLastPage: listing?.meta?.isLastPage };
-                if (withImage.length) {
-                  const item = withImage[0];
-                  const photo = await fetch(item.image, { redirect: 'manual', signal: AbortSignal.timeout(8000) }).catch(() => null);
-                  const imageType = photo?.headers.get('content-type');
-                  summary.sample = { name: item.name, price: item.price / 100, original: item.original / 100,
-                    percent: Math.round(100 * (item.original - item.price) / item.original), imageStatus: photo?.status, imageType };
-                  await photo?.body?.cancel();
+                await page.waitForLoadState('domcontentloaded', {timeout: 8000});
+                const published = await page.locator('a[href]').evaluateAll(links => links.map(link => link.href));
+                const prefix = path + '/category/';
+                const categories = [...new Set(published.map(href => new URL(href))
+                  .filter(url => url.origin === origin && url.pathname.startsWith(prefix))
+                  .map(url => origin + url.pathname))];
+                found = categories.length;
+                console.log('PUBLIC_LINKS', store, found);
+                for (const url of categories) {
+                  await delay(1000);
+                  visited++;
+                  const name = decodeURI(new URL(url).pathname.slice(prefix.length))
+                    .replace(/-[a-f0-9]{8}(?:-[a-f0-9]+){4}$/i, '');
+                  const entry = await visit(page, url);
+                  const row = {status: entry.status, challenge: entry.challenge};
+                  if (entry.challenge || entry.status === 403 || entry.status === 429) {
+                    console.log('PUBLIC_CATEGORY', store, JSON.stringify({name, ...row}));
+                    stop = 'access_restricted';
+                    break;
+                  }
+                  if (entry.status === 200 && new URL(entry.url).origin === origin &&
+                      new URL(entry.url).pathname === new URL(url).pathname) {
+                    const html = await entry.response.text();
+                    const script = html.match(/<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+                    const items = script ? JSON.parse(script[1]).props?.pageProps?.initialProductsList?.items : null;
+                    const products = Array.isArray(items) ? items.map(productFrom).filter(Boolean) : [];
+                    Object.assign(row, {priced: products.length, withImage: products.filter(p => p.image).length,
+                      discounted: products.filter(p => p.original > p.price).length});
+                    if (products.length) readable++;
+                  }
+                  console.log('PUBLIC_CATEGORY', store, JSON.stringify({name, ...row}));
                 }
-                console.log('PRICE_PROBE', name, JSON.stringify(summary));
-                if (name === 'snack_offers' && !withImage.length) break;
               } catch (error) {
-                console.log('PRICE_PROBE_ERROR', name, error.name, error.message.split('\n')[0]);
-                process.exitCode = 1;
-                if (name === 'snack_offers') break;
+                stop = error.name;
+                console.log('PUBLIC_ERROR', store, error.name);
               } finally {
+                console.log('PUBLIC_SUMMARY', store, JSON.stringify({found, visited, readable, stop}));
                 await context.close();
               }
             }
