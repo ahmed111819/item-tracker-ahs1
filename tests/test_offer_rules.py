@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from deal_parser_v2 import classify_deals
-from deal_offer_rules import select_qualifying_offer, record_unrecognized
+from deal_offer_rules import classify_offers, select_qualifying_offer, record_unrecognized
 
 
 def read(text, price=20):
@@ -14,6 +14,69 @@ def read(text, price=20):
 
 
 class OfferRulesTests(unittest.TestCase):
+    def test_product_page_badges_keep_payment_restrictions_separate(self):
+        bank = ' Sign in to redeem. Savings 20% max SAR 175 on Tasheel Credit Cards.'
+        for label, kind, price in (
+            ('Save 18% at checkout Shop qualifying items', 'checkout_promotion', 16.4),
+            ('Savings Get 2 for the price of 1 Shop qualifying items', 'quantity_price_offer', 20),
+            ('Coupon: Apply SAR2 coupon Terms', 'cash_coupon', 18),
+            ('Coupon: Apply 10% coupon Shop items | Terms', 'percent_coupon', 18),
+        ):
+            with self.subTest(label=label):
+                deals = read(label + bank)
+                self.assertEqual([(o['type'], o['pay_price']) for o in deals['offers']], [(kind, price)])
+                self.assertTrue(deals['unrecognized'])
+
+    def test_campaign_label_is_not_a_quantity(self):
+        for text in ('Save 15% on 15%', 'Save 6% on 20OFF', 'Save 15% on 12-8',
+                     'Save 6% on 2026 New Hot Sale 12-8', 'خصم ١٥٪ على ١٥٪'):
+            with self.subTest(text=text):
+                self.assertFalse(read(text)['offers'])
+        for tail in ('SAR 50 delivery 11 - 13 JanShips from outside KSA',
+                     'FREE deliveryThis item will be released on December 6, 2027'):
+            self.assertEqual(read('Save 5% on any 2 or more ' + tail)['promotion']['quantity'], 2)
+        self.assertEqual(read('Save 15% on 3+')['promotion']['quantity'], 3)
+
+    def test_quantity_ladder_from_product_page(self):
+        deals = read('Save 5% on any 3 or more Shop qualifying items '
+                     'Save 6% on any 4 or more Shop qualifying items '
+                     'Save 7% on any 5 or more Shop qualifying items')
+        self.assertEqual([(o['quantity'], o['pay_price']) for o in deals['offers']],
+                         [(3, 57), (4, 75.2), (5, 93)])
+        self.assertFalse(deals['unrecognized'])
+
+    def test_verified_campaign_estimates_are_separate_from_product_alerts(self):
+        for label, rate, basket in (
+            ('Buy 2, save 50% on 1.', 50, 25),
+            ('Save 12% on 1 when you buy 2', 12, 6),
+            ('خصم ٤٠٪ على ١ عند شراء ٢', 40, 20),
+        ):
+            with self.subTest(label=label):
+                self.assertFalse(read(label)['offers'])
+                deals = classify_offers(50, None, label, estimate_campaign_basket=True)
+                self.assertFalse(deals['unrecognized'])
+                [offer] = deals['offers']
+                self.assertTrue(offer['equal_price_assumption'])
+                self.assertEqual(offer['stated_discount_percent'], rate)
+                self.assertEqual(offer['discount_percent'], basket)
+                self.assertEqual(offer['pay_price'], 100 - basket)
+        self.assertFalse(classify_offers(50, None, 'Buy 2, save 50% on 1 with credit card',
+                                         estimate_campaign_basket=True)['offers'])
+
+    def test_inverted_partial_and_conditional_discounts(self):
+        for label in ('Save 50% on 1 when you buy 2', 'وفر ٥٠٪ على ١ عند شراء ٢'):
+            deals = read(label)
+            self.assertFalse(deals['offers'])
+            self.assertEqual(deals['unrecognized'][0]['maximum_basket_discount_percent'], 25)
+        for label in ('Up to 50% off if you qualify Shop qualifying items',
+                      'Buy 3 get 40% off if you qualify',
+                      'Buy 2 save 50% off | Code:NEW50',
+                      'Buy 2 save 50% with credit cards',
+                      'Save 40% promo code: NEW40 Shop items',
+                      'Save 50% on any 2 or more Shop qualifying items with bank card',
+                      'Prime Savings Save 50% at checkout Shop qualifying items'):
+            self.assertFalse(read(label)['offers'])
+
     def test_full_stop_in_real_beauty_card(self):
         text = (
             "4.24.2 out of 5 stars (620) 1K+ bought in past monthPrice, product page "
@@ -78,6 +141,41 @@ class OfferRulesTests(unittest.TestCase):
                      "Get 3 for 2 on eligible items", "SAR 20.03 for 2FREE delivery"):
             with self.subTest(text=text):
                 self.assertIsNone(select_qualifying_offer(read(text, 119), 30, 30))
+
+    def test_public_offer_variations(self):
+        for text, kind, quantity, payable in (
+            ('Buy 2 + 1 Free', 'free_items_promotion', 3, 60),
+            ('2+1 Free', 'free_items_promotion', 3, 60),
+            ('اشتر قطعتين والثالثة مجاناً', 'free_items_promotion', 3, 60),
+            ('اشتر ٢ واحصل على الثالثة مجانا', 'free_items_promotion', 3, 60),
+            ('Buy 3, Save SR 27.00', 'quantity_cash_promotion', 3, 63),
+            ('Get SAR 27 off when you buy 3', 'quantity_cash_promotion', 3, 63),
+            ('15% off at checkout', 'checkout_promotion', 1, 25.5),
+            ('Get 15% off at checkout', 'checkout_promotion', 1, 25.5),
+            ('Coupon: SAR 15 off', 'cash_coupon', 1, 15),
+            ('Save SAR 15 when you spend SAR 100', 'spend_tier_promotion', 1, 85),
+            ('وفر ١٥ ريال عند شراء منتجات بقيمة ١٠٠ ريال', 'spend_tier_promotion', 1, 85),
+        ):
+            with self.subTest(text=text):
+                [offer] = read(text, 30)['offers']
+                self.assertEqual((offer['type'], offer['quantity'], offer['pay_price']), (kind, quantity, payable))
+
+    def test_featured_offer_is_separate_from_alternate_seller(self):
+        primary = 'Price, product page SAR 11.61SAR11.61 '
+        other = 'Add to cartMore Buying ChoicesSAR 7.69 Another way to buy Price, product page SAR 7.69'
+        [offer] = read(primary + 'Get any 3 for SAR 30.00 FREE delivery ' + other, 11.61)['offers']
+        self.assertEqual((offer['quantity'], offer['pay_price'], offer['discount_percent']), (3, 30, 13.87))
+        self.assertFalse(read(primary + other + ' Save 50% with coupon', 11.61)['offers'])
+
+    def test_attached_conditions_and_ambiguous_discounts_need_review(self):
+        for text in ('Buy 2 save 40% with coupon', 'Save 30% with coupon when you buy 3',
+                     '15% off promotion available', '18% off SAR 12.00 Purchase from this seller',
+                     'Buy 2 get 1 free gift', '2+1 free with bank card',
+                     'Get 50% off at checkout with bank card', 'Buy 2 + 1 free on selected items'):
+            with self.subTest(text=text):
+                deals = read(text, 30)
+                self.assertFalse(deals['offers'])
+                self.assertTrue(deals['unrecognized'])
 
     def test_quantity_price_and_free_item_equations(self):
         cases = [
