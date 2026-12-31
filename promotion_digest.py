@@ -15,7 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from deal_offer_rules import classify_offers, number, offer_rate
+from deal_offer_rules import OTHER_SELLERS, PRICE_LABEL, classify_offers, number, offer_rate
 from deal_parser_v2 import normalize_text
 
 PROMOTION_PATH = re.compile(r"(/-/[a-z]{2})?/promotion/psp/([A-Z0-9]{8,24})/?", re.I)
@@ -44,11 +44,13 @@ PRODUCT_LOOKUP_SECONDS = 20
 PRODUCT_MISS_SECONDS = 90 * 60
 PRODUCT_MISSES_FILE = "product-link-misses.jsonl"
 OFFER_HINT = re.compile(
-    r"^(?:"
     r"(?:save|get\s+extra|وفر|خصم(?:\s+يصل\s+إلى)?)\s*(?:\d+(?:\.\d+)?\s*%|%\s*\d+)"
-    r"|(?:save|وفر|خصم)\s*(?:SAR\s*)?\d+(?:\.\d+)?\s*(?:ريال|SAR)?\s*(?:on|when|على|عند)"
-    r"|(?:buy|purchase|get|اشتر(?:ي)?|احصل\s+على)\s+(?:any\s+)?\d+\b"
-    r")",
+    r"|(?:save|get|وفر|خصم)\s*(?:SAR|SR)?\s*\d+(?:\.\d+)?\s*(?:ريال|SAR|SR)?\s*(?:off\s+)?(?:on|when|على|عند)"
+    r"|(?:buy|purchase|get|اشتر(?:ي)?|احصل\s+على)\s+(?:any\s+)?(?:\d+|one|two|three|قطعتين|منتجين|ثلاثة?)\b"
+    r"|(?<![\d.,])\d+\s*(?:for\s+(?:the\s+price\s+of\s+)?|بسعر\s*|بثمن\s*)\d+(?![\d.])"
+    r"|(?<![\d.,])\d+\s*(?:for|بسعر|مقابل)\s*(?:(?:SAR|SR)\s*\d+|\d+(?:\.\d+)?\s*(?:ريال|SAR|SR))"
+    r"|(?<![\d.,])\d+\s*\+\s*\d+\s*(?:free|مجانا|مجانية)"
+    r"|(?<![\d.,])\d+(?:\.\d+)?\s*%\s*off\s+(?:promotion available|SAR\s*[\d,.]+\s+purchase from this seller)",
     re.I,
 )
 PRODUCT_PROMOTION_LINKS = (
@@ -58,7 +60,7 @@ PRODUCT_PROMOTION_LINKS = (
 )
 FIVE_PERCENT = r"(?:5(?:\.0+)?\s*%|%\s*5(?:\.0+)?)"
 FIVE_PERCENT_TERMS = re.compile(
-    rf"(?:(?:buy\s+(?:any\s+)?\d+(?:\s+(?:items?|or more))?[,،]?\s*(?:and\s+)?)?"
+    rf"(?:{FIVE_PERCENT}\s+off\s+promotion available|(?:buy\s+(?:any\s+)?\d+(?:\s+(?:items?|or more))?[,،]?\s*(?:and\s+)?)?"
     rf"(?:save|get(?:\s+extra)?)\s+{FIVE_PERCENT}(?:\s+off)?"
     rf"(?:\s+(?:at checkout|on (?:any )?\d+(?: or more)?))?"
     rf"|(?:اشتر(?:ي)?\s+\d+(?:\s+(?:قطع|منتجات|أو أكثر|او اكثر))?[,،]?\s*و?)?"
@@ -94,13 +96,15 @@ def promotion_link(url):
 
 def promotion_hint(text):
     """Find a badge worth inspecting without inferring a campaign from the wording."""
-    for line in (text or "").splitlines():
+    primary = OTHER_SELLERS.split(text or "", maxsplit=1)[0]
+    for line in (primary if PRICE_LABEL.search(primary) else text or "").splitlines():
         label = clean_offer_title(line)
         # Fast cards flatten the badge between the price and delivery text.
-        if re.search(r'price,\s*product page|السعر[،,]\s*صفحة المنتج', label, re.I):
-            tail = re.split(r'price,\s*product page|السعر[،,]\s*صفحة المنتج', label, flags=re.I)[-1]
+        if PRICE_LABEL.search(label):
+            tail = PRICE_LABEL.split(label, maxsplit=2)[1]
+            tail = OTHER_SELLERS.split(tail, maxsplit=1)[0]
             tail = re.split(r'(?:free\s+)?delivery|add to cart|توصيل مجاني|إضافة إلى عربة', tail, flags=re.I)[0]
-            badge = re.search(r'(?:buy|purchase|get|اشتر(?:ي)?|احصل على)\s+(?:any\s+)?\d+|(?:save|وفر|خصم)\s*(?:SAR\s*)?\d+', tail, re.I)
+            badge = OFFER_HINT.search(tail)
             if badge:
                 label = tail[badge.start():].strip()
         if len(label) <= 180 and OFFER_HINT.match(label) and not FIVE_PERCENT_TERMS.fullmatch(label):
@@ -560,7 +564,7 @@ def campaign_quantity_alerts(promotions, observed_asins):
         for asin, (title, price) in campaign.products.items():
             if not number(price) or not re.fullmatch(r"[A-Z0-9]{10}", asin):
                 continue
-            deals = classify_offers(price, None, wording)
+            deals = classify_offers(price, None, wording, estimate_campaign_basket=True)
             if deals["unrecognized"]:
                 continue
             for offer in deals["offers"]:

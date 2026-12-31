@@ -19,8 +19,8 @@ ITEM = r"(?:items?|products?|units?|pieces?|قطعة|قطع|القطع|منتج|
 BUY = r"(?:buy|purchase|اشتر(?:ي|ِ)?|اشتري|اشتري|شراء)"
 GET = r"(?:get|receive|واحصل(?:\s+عل[ىي])?|احصل(?:\s+عل[ىي])?|وخذ)"
 COUPON = r"(?:coupon|voucher|(?:ال)?قسيم[ةه]|كوبون)"
-CURRENCY = r"(?:SAR|ريال(?:ا)?(?:\s*سعودي(?:ا)?)?|ر\.?\s*س\.?|﷼)"
-UNVERIFIED_TERMS = re.compile(r"\b(?:up to|maximum|max\.?|bank|cardholders?|subscribe|subscription|cashback|prime|selected|minimum|members?\s+only|per\s+(?:item|unit)|each|first\s+order|new\s+customers?|exclusively|app\s+only|with\s+code|promo\s+code|tasheel|eligible|different|cheapest|lowest)\b|حتى|بحد\s*(?:اقصى|أقصى)|بنك|بطاقة|اشتراك|استرداد|برايم|مختار|مؤهل|الارخص|الأرخص|الاقل|الأقل|لكل\s*(?:قطعة|منتج)|الحد\s*الأدنى|لأول\s*طلب|رمز\s*الخصم", re.I)
+CURRENCY = r"(?:SAR|SR|ريال(?:ا)?(?:\s*سعودي(?:ا)?)?|ر\.?\s*س\.?|﷼)"
+UNVERIFIED_TERMS = re.compile(r"\b(?:up to|if you qualify|credit cards?|code(?=\s*:)|maximum|max\.?|bank|cardholders?|subscribe|subscription|cashback|prime|selected|minimum|members?\s+only|per\s+(?:item|unit)|each|first\s+order|new\s+customers?|exclusively|app\s+only|with\s+code|promo\s+code|tasheel|eligible|different|cheapest|lowest)\b|حتى|بحد\s*(?:اقصى|أقصى)|بنك|بطاقة|اشتراك|استرداد|برايم|مختار|مؤهل|الارخص|الأرخص|الاقل|الأقل|لكل\s*(?:قطعة|منتج)|الحد\s*الأدنى|لأول\s*طلب|رمز\s*الخصم", re.I)
 _REPORTED = set()
 _MISSED_BUNDLES = set()
 _BUNDLE_HINT = re.compile(r'\d{1,2}\s*(?:for\s+(?:the\s+price\s+of\s+)?|بسعر\s*|بثمن\s*)\d{1,2}(?![\d.])', re.I)
@@ -32,7 +32,8 @@ OFFER_END = (
     r'(?:ال)?توصيل\s+مجاني|شحن\s+مجاني|إضافة\s+إلى\s+عربة|غدا\b))'
 )
 # Shipping qualifiers belong to delivery, not to the preceding offer.
-DELIVERY = re.compile(r'(?:FREE\s+)?(?:delivery|shipping)\b|(?:ال)?توصيل\s+مجاني|شحن\s+مجاني', re.I)
+DELIVERY = re.compile(rf'(?:FREE\s+|{CURRENCY}\s*{AMOUNT}\s+)?(?:delivery|shipping)(?:\b|(?=This item|Temporarily))|(?:ال)?توصيل\s+مجاني|شحن\s+مجاني', re.I)
+OTHER_SELLERS = re.compile(r'more buying choices|another way to buy|خيارات شراء أخرى|طرق أخرى للشراء', re.I)
 PRICE_LABEL = re.compile(r'price,\s*product page|السعر[،,]\s*صفحة المنتج', re.I)
 MORE = r'(?:\+|or\s+more|أو\s*أكثر|او\s*اكثر|فأكثر)'
 ANY = r'(?:any\s+|أي\s*(?:من\s*)?)?'
@@ -121,10 +122,16 @@ def calculated(kind, description, unit, quantity=1, *, paid_quantity=None,
                 quantity_condition=int(qty) > 1, equal_price_assumption=int(qty) > 1)
 
 
-def classify_offers(current_price, reference_price, card_text, *, regular_price_verified=True):
+def classify_offers(current_price, reference_price, card_text, *, regular_price_verified=True,
+                    estimate_campaign_basket=False):
     # Preserve sentence boundaries before whitespace normalization. A percent
     # elsewhere in a card must never be attributed to a nearby coupon marker.
     raw = str(card_text or '')
+    # Prices and badges after another seller's heading do not belong to the
+    # featured price. Preserve a lone price card following a seller list.
+    primary = OTHER_SELLERS.split(raw, maxsplit=1)[0]
+    if PRICE_LABEL.search(primary):
+        raw = primary
     # Amazon may wrap an attached coupon phrase onto two adjacent lines.
     raw = re.sub(rf'(%|{CURRENCY})\s*\n\s*((?:with|مع|باستخدام)\s*(?:a\s+|the\s+)?{COUPON})', r'\1 \2', raw, flags=re.I)
     raw = re.sub(rf'({COUPON}\s*(?:خصم|بقيمة|بخصم|of|for)?)[ \t]*\n\s*(?=\d)', r'\1 ', raw, flags=re.I)
@@ -132,6 +139,13 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
     raw = re.sub(rf'(save|وفر|خصم)\s*\n\s*(?={CURRENCY}|\d)', r'\1 ', raw, flags=re.I)
     raw = re.sub(r'ر\s*\.\s*س\.?', 'ريال ', raw)
     raw = re.sub(r'(عند\s*شراء|على\s*أي)\s*قطعتين', r'\1 2 قطع', raw)
+    # Inline product-page links delimit independent badges, e.g. a checkout
+    # saving followed by a sign-in-only bank promotion. Keep trailing caps
+    # and eligibility wording attached unless another badge clearly starts.
+    raw = re.sub(r'\s+(?:Shop qualifying items|Shop items\s*\|\s*Terms|Terms|تسوق المنتجات المؤهلة)'
+                 r'(?=\s*(?:$|Sign in to redeem\b|Save\s+\d|وفر\s*\d|سجل الدخول))',
+                 '\n', raw, flags=re.I)
+    raw = re.sub(r'\bCoupon:\s*Apply\s+(?=(?:SAR\s*)?\d+(?:\.\d+)?\s*%?\s*coupon\b)', '', raw, flags=re.I)
     clauses = [normalize_text(t) for t in re.split(r'[\n;؛]|(?<=[%!?])\s*\.\s*|(?<!\d)\.(?!\d)', raw)]
     clauses = [t for t in clauses if t]
     offers, unknown = [], []
@@ -153,7 +167,7 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
         # The fast fetcher flattens titles, prices, badges and shipping into one line.
         labels = list(PRICE_LABEL.finditer(text))
         if labels:
-            text = text[labels[-1].end():].strip()
+            text = text[labels[0].end():labels[1].start() if len(labels) > 1 else None].strip()
         if not re.search(r'\bprime members?\b|برايم', text, re.I):
             text = DELIVERY.split(text, maxsplit=1)[0].strip()
         text = re.sub(r'\s*(?:add\s+to\s+cart|only\s+\d+\s+left\b|إضافة\s+إلى\s+عربة).*$', '', text, flags=re.I)
@@ -165,6 +179,9 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
         text = re.sub(rf'({BUY}|{GET})\s*(?:ثلاثة|ثلاث|three)\b', r'\1 3', text, flags=re.I)
         text = re.sub(rf'({BUY}|{GET})\s*(?:two|قطعتين|منتجين)\b', r'\1 2', text, flags=re.I)
         text = re.sub(rf'({BUY}|{GET})\s*(?:one|واحد(?:ة)?|قطعة)\b', r'\1 1', text, flags=re.I)
+        # Amazon may put the ordinal free item in place of its count.
+        text = re.sub(rf'({BUY}\s*2\s*(?:{ITEM}\s*)?[,،]?\s*)(?:واحصل على\s*|و\s*)الثالثة\s*(?:مجانا|مجانية)' + OFFER_END,
+                      r'\1واحصل على 1 مجانا', text, flags=re.I)
         badge = SAVINGS_BADGE.fullmatch(text)
         if badge and price_drop:
             advertised = number(badge['rate'])
@@ -245,7 +262,9 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
             if not rate or rate > 100 or not 0 < discounted < quantity:
                 return None
             upper_bound = rate * discounted / quantity
-            if not match['same']:
+            # Only the verified campaign summary labels its examples as
+            # equal-price estimates. Keep this out of product threshold checks.
+            if not match.groupdict().get('same') and not estimate_campaign_basket:
                 return dict(review_reason='cheapest_items_require_basket_prices',
                             maximum_basket_discount_percent=money(upper_bound))
             return calculated('partial_quantity_promotion', match[0], current_price, quantity,
@@ -279,6 +298,11 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
             return result
 
         scan(PARTIAL_QUANTITY, partial_quantity, reviewed_terms=True)
+        # "Save 50% on 1 when you buy 2" discounts only one item. Without
+        # prices for the eligible basket, report the bound for review only.
+        scan(rf'^(?:save|وفر|خصم)\s*(?P<rate>{NUM})\s*%\s*(?:on|على)\s*'
+             rf'(?P<discounted>\d+)\s*(?:{ITEM}\s*)?(?:when you buy|عند شراء)\s*'
+             rf'(?P<q>\d+)\s*(?:{ITEM})?\.?$', partial_quantity, reviewed_terms=True)
         scan(CAPPED_QUANTITY, capped_quantity, reviewed_terms=True)
         scan(SPEND_TIER, spend_tier, reviewed_terms=True)
 
@@ -297,7 +321,17 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
                               amount=match['a'] or match['b'])
 
         scan(rf'{buy}{join}{saving}\s*{CASH}{end}', fixed_group)
-        scan(rf'(?:save|وفر|خصم)\s*{CASH}\s*(?:when\s+you\s+buy|on|عند\s*شراء|على)\s*{group}{end}', fixed_group)
+        scan(rf'(?:save|get|وفر|خصم)\s*{CASH}\s*(?:off\s+)?(?:when\s+you\s+buy|on|عند\s*شراء|على)\s*{group}{end}', fixed_group)
+
+        def spend_saving(match):
+            minimum = number(match['minimum_a'] or match['minimum_b'])
+            result = calculated('spend_tier_promotion', match[0], minimum, amount=match['a'] or match['b'])
+            if result:
+                result['minimum_spend'] = money(minimum)
+            return result
+
+        scan(rf'(?:save|وفر|خصم)\s*{CASH}\s*(?:when you spend|عند (?:إنفاق|انفاق|شراء (?:منتجات )?بقيمة))\s*'
+             rf'(?:{CURRENCY}\s*(?P<minimum_a>{AMOUNT})|(?P<minimum_b>{AMOUNT})\s*{CURRENCY}){end}', spend_saving)
 
         # X items for the price of Y items (the Y is not a currency amount).
         scan(rf'(?:{BUY}\s*|{GET}\s*)?{group}(?:for\s+(?:the\s+)?price\s+of|بسعر|بثمن)\s*(?P<p>\d+)(?![\d.])(?:\s*{ITEM})?{end}',
@@ -311,6 +345,11 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
              lambda m: calculated('free_items_promotion',m[0],current_price,int(m['paid'])+int(m['free']),paid_quantity=int(m['paid'])) if int(m['paid']) and int(m['free']) else None)
         scan(rf'(?:{BUY}\s*1\s*{join}{GET}\s*(?:الثانية|الثاني)|(?:القطعة\s+)?الثانية)\s*(?:مجانا|مجانية)|\bBOGO\s+free\b',
              lambda m: calculated('free_items_promotion',m[0],current_price,2,paid_quantity=1))
+
+        scan(rf'(?<![\d.,+])(?:{BUY}\s*)?(?P<paid>\d+)\s*\+\s*(?P<free>\d+)\s*(?:free|مجانا|مجانية){end}',
+             lambda m: calculated('free_items_promotion', m[0], current_price,
+                                  int(m['paid']) + int(m['free']), paid_quantity=int(m['paid']))
+             if int(m['paid']) and int(m['free']) else None)
 
         # A fixed total for a bundle must contain currency to distinguish
         # '2 for the price of 1' from '2 for SAR 1'.
@@ -331,7 +370,11 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
         scan(rf'(?:{second})\s*(?:بخصم|خصم|off|discount)?\s*(?P<rate>{NUM})\s*%', second_offer)
 
         # A quantity condition attached to a coupon needs a separate basket calculation.
-        if re.search(rf'{buy}{join}{saving}\s*{CASH}\s*(?:with\s+|مع\s*)?{COUPON}', text, re.I):
+        coupon_condition = (
+            rf'{buy}{join}{saving}\s*(?:{CASH}|{NUM}\s*%)\s*(?:off\s*)?(?:with\s+|مع\s*)?{COUPON}'
+            rf'|{COUPON}\s*(?:when\s+you\s+(?:buy|spend)|on\s+any|عند\s*(?:شراء|إنفاق)|على\s*أي)'
+        )
+        if re.search(coupon_condition, text, re.I):
             unknown.append(dict(text=text[:500], reason='quantity_coupon_terms_unverified'))
             continue
 
@@ -345,19 +388,22 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
              lambda m: calculated('percent_coupon',m[0],current_price,percent=m['rate']))
         scan(rf'(?:{CURRENCY}\s*(?P<a>{AMOUNT})|(?P<b>{AMOUNT})\s*{CURRENCY})\s*(?:off\s*)?(?:(?:with\s*(?:a\s+|the\s+)?|مع\s*|باستخدام\s*))?{COUPON}(?:\s*applied)?',
              lambda m: calculated('cash_coupon',m[0],current_price,amount=m['a'] or m['b']))
-        scan(rf'{COUPON}\s*(?:خصم|بقيمة|بخصم|of|for)?\s*(?:{CURRENCY}\s*(?P<a>{AMOUNT})|(?P<b>{AMOUNT})\s*{CURRENCY})',
+        scan(rf'{COUPON}\s*[:：]?\s*(?:خصم|بقيمة|بخصم|of|for)?\s*(?:{CURRENCY}\s*(?P<a>{AMOUNT})|(?P<b>{AMOUNT})\s*{CURRENCY})',
              lambda m: calculated('cash_coupon',m[0],current_price,amount=m['a'] or m['b']))
 
         # Percent applies to all N items, in either word order.
-        qty = rf'(?:on\s+(?:any\s+(?:of\s+)?)?|when\s+you\s+buy\s+|عند\s*شراء\s*|على\s*(?:أي\s*(?:من\s*)?)?)(?P<q>\d+)(?![\d,.]|\s*{CURRENCY})\s*(?:{ITEM})?\s*(?:or\s+more|أو\s*أكثر|او\s*اكثر)?'
-        scan(rf'(?P<rate>{NUM})\s*%\s*(?:off\s*)?{qty}',
+        qty = rf'(?:on\s+(?:any\s+(?:of\s+)?)?|when\s+you\s+buy\s+|عند\s*شراء\s*|على\s*(?:أي\s*(?:من\s*)?)?)(?P<q>\d+)(?![\d,.]|\s*{CURRENCY})\s*(?:{ITEM})?\s*(?:{MORE})?'
+        # Campaign names may contain percentages, dates and seller codes
+        # ("Save 15% on 15%"). Require a complete quantity or a new badge.
+        qty_end = rf'(?:{OFFER_END}|(?=\s*(?:save|وفر|خصم|{COUPON})\s*[:\d]))'
+        scan(rf'(?P<rate>{NUM})\s*%\s*(?:off\s*)?{qty}{qty_end}',
              lambda m: calculated('quantity_promotion',m[0],current_price,int(m['q']),percent=m['rate'])
              if int(m['q']) >= 2 else None)
         scan(rf'{buy}{join}(?:get|save|وفر|واحصل(?:\s+عل[ىي])?|احصل(?:\s+عل[ىي])?|تحصل(?:\s+عل[ىي])?)\s*(?:a\s*)?(?:discount\s*(?:of\s*)?|خصم\s*)?(?P<rate>{NUM})\s*%'
              r'(?!\s*(?:off\s*)?(?:on|for|على|the\b|\d))',
              lambda m: calculated('quantity_promotion',m[0],current_price,int(m['q']),percent=m['rate']))
 
-        scan(rf'(?:save|خصم|وفر|get\s+extra|احصل\s+على\s+خصم)\s*(?P<rate>{NUM})\s*%\s*(?:off\s*)?{CHECKOUT}\.?{OFFER_END}',
+        scan(rf'(?:(?:save|خصم|وفر|get(?:\s+extra)?|احصل\s+على\s+خصم)\s*|(?<![\d.,])(?={NUM}\s*%\s*off))(?P<rate>{NUM})\s*%\s*(?:off\s*)?{CHECKOUT}\.?{OFFER_END}',
              lambda m: calculated('checkout_promotion',m[0],current_price,percent=m['rate']))
 
         scan(rf'(?:save|وفر|خصم)\s*{CASH}\s*{CHECKOUT}{OFFER_END}',
@@ -375,10 +421,16 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
         if re.search(r'\bfree\s+gift\b|هدية\s+مجانية', text, re.I):
             unknown.append(dict(text=text[:500], reason='gift_value_unverified'))
 
+        if not occupied and re.search(r'\b(?:promo code|if you qualify|credit cards?)\b|رمز الخصم|بطاقة ائتمان', text, re.I):
+            unknown.append(dict(text=text[:500], reason='conditional_or_capped_offer'))
+
+        if re.search(r'\d+\s*%\s*off\s+(?:promotion available|SAR\s*[\d,.]+\s+purchase from this seller)', text, re.I):
+            unknown.append(dict(text=text[:500], reason='promotion_details_required'))
+
         # Even with one recognized offer, retain a second unexplained one.
         residual = ''.join(' ' if any(a <= i < b for a,b in occupied) else c for i,c in enumerate(text))
         residual = re.sub(r'\bfree\s+(?:delivery|shipping|returns?)\b|(?:توصيل|شحن|ارجاع|إرجاع)\s*مجاني', '', residual, flags=re.I)
-        if len(unknown) == review_start and re.search(rf'{COUPON}|\b(?:buy|free|offer)\b|(?:save|discount|خصم|وفر)\s*\d|مجانا|اشتر|احصل',residual,re.I):
+        if len(unknown) == review_start and re.search(rf'{COUPON}|\b(?:buy|free|offer)\b|(?:save|get|discount|خصم|وفر)\s*(?:(?:SAR|SR)\s*)?\d|\d+\s*%\s*off\b|مجانا|اشتر|احصل',residual,re.I):
             unknown.append(dict(text=text[:500],reason='unrecognized_offer_terms'))
 
     coupons = [o for o in offers if 'coupon' in o['type']]

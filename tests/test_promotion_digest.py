@@ -27,6 +27,18 @@ class PromotionDigestTests(unittest.TestCase):
         self.assertEqual(promotion_hint(prefix + "Buy 3, Save SAR 27.00 Add to cart"), "buy 3, save sar 27.00")
         self.assertFalse(promotion_hint(prefix + "Save 5% on any 2 or more FREE delivery"))
 
+    def test_lookup_short_bundles_and_unresolved_offer_labels(self):
+        for label in ('3 for SAR 30.00', '٣ بسعر ٣٠ ريال', '3 for 2', '٣ بسعر ٢', '2+1 Free', 'Buy two get one free',
+                      'اشتر قطعتين والثالثة مجانا', '15% off promotion available',
+                      '18% off SAR 12.00 Purchase from this seller', 'Get SAR 27 off when you buy 3'):
+            with self.subTest(label=label):
+                self.assertTrue(promotion_hint(label))
+                self.assertTrue(promotion_hint('Price, product page SAR 30.00 ' + label + ' FREE delivery'))
+        card = ('Price, product page SAR 11.61 Get any 3 for SAR 30.00 FREE delivery Add to cart'
+                'More Buying ChoicesSAR 7.69 Another way to buy Price, product page SAR 7.69')
+        self.assertEqual(promotion_hint(card), 'get any 3 for sar 30.00')
+        self.assertFalse(promotion_hint('Price, product page SAR 30.03 for 2 FREE delivery'))
+
     def test_quantity_campaign_savings(self):
         for price, rate in ((26.94, 33.41), (30.46, 29.55), (37, 24.32), (28.47, 31.61)):
             with self.subTest(price=price):
@@ -233,6 +245,7 @@ class PromotionDigestTests(unittest.TestCase):
             self.assertIn(asin, offers["A31IJHE1QWX79"].products)
 
     def test_candidate_hint_skips_known_five_percent_and_product_titles(self):
+        self.assertFalse(promotion_hint("5% off promotion available"))
         self.assertEqual(promotion_hint("Cable with 15% recycled material"), "")
         self.assertEqual(promotion_hint("Buy 2 or more and save 5%"), "")
         self.assertEqual(promotion_hint("اشتر 2 أو أكثر ووفّر %5"), "")
