@@ -7,7 +7,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from promotion_digest import Promotion, campaign_notice_text, campaign_quantity_alerts, queue_campaign_quantities
-from fast_telegram_queue import suppress_legacy_quantity_notices
+from fast_telegram_queue import suppress_legacy_quantity_notices, telegram_request
+from fast_product_alerts import select_individual_offer
+from deal_offer_rules import classify_offers
 from fast_telegram_queue import deliver, enqueue, recover_stale_deliveries, telegram_payload, update_delivery
 
 
@@ -47,18 +49,19 @@ class QuantityNoticeTests(unittest.TestCase):
             for _ in range(2):
                 self.assertEqual(queue_campaign_quantities({code: campaign}, set(products)), {code})
                 products["B000000001"] = ("Changed price", 32.5)
-        self.assertEqual(len(delivered), 2)
-        self.assertTrue(any(key.startswith("B08CFWR2CC|coupon|") for key in delivered))
+        self.assertEqual(len(delivered), 1)
         message = delivered["digest|quantity|" + code]["text"]
         self.assertEqual(message.count("/dp/"), 10)
         self.assertIn("شيّك البانر للباقي", message)
         self.assertIn("Bath &amp; care 1", message)
         self.assertNotIn("B000000000", message)
         self.assertNotIn("B000000012", message)
-        self.assertNotIn("B08CFWR2CC", message)
+        self.assertIn("B08CFWR2CC", message)
+        self.assertIn("33.41%", message)
         self.assertLess(len(message), 4096)
 
     def test_exclude_five_percent_and_unverified_products(self):
+        code = "A3B5D52TPMUQFP"
         asin = "B07T4JJZYN"
         campaign = Promotion("https://www.amazon.sa/promotion/psp/A3B5D52TPMUQFP",
                              "", {asin: ("Bath", 30.46)}, complete=True)
@@ -66,16 +69,29 @@ class QuantityNoticeTests(unittest.TestCase):
                       "Buy 2 get a free gift", "Buy 2, Save SAR 15 with bank card"):
             campaign.title = title
             with self.subTest(title=title):
-                _, regular, notices = next(campaign_quantity_alerts({"code": campaign}, {asin}, 30))
-                self.assertFalse(regular or notices)
+                self.assertFalse(list(campaign_quantity_alerts({code: campaign}, {asin})))
         campaign.title = "Buy 3, Save SAR 27.00."
-        _, regular, notices = next(campaign_quantity_alerts({"code": campaign}, {asin}, 30))
-        self.assertFalse(regular)
+        _, notices = next(campaign_quantity_alerts({code: campaign}, {asin}))
         self.assertEqual(notices[asin].offer["discount_percent"], 29.55)
         self.assertNotIn("البانر", campaign_notice_text(campaign, notices.values()))
-        self.assertFalse(list(campaign_quantity_alerts({"code": campaign}, set(), 30)))
+        self.assertFalse(list(campaign_quantity_alerts({code: campaign}, set())))
         campaign.complete = False
-        self.assertFalse(list(campaign_quantity_alerts({"code": campaign}, {asin}, 30)))
+        self.assertFalse(list(campaign_quantity_alerts({code: campaign}, {asin})))
+
+
+    def test_quantity_offers_above_threshold_never_fan_out(self):
+        for text in ("Buy any 2, Get 1 free", "Get 3 for 2", "Buy 3, Save SAR 27.00"):
+            self.assertIsNone(select_individual_offer(classify_offers(26.94, None, text), 30, 30))
+        deals = classify_offers(26.94, None, "Buy 1 get 1 free; Save 40% with coupon")
+        self.assertEqual(select_individual_offer(deals, 30, 30)["type"], "percent_coupon")
+
+    def test_campaign_photo_multipart_and_text_fallback(self):
+        details = dict(text="Offer", keyboard=None, image_url=bytes.fromhex("ffd8ffd9"))
+        request = telegram_request(details, "chat", "123", True)
+        self.assertEqual(request["files"]["photo"][1], bytes.fromhex("ffd8ffd9"))
+        self.assertEqual(request["data"]["caption"], "Offer")
+        self.assertNotIn("photo", request["data"])
+        self.assertEqual(telegram_request(details, "chat", None, False)["json"]["text"], "Offer")
 
 
 class TelegramQueueTests(unittest.TestCase):

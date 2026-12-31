@@ -23,7 +23,7 @@ from urllib.parse import urljoin
 from playwright.async_api import async_playwright
 from fast_product_alerts import (
     FAST_PROMOTION_THRESHOLD, ProductAlert, ProductAlertBuffer, inspect_product_alerts,
-    offer_signature,
+    offer_signature, select_individual_offer,
 )
 from amazon_network_report import record_response
 from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_entry, is_search_results_url
@@ -38,7 +38,7 @@ from search_retry_rounds import (
 )
 from telegram_product_buttons import product_keyboard
 from deal_offer_rules import (
-    offer_payable_details, record_unrecognized, reviewed_promotion_details, select_qualifying_offer,
+    offer_payable_details, record_unrecognized, reviewed_promotion_details,
 )
 from scan_pagination import RepeatedPages, next_page_url, prioritized_searches
 from promotion_digest import record_promotion_links
@@ -977,7 +977,7 @@ async def process_card_locked(search_url, page_number, index, search_index, snap
             metrics, asin, classified_deals, MIN_DISCOUNT_PERCENT,
             MIN_PROMOTION_DISCOUNT_PERCENT, MIN_PRICE_DROP_PERCENT,
         )
-    offer = select_qualifying_offer(
+    offer = select_individual_offer(
         classified_deals, MIN_DISCOUNT_PERCENT, MIN_PROMOTION_DISCOUNT_PERCENT
     )
     price_drop = classified_deals["price_drop"]
