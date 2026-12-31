@@ -46,85 +46,61 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Check store pages and their published category links
+      - name: Verify the published Al Rawdah Jeddah pages
         if: github.event_name == 'pull_request'
         run: |
           npm install --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           @'
           import { chromium } from 'playwright-core';
-          import { setTimeout as delay } from 'node:timers/promises';
           import { productFrom } from './hmarket-scanner.mjs';
-          
-          const origin = 'https://hungerstation.com';
-          const stores = {
-            hmarket: '/sa-ar/hmarket',
-            othaim: '/sa-ar/supermarkets/al-othaim-65969',
-            panda: '/sa-ar/supermarkets/panda-59709',
+          const host = 'https://hungerstation.com';
+          const urls = {
+            hmarket: '/sa-ar/hmarket/regions/جده/الروضة',
+            othaim: '/sa-ar/supermarkets/regions/جده/الروضة/branch/العثيم-130558',
+            panda: '/sa-ar/supermarkets/regions/جده/الروضة/branch/بندة-187112',
           };
           const browser = await chromium.launch({ channel: 'chrome', headless: false });
-          async function visit(page, url) {
-            const response = await page.goto(url, { waitUntil: 'commit', timeout: 15000 });
-            if (!response) throw new Error('Missing document response');
-            return {
-              url: response.url(),
-              status: response.status(),
-              challenge: (await response.headerValue('cf-mitigated')) === 'challenge',
-              response,
-            };
+          function collect(node, products) {
+            if (!node || typeof node !== 'object') return;
+            if (typeof node.sku === 'string' && Array.isArray(node.images)) {
+              const product = productFrom(node);
+              if (product) products.set(product.sku, product);
+            }
+            for (const child of Object.values(node)) collect(child, products);
           }
           try {
-            for (const [store, path] of Object.entries(stores)) {
+            for (const [store, path] of Object.entries(urls)) {
               const context = await browser.newContext();
-              let found = 0;
-              let visited = 0;
-              let readable = 0;
-              let stop = 'finished';
               try {
+                const url = host + encodeURI(path);
                 const page = await context.newPage();
-                const entry = await visit(page, origin + path);
-                console.log('PUBLIC_STORE', store, JSON.stringify({status: entry.status, challenge: entry.challenge}));
-                if (entry.status !== 200 || entry.challenge || new URL(entry.url).origin !== origin) {
-                  stop = 'store_page_unavailable';
-                  continue;
+                const response = await page.goto(url, { waitUntil: 'commit', timeout: 15000 });
+                if (!response) throw new Error('No response');
+                const status = response.status();
+                const challenge = (await response.headerValue('cf-mitigated')) === 'challenge';
+                const out = {status, challenge, samePage: response.url() === url};
+                if (status === 200 && !challenge && response.url() === url) {
+                  const html = await response.text();
+                  const script = html.match(/<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+                  const props = script && JSON.parse(script[1]).props?.pageProps;
+                  const catalog = new Map();
+                  collect(props, catalog);
+                  const priced = [...catalog.values()];
+                  const discounted = priced.filter(p => p.original > p.price);
+                  const withImage = discounted.filter(p => p.image);
+                  Object.assign(out, {
+                    publishedCategoryGroups: Array.isArray(props?.categories) ? props.categories.length : null,
+                    priced: priced.length,
+                    discounted: discounted.length,
+                    pricedWithImage: priced.filter(p => p.image).length,
+                    discountedWithImage: withImage.length,
+                  });
                 }
-                await page.waitForLoadState('domcontentloaded', {timeout: 8000});
-                const published = await page.locator('a[href]').evaluateAll(links => links.map(link => link.href));
-                const prefix = path + '/category/';
-                const categories = [...new Set(published.map(href => new URL(href))
-                  .filter(url => url.origin === origin && url.pathname.startsWith(prefix))
-                  .map(url => origin + url.pathname))];
-                found = categories.length;
-                console.log('PUBLIC_LINKS', store, found);
-                for (const url of categories) {
-                  await delay(1000);
-                  visited++;
-                  const name = decodeURI(new URL(url).pathname.slice(prefix.length))
-                    .replace(/-[a-f0-9]{8}(?:-[a-f0-9]+){4}$/i, '');
-                  const entry = await visit(page, url);
-                  const row = {status: entry.status, challenge: entry.challenge};
-                  if (entry.challenge || entry.status === 403 || entry.status === 429) {
-                    console.log('PUBLIC_CATEGORY', store, JSON.stringify({name, ...row}));
-                    stop = 'access_restricted';
-                    break;
-                  }
-                  if (entry.status === 200 && new URL(entry.url).origin === origin &&
-                      new URL(entry.url).pathname === new URL(url).pathname) {
-                    const html = await entry.response.text();
-                    const script = html.match(/<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
-                    const items = script ? JSON.parse(script[1]).props?.pageProps?.initialProductsList?.items : null;
-                    const products = Array.isArray(items) ? items.map(productFrom).filter(Boolean) : [];
-                    Object.assign(row, {priced: products.length, withImage: products.filter(p => p.image).length,
-                      discounted: products.filter(p => p.original > p.price).length});
-                    if (products.length) readable++;
-                  }
-                  console.log('PUBLIC_CATEGORY', store, JSON.stringify({name, ...row}));
-                }
+                console.log('JEDDAH_PAGE', store, JSON.stringify(out));
               } catch (error) {
-                stop = error.name;
-                console.log('PUBLIC_ERROR', store, error.name);
+                console.log('JEDDAH_ERROR', store, error.name);
               } finally {
-                console.log('PUBLIC_SUMMARY', store, JSON.stringify({found, visited, readable, stop}));
                 await context.close();
               }
             }
