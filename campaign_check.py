@@ -9,5 +9,13 @@ def header(h,body,title):
 def batch(items):
     prices.update({k:float(v[1]) for k,v in items.items()})
     print("ITEMS",json.dumps({k:float(v[1]) for k,v in items.items()}))
-g.collect_products("https://www.amazon.sa/promotion/psp/A3B5D52TPMUQFP",batch,header,browser_channel='chrome',observed_asins=seen)
+import time
+for attempt in range(4):
+    try:
+        g.collect_products("https://www.amazon.sa/promotion/psp/A3B5D52TPMUQFP",batch,header,browser_channel='chrome',observed_asins=seen)
+        break
+    except g.PromotionPageUnavailable as e:
+        print(str(e))
+        if attempt==3 or '503' not in str(e): raise
+        time.sleep(60)
 print("TOTAL",len(seen),len(prices),"MISSING",sorted(seen-set(prices)))
