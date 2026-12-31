@@ -6,7 +6,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from promotion_digest import queue_new_pages, Promotion, campaign_notice_text, campaign_quantity_alerts, queue_campaign_quantities
+from promotion_digest import promotion_hint, queue_new_pages, Promotion, campaign_notice_text, campaign_quantity_alerts, queue_campaign_quantities
 from fast_telegram_queue import suppress_legacy_quantity_notices, telegram_request
 from fast_product_alerts import select_individual_offer
 from deal_offer_rules import classify_offers
@@ -28,7 +28,7 @@ def message(key, priority, *, photo=False, retry_at=0):
 
 
 class PageDigestTests(unittest.TestCase):
-    def test_defer_failed_page_and_only_list_new_codes_after_recovery(self):
+    def test_list_failed_link_once_even_after_recovery(self):
         a, b = "AVECBGFYHYQGV", "A1P301ADJZ8M0D"
         offers = {code: Promotion("https://www.amazon.sa/promotion/psp/" + code, "Save 20%")
                   for code in (a, b)}
@@ -42,9 +42,14 @@ class PageDigestTests(unittest.TestCase):
             return fresh
 
         with patch("fast_telegram_queue.enqueue_page_digest", side_effect=enqueue_once):
-            self.assertFalse(queue_new_pages(offers, {a}, "1", True))
+            offers[a].title = ""
+            self.assertEqual(queue_new_pages(offers, {a}, "1", True), {a})
+            self.assertFalse(queue_new_pages(offers, {a}, "1b", False))
+            self.assertFalse(offers[a].complete)
+            self.assertEqual(offers[a].title, "")
+            offers[a].title = "Save 20%"
             offers[a].complete = True
-            self.assertEqual(queue_new_pages(offers, {a}, "2", False), {a})
+            self.assertFalse(queue_new_pages(offers, {a}, "2", False))
             offers[b].complete = True
             self.assertEqual(queue_new_pages(offers, {a, b}, "3", False), {b})
             self.assertFalse(queue_new_pages(offers, {b, a}, "4", False))
@@ -52,22 +57,51 @@ class PageDigestTests(unittest.TestCase):
         self.assertIn(a, messages[0])
         self.assertNotIn(a, messages[1])
         self.assertIn(b, messages[1])
-        self.assertNotIn("تعذر", "".join(messages))
+        self.assertIn("تعذر", messages[0])
+        self.assertEqual(messages[0].count(offers[a].url), 1)
+        self.assertNotIn("تعذر", messages[1])
+
+    def test_failed_pages_hide_partial_claims_and_exclude_known_five_percent(self):
+        code = "AVECBGFYHYQGV"
+        page = Promotion("https://www.amazon.sa/promotion/psp/" + code, "", {"B000000001": ("X", 30)})
+        messages = []
+
+        def capture(codes, render):
+            if codes:
+                messages.extend(render(codes))
+            return codes
+
+        with patch("fast_telegram_queue.enqueue_page_digest", side_effect=capture):
+            for title in ("Save 5% on groceries", "خصم ٥٪", "Buy 2, save 10% on 1",
+                          "Save 8.75% at checkout", "خصم ٩٪", "Buy 2, save 18% on 1"):
+                page.title = title
+                self.assertFalse(queue_new_pages({code: page}, {code}, "1", False))
+            page.title = "Buy 3, Save SAR 27.00"
+            page.products = {"B000000002": ("Y", 100)}
+            self.assertFalse(queue_new_pages({code: page}, {code}, "1", False))
+            page.products["B000000001"] = ("X", 90)
+            self.assertEqual(queue_new_pages({code: page}, {code}, "2", False), {code})
+            page.url = "https://example.org/promotion/psp/" + code
+            self.assertFalse(queue_new_pages({code: page}, {code}, "3", False))
+        self.assertEqual(len(messages), 1)
+        self.assertNotIn("SAR 27", messages[0])
+        self.assertIn("تعذر", messages[0])
 
     def test_quantity_or_five_percent_cannot_fall_back_to_the_page_list(self):
         code = "A3B5D52TPMUQFP"
         page = Promotion("https://www.amazon.sa/promotion/psp/" + code, "", {"B000000001": ("X", 30)}, True)
         with patch("fast_telegram_queue.enqueue_page_digest", return_value=set()) as put:
-            for title in ("Save 5% on selected groceries", "Buy 2, save 5% on 1", "خصم ٥٪",
-                          "Buy 2, save 10% on 1", "Buy 3, Save SAR 27.00", ""):
+            for title in ("Save 9% on selected groceries", "Save 8.5%", "خصم ٧٪", "Save 5% on selected groceries", "Buy 2, save 5% on 1", "خصم ٥٪",
+                          "Buy 2, save 10% on 1", "Buy 3, Save SAR 27.00", "Save 9.99%"):
                 page.title = title
                 queue_new_pages({code: page}, {code}, "1", False)
                 self.assertEqual(put.call_args.args[0], set(), title)
 
             page.products.clear()
-            page.title = "Buy 3, Save SAR 27.00"
-            queue_new_pages({code: page}, {code}, "2", False)
-            self.assertEqual(put.call_args.args[0], set())
+            for title in ("Buy 3, Save SAR 27.00", "", "Save 10%", "وفر ١٠٪", "Save 5% or 20%"):
+                page.title = title
+                queue_new_pages({code: page}, {code}, "2", False)
+                self.assertEqual(put.call_args.args[0], {code}, title)
 
     def test_duplicate_claims_and_batch_insert_use_one_transaction(self):
         from fast_telegram_queue import enqueue_page_digest
@@ -119,6 +153,25 @@ class QuantityNoticeTests(unittest.TestCase):
         self.assertIn("B08CFWR2CC", message)
         self.assertIn("33.41%", message)
         self.assertLess(len(message), 4096)
+
+    def test_ten_percent_minimum_on_actual_basket_and_keep_higher_tiers(self):
+        code = "A3B5D52TPMUQFP"
+        products = {"B000000001": ("A", 100), "B000000002": ("B", 90)}
+        page = Promotion("https://www.amazon.sa/promotion/psp/" + code, "", products, True)
+        for title in ("Buy 2, save 9%", "Buy 2, save 9.99%", "وفر ٨٪ على أي من ٢ أو أكثر", "Save 6.5% on any 2 or more"):
+            self.assertFalse(promotion_hint(title))
+            page.title = title
+            self.assertFalse(list(campaign_quantity_alerts({code: page}, set(products))))
+        page.title = "Buy 2, save 18% on 1."
+        self.assertFalse(list(campaign_quantity_alerts({code: page}, set(products))))
+        page.title = "Buy 3, Save SAR 27.00."
+        [(_, notices)] = campaign_quantity_alerts({code: page}, set(products))
+        self.assertEqual(set(notices), {"B000000002"})
+        for title in ("Buy 2, save 10%", "Buy 2 Get 8%, Buy 3 Get 15% Off on Toys"):
+            page.title = title
+            self.assertTrue(promotion_hint(title))
+            [(_, notices)] = campaign_quantity_alerts({code: page}, set(products))
+            self.assertTrue(all(item.offer["discount_percent"] > 9 for item in notices.values()))
 
     def test_exclude_five_percent_and_unverified_products(self):
         code = "A3B5D52TPMUQFP"
