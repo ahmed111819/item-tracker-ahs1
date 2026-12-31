@@ -748,9 +748,51 @@ def build_messages(promotions, run_number, partial_run=False, *,
     return messages
 
 
-def send_messages(messages):
+def queue_new_pages(promotions, discovered_codes, run_number, partial_run):
+    """Keep incomplete pages retryable and separate from product overlap alerts."""
+    from fast_telegram_queue import enqueue_page_digest
+
+    candidates = set()
+    for code in discovered_codes:
+        offer = promotions[code]
+        title = clean_offer_title(offer.title)
+        link = promotion_link(offer.url)
+        if not offer.complete or not title or not link or link[0] != code:
+            continue
+        rates = re.findall(r'(\d+(?:\.\d+)?)\s*%|%\s*(\d+(?:\.\d+)?)', title)
+        if FIVE_PERCENT_TERMS.fullmatch(title) or (rates and all(number(a or b) == 5 for a, b in rates)):
+            continue
+        # A quantity page skipped for a blocked product, a missing price or
+        # an effective 5% must never fall back to the generic list.
+        price = max((number(p) for _, p in offer.products.values() if number(p)), default=None)
+        if not price and re.search(r'\b(?:buy|purchase|get any)\b|اشتر|بسعر|\d+\s+for\s+', title, re.I):
+            continue
+        parsed = classify_offers(price, None, title, estimate_campaign_basket=True)
+        if (any(item["quantity_condition"] for item in parsed["offers"])
+                or any(x["reason"] == "missing_price_or_invalid_equation" for x in parsed["unrecognized"])):
+            continue
+        candidates.add(code)
+
+    def render(codes):
+        pages = {code: promotions[code] for code in sorted(codes)}
+        messages = build_messages(pages, run_number, partial_run, observed_asins=set())
+        return [message_prefix() + message for message in messages]
+
+    queued = enqueue_page_digest(candidates, render)
+    print(f"Promotion list: {len(candidates)} eligible, {len(queued)} new, "
+          f"{len(discovered_codes) - len(candidates)} deferred or excluded.")
+    for code in sorted(queued):
+        print(f"Grouped promotion page queued: {code}.")
+    return queued
+
+
+def message_prefix():
     label = os.getenv("TELEGRAM_MESSAGE_PREFIX", "").strip()
-    prefix = f"<b>{html.escape(label)}</b>\n\n" if label else ""
+    return f"<b>{html.escape(label)}</b>\n\n" if label else ""
+
+
+def send_messages(messages):
+    prefix = message_prefix()
     if os.getenv("FAST_TELEGRAM_QUEUE") == "true":
         from fast_telegram_queue import enqueue_digest
 
@@ -824,6 +866,11 @@ if __name__ == "__main__":
             grouped = queue_campaign_quantities(offers, observed_asins)
             offers = {code: item for code, item in offers.items() if code not in grouped}
             discovered_codes -= grouped
+            queue_new_pages(offers, discovered_codes, os.getenv("GITHUB_RUN_NUMBER", ""),
+                            os.getenv("SCAN_OUTCOME") != "success")
+            # Only independently qualifying overlap alerts remain.
+            offers = {code: item for code, item in offers.items() if item.complete}
+            discovered_codes = set()
         messages = build_messages(
             offers, os.getenv("GITHUB_RUN_NUMBER", ""),
             os.getenv("SCAN_OUTCOME") != "success",

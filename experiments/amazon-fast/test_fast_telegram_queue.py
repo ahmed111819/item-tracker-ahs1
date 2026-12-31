@@ -6,7 +6,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from promotion_digest import Promotion, campaign_notice_text, campaign_quantity_alerts, queue_campaign_quantities
+from promotion_digest import queue_new_pages, Promotion, campaign_notice_text, campaign_quantity_alerts, queue_campaign_quantities
 from fast_telegram_queue import suppress_legacy_quantity_notices, telegram_request
 from fast_product_alerts import select_individual_offer
 from deal_offer_rules import classify_offers
@@ -25,6 +25,66 @@ def message(key, priority, *, photo=False, retry_at=0):
             "retry_at": retry_at,
         },
     }
+
+
+class PageDigestTests(unittest.TestCase):
+    def test_defer_failed_page_and_only_list_new_codes_after_recovery(self):
+        a, b = "AVECBGFYHYQGV", "A1P301ADJZ8M0D"
+        offers = {code: Promotion("https://www.amazon.sa/promotion/psp/" + code, "Save 20%")
+                  for code in (a, b)}
+        seen, messages = set(), []
+
+        def enqueue_once(codes, render):
+            fresh = codes - seen
+            if fresh:
+                messages.extend(render(fresh))
+                seen.update(fresh)
+            return fresh
+
+        with patch("fast_telegram_queue.enqueue_page_digest", side_effect=enqueue_once):
+            self.assertFalse(queue_new_pages(offers, {a}, "1", True))
+            offers[a].complete = True
+            self.assertEqual(queue_new_pages(offers, {a}, "2", False), {a})
+            offers[b].complete = True
+            self.assertEqual(queue_new_pages(offers, {a, b}, "3", False), {b})
+            self.assertFalse(queue_new_pages(offers, {b, a}, "4", False))
+        self.assertEqual(len(messages), 2)
+        self.assertIn(a, messages[0])
+        self.assertNotIn(a, messages[1])
+        self.assertIn(b, messages[1])
+        self.assertNotIn("تعذر", "".join(messages))
+
+    def test_quantity_or_five_percent_cannot_fall_back_to_the_page_list(self):
+        code = "A3B5D52TPMUQFP"
+        page = Promotion("https://www.amazon.sa/promotion/psp/" + code, "", {"B000000001": ("X", 30)}, True)
+        with patch("fast_telegram_queue.enqueue_page_digest", return_value=set()) as put:
+            for title in ("Save 5% on selected groceries", "Buy 2, save 5% on 1", "خصم ٥٪",
+                          "Buy 2, save 10% on 1", "Buy 3, Save SAR 27.00", ""):
+                page.title = title
+                queue_new_pages({code: page}, {code}, "1", False)
+                self.assertEqual(put.call_args.args[0], set(), title)
+
+            page.products.clear()
+            page.title = "Buy 3, Save SAR 27.00"
+            queue_new_pages({code: page}, {code}, "2", False)
+            self.assertEqual(put.call_args.args[0], set())
+
+    def test_duplicate_claims_and_batch_insert_use_one_transaction(self):
+        from fast_telegram_queue import enqueue_page_digest
+        connection = Mock()
+        connection.execute.return_value.fetchone.side_effect = [None, {"alert_key": "new"}]
+        with patch("postgres_storage._connect", return_value=nullcontext(connection)), \
+                patch("fast_telegram_queue.enqueue", return_value=True) as put:
+            render = Mock(return_value=["one", "two"])
+            self.assertEqual(enqueue_page_digest({"A1", "A2"}, render), {"A2"})
+            render.assert_called_once_with({"A2"})
+            self.assertEqual(put.call_count, 2)
+            for call in put.call_args_list:
+                self.assertIs(call.kwargs["transaction"], connection)
+            query, params = connection.execute.call_args.args
+            self.assertIn("ON CONFLICT (alert_key) DO NOTHING", query)
+            self.assertEqual(params[0], "fast-test|digest|quantity|A2")
+            self.assertEqual(json.loads(params[-1])["delivery"], "grouped")
 
 
 class QuantityNoticeTests(unittest.TestCase):
