@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from deal_offer_rules import offer_rate
+
 OFFER_KINDS = ("coupon", "promotion", "price_drop")
 ALERT_KINDS = (*OFFER_KINDS, "block_release")
 COMPLETE_STATUSES = {"AMAZON_NEXT_DISABLED", "CONFIRMED_EMPTY_END_PAGE", "COMPLETED_REPEATED_RESULT_PAGES"}
@@ -43,7 +45,7 @@ def record_event(bot, index, url, **details):
 def classify_card_for_report(metrics, asin, deals, coupon_min, promotion_min, price_min):
     for offer in deals.get("offers", []):
         kind = "coupon" if "coupon" in offer["type"] else "promotion"
-        if offer["discount_percent"] >= (coupon_min if kind == "coupon" else promotion_min):
+        if offer_rate(offer) >= (coupon_min if kind == "coupon" else promotion_min):
             metrics["found"][kind].add(asin)
     price_drop = deals["price_drop"]
     if price_drop and price_drop["discount_percent"] >= price_min:

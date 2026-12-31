@@ -906,7 +906,8 @@ def build_telegram_caption(title, asin, price, offer):
         )
     elif offer_type == "second_item_promotion":
         caption = (
-            f"🎁 <b>وفر {float(discount or 0):.2f}% على المنتج الثاني</b>\n"
+            f"🎁 <b>وفر {offer['stated_discount_percent']:.2f}% على المنتج الثاني</b>\n"
+            + f"🏷️ نسبة الخصم على الإجمالي: {discount:.2f}%\n"
             + product_line
             + price_line
         )

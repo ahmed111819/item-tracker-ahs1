@@ -21,7 +21,10 @@ from contextlib import nullcontext
 from datetime import datetime
 from urllib.parse import urljoin
 from playwright.async_api import async_playwright
-from fast_product_alerts import ProductAlert, ProductAlertBuffer, inspect_product_alerts
+from fast_product_alerts import (
+    FAST_PROMOTION_THRESHOLD, ProductAlert, ProductAlertBuffer, inspect_product_alerts,
+    offer_signature, quantity_notices,
+)
 from amazon_network_report import record_response
 from fast_search_fetch import FastSearchSession, fetch_search_page
 from fast_telegram_queue import enqueue
@@ -107,7 +110,7 @@ SEARCH_URLS = assigned_search_urls(
 HOME_URL = "https://www.amazon.sa/"
 
 MIN_DISCOUNT_PERCENT = 30.0
-MIN_PROMOTION_DISCOUNT_PERCENT = 30.0
+MIN_PROMOTION_DISCOUNT_PERCENT = FAST_PROMOTION_THRESHOLD
 MIN_PRICE_DROP_PERCENT = 50.0
 
 MAX_CONCURRENT_PAGES = 4
@@ -862,7 +865,8 @@ def build_telegram_caption(title, asin, price, offer):
         )
     elif offer_type == "second_item_promotion":
         caption = (
-            f"🎁 <b>وفر {float(discount or 0):.2f}% على المنتج الثاني</b>\n"
+            f"🎁 <b>وفر {offer['stated_discount_percent']:.2f}% على المنتج الثاني</b>\n"
+            + f"🏷️ نسبة الخصم على الإجمالي: {discount:.2f}%\n"
             + product_line
             + price_line
         )
@@ -883,6 +887,8 @@ def build_telegram_caption(title, asin, price, offer):
         elif discount is not None:
             caption += f"🏷️ نسبة الخصم: {float(discount):.2f}%\n"
 
+    if offer.get("quantity_notice"):
+        caption = "ℹ️ عرض كمية أقل من حد التنبيه المعتاد\n" + caption
     caption += offer_payable_details(offer)
     caption += f'\n🔗 <a href="{html.escape(product_url, quote=True)}">رابط المنتج</a>'
     return caption
@@ -1056,10 +1062,7 @@ async def process_card_locked(search_url, page_number, index, search_index, snap
             else MIN_PROMOTION_DISCOUNT_PERCENT
         )
         if offer["discount_percent"] >= threshold_for_block:
-            candidate_coupon_signature = (
-                f"{current_price}|{offer['type']}|{offer.get('pay_price')}|"
-                f"{offer.get('saving')}|{offer.get('discount_percent')}|{offer.get('quantity')}"
-            )
+            candidate_coupon_signature = offer_signature(current_price, offer)
 
     candidate_price_drop_signature = None
     if price_drop and price_drop.get("discount_percent") is not None:
@@ -1072,6 +1075,12 @@ async def process_card_locked(search_url, page_number, index, search_index, snap
         "bot": BOT_ID, "index": search_index, "url": search_url,
         "run_id": os.getenv("GITHUB_RUN_ID"), "run_attempt": os.getenv("GITHUB_RUN_ATTEMPT"),
     }
+    if check_alerts and regular_price_verified:
+        for signature, notice in quantity_notices(classified_deals, MIN_PROMOTION_DISCOUNT_PERCENT):
+            PRODUCT_ALERTS.submit(ProductAlert(
+                asin, "quantity_notice", signature, title, current_price, notice, image_url,
+                {**source, "alert_kind": "promotion"},
+            ))
     if candidate_coupon_signature:
         RUN_COUPON_SIGNATURES.setdefault(asin, set()).add(candidate_coupon_signature)
         if check_alerts and candidate_coupon_signature != previous_coupon_alert:
@@ -1091,6 +1100,8 @@ async def process_card_locked(search_url, page_number, index, search_index, snap
 
 
 def remember_blocked_alert(candidate):
+    if candidate.kind == "quantity_notice":
+        return
     record = tracking_data["products"].get(candidate.asin)
     if record is not None:
         field = ("last_alert_signature" if candidate.kind == "coupon" else "last_price_drop_80_signature")

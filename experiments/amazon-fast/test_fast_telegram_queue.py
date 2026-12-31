@@ -6,6 +6,9 @@ from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from deal_offer_rules import classify_offers, select_qualifying_offer
+from fast_product_alerts import ProductAlert, ProductAlertBuffer, quantity_notices
+from promotion_digest import Promotion, campaign_quantity_alerts
 from fast_telegram_queue import deliver, enqueue, recover_stale_deliveries, telegram_payload, update_delivery
 
 
@@ -21,6 +24,38 @@ def message(key, priority, *, photo=False, retry_at=0):
             "retry_at": retry_at,
         },
     }
+
+
+class QuantityNoticeTests(unittest.TestCase):
+    def test_notice_shared_across_scans_and_campaigns(self):
+        asin = "B07T4JJZYN"
+        buffer = ProductAlertBuffer(None, None)
+        for price, wording in ((30.46, "Buy 3, Save SAR 27.00"), (31, "اشتر ٣ ووفر ٢٧ ريال")):
+            deals = classify_offers(price, None, wording)
+            self.assertIsNone(select_qualifying_offer(deals, 30, 30))
+            signature, offer = next(quantity_notices(deals, 30))
+            buffer.submit(ProductAlert(asin, "quantity_notice", signature, "Bath", price, offer, None))
+        self.assertEqual(buffer.queue.qsize(), 1)
+        self.assertEqual(buffer.duplicates, 1)
+        campaign = Promotion("https://www.amazon.sa/promotion/psp/A3B5D52TPMUQFP",
+                             "Buy 3, Save SAR 27.00.", {asin: ("Bath", 30.46)}, complete=True)
+        alert = next(campaign_quantity_alerts({"campaign": campaign}, {asin}, 30))
+        self.assertIn(alert.key, buffer.seen)
+        self.assertEqual(alert.offer["discount_percent"], 29.55)
+        self.assertFalse(list(campaign_quantity_alerts({"campaign": campaign}, set(), 30)))
+        campaign.complete = False
+        self.assertFalse(list(campaign_quantity_alerts({"campaign": campaign}, {asin}, 30)))
+
+    def test_notices_only_for_verified_quantity_offers(self):
+        for text in ("Save 20% with coupon", "Save 25% at checkout", "Buy 2 get a free gift",
+                     "Buy 2, Save SAR 15.00 with bank card", "Buy any 2, Get 1 free"):
+            with self.subTest(text=text):
+                self.assertFalse(list(quantity_notices(classify_offers(30, None, text), 30)))
+        deals = classify_offers(30, None, "Buy 2, Save SAR 15; Save 40% with coupon")
+        self.assertEqual(select_qualifying_offer(deals, 30, 30)["type"], "percent_coupon")
+        self.assertEqual(next(quantity_notices(deals, 30))[1]["discount_percent"], 25)
+        self.assertFalse(list(quantity_notices(classify_offers(30, None, "Buy 2, Save SAR 15",
+                                                              regular_price_verified=False), 30)))
 
 
 class TelegramQueueTests(unittest.TestCase):

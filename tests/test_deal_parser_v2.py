@@ -15,7 +15,8 @@ class DealParserV2Tests(unittest.TestCase):
             card_text="خصم 50% على القطعة الثانية",
         )
         self.assertEqual(deals["promotion"]["type"], "second_item_promotion")
-        self.assertEqual(deals["promotion"]["discount_percent"], 50)
+        self.assertEqual(deals["promotion"]["discount_percent"], 25)
+        self.assertEqual(deals["promotion"]["stated_discount_percent"], 50)
         self.assertEqual(deals["promotion"]["effective_basket_discount_percent"], 25)
         self.assertAlmostEqual(deals["price_drop"]["discount_percent"], 16.67, places=2)
 

@@ -6,7 +6,10 @@ import asyncio
 from dataclasses import dataclass
 from time import monotonic
 
+from deal_offer_rules import offer_rate
 from fast_telegram_queue import PREFIX
+
+FAST_PROMOTION_THRESHOLD = 30.0
 
 
 @dataclass(frozen=True)
@@ -23,6 +26,27 @@ class ProductAlert:
     @property
     def key(self):
         return f"{self.asin}|{self.kind}|{self.signature}"
+
+
+def offer_signature(price, offer):
+    return (f"{price}|{offer['type']}|{offer['pay_price']}|"
+            f"{offer['saving']}|{offer['discount_percent']}|{offer['quantity']}")
+
+
+def quantity_notices(deals, threshold):
+    """Use the terms of the offer, independent of the changing unit price."""
+    for offer in deals["offers"]:
+        if not offer["quantity_condition"] or offer_rate(offer) >= threshold:
+            continue
+        kind = offer["type"]
+        if kind == "quantity_cash_promotion":
+            value = offer["saving"]
+        elif kind == "bundle_offer":
+            value = offer["pay_price"]
+        else:
+            value = offer["stated_discount_percent"]
+        signature = f"{kind}|{offer['quantity']}|{value}|{offer.get('maximum_saving', '')}"
+        yield signature, {**offer, "quantity_notice": True}
 
 
 def inspect_product_alerts(batch):
