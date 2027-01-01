@@ -114,6 +114,18 @@ class OfferRulesTests(unittest.TestCase):
                 self.assertEqual(offer["discount_percent"], 33.33)
                 self.assertEqual(offer["pay_price"], 238)
 
+    def test_checkout_and_assembly_from_saved_amazon_cards(self):
+        for text in ("SAR 67.53SAR67.53 Get 10% Off On Checkout",
+                     "Price, product page SAR 67.53 Get 10% Off On Checkout FREE delivery"):
+            offer = read(text, 67.53)["promotion"]
+            self.assertEqual((offer["type"], offer["pay_price"]), ("checkout_promotion", 60.78))
+            self.assertIsNone(select_qualifying_offer(read(text, 67.53), 30, 30))
+        for text in ("Get 35% Off On Checkout with bank card", "Get 35% Off On Checkout up to SAR 2",
+                     "Save SAR 15 on any 2 or more Service: Assembly only"):
+            self.assertFalse(read(text)["offers"])
+        offer = read("SAR 140.71SAR140.71 Save SAR 15.00 on any 2 or more Service: Assembly", 140.71)["promotion"]
+        self.assertEqual((offer["quantity"], offer["pay_price"]), (2, 266.42))
+
     def test_checkout_badge_next_to_delivery(self):
         for text in ("Price, product pageSAR 21.59SAR21.59Save 35% at checkoutFREE delivery Thu, 17 Dec",
                      "وفر ٣٥٪ عند الدفعتوصيل مجاني"):
