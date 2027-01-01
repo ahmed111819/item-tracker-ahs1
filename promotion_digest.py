@@ -45,6 +45,7 @@ PRODUCT_MISS_SECONDS = 90 * 60
 PRODUCT_MISSES_FILE = "product-link-misses.jsonl"
 OFFER_HINT = re.compile(
     r"(?:save|get\s+extra|وفر|خصم(?:\s+يصل\s+إلى)?)\s*(?:\d+(?:\.\d+)?\s*%|%\s*\d+)"
+    r"|(?:get\s+)?\d+(?:\.\d+)?\s*%\s*off\s+(?:on|at)\s+checkout\b"
     r"|(?:save|get|وفر|خصم)\s*(?:SAR|SR)?\s*\d+(?:\.\d+)?\s*(?:ريال|SAR|SR)?\s*(?:off\s+)?(?:on|when|على|عند)"
     r"|(?:buy|purchase|get|اشتر(?:ي)?|احصل\s+على)\s+(?:any\s+)?(?:\d+|one|two|three|قطعتين|منتجين|ثلاثة?)\b"
     r"|(?<![\d.,])\d+\s*(?:for\s+(?:the\s+price\s+of\s+)?|بسعر\s*|بثمن\s*)\d+(?![\d.])"

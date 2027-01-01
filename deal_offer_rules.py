@@ -38,7 +38,7 @@ PRICE_LABEL = re.compile(r'price,\s*product page|السعر[،,]\s*صفحة ال
 MORE = r'(?:\+|or\s+more|أو\s*أكثر|او\s*اكثر|فأكثر)'
 ANY = r'(?:any\s+|أي\s*(?:من\s*)?)?'
 CASH = rf'(?:{CURRENCY}\s*(?P<a>{AMOUNT})|(?P<b>{AMOUNT})\s*{CURRENCY})'
-CHECKOUT = r'(?:at\s+checkout|عند\s*(?:الدفع|إتمام\s*الشراء|اتمام\s*الشراء))'
+CHECKOUT = r'(?:(?:at|on)\s+checkout|عند\s*(?:الدفع|إتمام\s*الشراء|اتمام\s*الشراء))'
 TERMINAL_NUMBER_DOT = re.compile(r'(?<=\d)\.' + OFFER_END, re.I)
 PRIME_PRICE = (
     r'^(?:join\s+(?:amazon\s+)?prime\s+to\s+buy\s+this\s+(?:item|product)\s+(?:at|for)'
@@ -173,6 +173,8 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
         text = re.sub(r'\s*(?:add\s+to\s+cart|only\s+\d+\s+left\b|إضافة\s+إلى\s+عربة).*$', '', text, flags=re.I)
         if not text:
             continue
+        # Amazon appends an optional assembly service after the offer badge.
+        text = re.sub(r'\s+Service:\s*Assembly\s*$', '', text, flags=re.I)
         text = TERMINAL_NUMBER_DOT.sub('', text)
         text = re.sub(rf'({BUY})\s*(?:قطعتين|منتجين|اثنين|اثنتين)\b', r'\1 2 قطع', text, flags=re.I)
         text = re.sub(rf'({BUY})\s*(?:خمسة|خمس)\b', r'\1 5', text, flags=re.I)

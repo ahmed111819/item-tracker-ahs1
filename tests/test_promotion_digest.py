@@ -53,6 +53,11 @@ class PromotionDigestTests(unittest.TestCase):
                 self.assertFalse(promotion_hint(wording))
                 self.assertFalse(build_messages({"code": Promotion("https://www.amazon.sa/promotion/psp/A3B5D52TPMUQFP", wording)}, "1"))
 
+    def test_checkout_hint_respects_minimum(self):
+        prefix = "Price, product page SAR 67.53SAR67.53 "
+        self.assertTrue(promotion_hint(prefix + "Get 10% Off On Checkout"))
+        self.assertFalse(promotion_hint(prefix + "Get 9% Off On Checkout"))
+
     def test_flattened_card_finds_campaign_hint(self):
         prefix = "Price, product page SAR 28.00SAR28.00 "
         self.assertEqual(promotion_hint(prefix + "Buy any 2, Get 1 free FREE delivery"), "buy any 2, get 1 free")
