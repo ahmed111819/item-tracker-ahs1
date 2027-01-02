@@ -775,7 +775,7 @@ def queue_overlaps(promotions, observed_asins):
     def render(keys):
         blocks = list(dict.fromkeys(identities[key] for key in sorted(keys)))
         return [message_prefix() + message for message in paginate(
-            "🎁 عروض المنتجات", ["الجمع حسب شروط أمازون."] + blocks)]
+            "🎁 عروض المنتجات", blocks)]
 
     def attach(connection, claimed):
         # A search card with a campaign link waits for the final page read.

@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import html
 from dataclasses import dataclass
 from time import monotonic
 
-from deal_offer_rules import offer_rate, select_qualifying_offer
+from deal_offer_rules import offer_payable_details, offer_rate, reviewed_promotion_details, select_qualifying_offer
 from fast_telegram_queue import PREFIX
 
 FAST_PROMOTION_THRESHOLD = 30.0
@@ -70,25 +69,25 @@ def product_offers(deals, price, coupon_threshold, promotion_threshold, price_th
     return sorted(visible, key=offer_rate, reverse=True), triggers
 
 
-def product_caption(title, asin, price, offers):
-    """Show independent payable amounts, without adding percentages together."""
-    name = html.escape(" ".join(str(title).split())[:150])
-    lines = [f"🛍️ <b>{name}</b>", f"السعر الحالي <b>{price:.2f} ريال</b>", ""]
-    for item in offers:
+def additional_offer_details(primary):
+    lines = []
+    for item in primary["visible"]:
+        if all(primary.get(key) == value for key, value in item.items()):
+            continue
         kind = item["type"]
         rate = item["discount_percent"]
         if kind == "price_drop":
-            lines.append(f"📉 نزول السعر {rate:.2f}% · كان {item['reference_price']:.2f} ريال")
-        elif kind == "spend_tier_promotion":
-            lines.append(f"🛒 خصم {rate:.2f}% عند شراء {item['minimum_spend']:.2f} ريال")
-        else:
-            label = ("كوبون" if "coupon" in kind else "برايم" if kind == "prime_price_promotion"
-                     else "عند الدفع" if kind == "checkout_promotion" else "عرض")
-            lines.append(f"🏷️ {label} {rate:.2f}% · بعد الخصم <b>{item['pay_price']:.2f} ريال</b>")
-    if len(offers) > 1:
-        lines.append("كل خصم محسوب على حدة. الجمع حسب شروط أمازون.")
-    lines.append(f'🔗 <a href="https://www.amazon.sa/dp/{asin}">رابط المنتج</a>')
-    return "\n".join(lines)
+            lines.append(f"🏷️ السعر السابق المعروض: {item['reference_price']:.2f} SAR\n"
+                         f"🏷️ خصم Amazon الحالي: {rate:.2f}%")
+            continue
+        label = ("نسبة الكوبون" if "coupon" in kind else "خصم لأعضاء برايم" if kind == "prime_price_promotion"
+                 else "خصم عند الدفع" if kind == "checkout_promotion" else "نسبة الخصم")
+        if kind != "spend_tier_promotion":
+            lines.append(f"🏷️ {label}: {rate:.2f}%")
+        details = reviewed_promotion_details(item) + offer_payable_details(item)
+        if details:
+            lines.append(details.rstrip())
+    return "\n" + "\n".join(lines) + "\n" if lines else ""
 
 
 def product_candidate(asin, title, price, deals, image_url, source, previous, thresholds):
