@@ -1,15 +1,18 @@
+import ast
+import html
 import json
 import sys
 import unittest
 from contextlib import nullcontext
+from pathlib import Path
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from promotion_digest import promotion_hint, queue_new_pages, Promotion, campaign_notice_text, campaign_quantity_alerts, queue_campaign_quantities
 from fast_telegram_queue import suppress_legacy_quantity_notices, telegram_request
-from fast_product_alerts import select_individual_offer, product_candidate, product_caption, ProductAlertBuffer
-from deal_offer_rules import classify_offers
+from fast_product_alerts import select_individual_offer, product_candidate, additional_offer_details, ProductAlertBuffer
+from deal_offer_rules import classify_offers, offer_payable_details, reviewed_promotion_details
 from fast_telegram_queue import deliver, enqueue, recover_stale_deliveries, telegram_payload, update_delivery
 
 
@@ -38,13 +41,31 @@ class ProductOfferTests(unittest.IsolatedAsyncioTestCase):
         send.assert_called_once()
         offer = send.call_args.args[4]
         self.assertEqual(len(offer["keys"]), 2)
-        caption = product_caption(candidate.title, candidate.asin, 100, offer["visible"])
-        self.assertIn("A &amp; B", caption)
-        self.assertEqual(caption.count("كوبون"), 1)
-        self.assertIn("60.00 ريال", caption)
-        self.assertIn("85.00 ريال", caption)
-        self.assertIn("250.00 ريال", caption)
-        self.assertEqual(caption.count("رابط المنتج"), 1)
+        for bot in (1, 2, 3):
+            with self.subTest(bot=bot):
+                path = Path(__file__).with_name(f"scanner_amazon_sa_bot{bot}.py")
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+                builder = next(node for node in tree.body
+                               if isinstance(node, ast.FunctionDef) and node.name == "build_telegram_caption")
+                namespace = dict(html=html, offer_payable_details=offer_payable_details,
+                                 reviewed_promotion_details=reviewed_promotion_details,
+                                 additional_offer_details=additional_offer_details)
+                exec(compile(ast.Module(body=[builder], type_ignores=[]), str(path), "exec"), namespace)
+                render = namespace["build_telegram_caption"]
+                caption = render(candidate.title, candidate.asin, 100, offer)
+                self.assertTrue(caption.startswith("🎉 <b>خصم جديد 60.00%</b>\n📝"))
+                self.assertIn("A &amp; B", caption)
+                self.assertIn("السعر الحالي: 100.00 SAR", caption)
+                self.assertIn("السعر بعد الكوبون: 60.00 SAR", caption)
+                self.assertIn("85.00 SAR", caption)
+                self.assertIn("250.00 SAR", caption)
+                self.assertEqual(caption.count("رابط المنتج"), 1)
+                self.assertNotIn("كل خصم", caption)
+                coupon = next(item for item in offer["visible"] if "coupon" in item["type"])
+                caption = render(candidate.title, candidate.asin, 100, {**coupon, "visible": offer["visible"]})
+                self.assertTrue(caption.startswith("🎟️ <b>كوبون جديد 40.00%</b>\n📝"))
+                self.assertEqual(caption.count("40.00%"), 1)
+                self.assertIn("السعر السابق المعروض: 250.00 SAR", caption)
 
     async def test_new_coupon_with_old_price_drop(self):
         deals = classify_offers(100, 250, "Save 35% with coupon; Save 5% at checkout")

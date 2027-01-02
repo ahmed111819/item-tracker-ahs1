@@ -23,7 +23,7 @@ from urllib.parse import urljoin
 from playwright.async_api import async_playwright
 from fast_product_alerts import (
     FAST_PROMOTION_THRESHOLD, ProductAlert, ProductAlertBuffer, inspect_product_alerts,
-    offer_signature, select_individual_offer, product_candidate, product_caption,
+    offer_signature, select_individual_offer, product_candidate, additional_offer_details,
 )
 from amazon_network_report import record_response
 from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_entry, is_search_results_url
@@ -594,7 +594,7 @@ def queue_telegram_alert(alert_key, title, asin, price, offer, image_url, source
     return enqueue_product(
         offer["keys"],
         priority=float(offer["discount_percent"]),
-        text=product_caption(title, asin, price, offer["visible"]),
+        text=build_telegram_caption(title, asin, price, offer),
         source=source,
         image_url=image_url,
         keyboard=product_keyboard(asin, price=price),
@@ -827,22 +827,20 @@ def build_telegram_caption(title, asin, price, offer):
         if offer.get("blocked_price") is not None:
             caption += f"🔒 السعر وقت الحجب: {offer['blocked_price']:.2f} SAR\n"
         caption += price_line + offer_payable_details(offer.get("applicable_offer"))
-    elif offer_type == "price_drop_80":
+    elif offer_type in {"price_drop_80", "price_drop"}:
         caption = (
-            f"🎉 <b>خصم جديد {MIN_PRICE_DROP_PERCENT:.0f}% وأكثر</b>\n"
+            f"🎉 <b>خصم جديد {float(discount or 0):.2f}%</b>\n"
             + product_line
             + price_line
         )
         reference_price = offer.get("reference_price")
         if reference_price is not None:
             caption += f"🏷️ السعر السابق المعروض: {reference_price:.2f} SAR\n"
-        caption += f"🏷️ خصم Amazon الحالي: {float(discount or 0):.2f}%\n"
     elif offer_type in {"you_pay_coupon", "cash_coupon", "percent_coupon"}:
         caption = (
-            f"🎟️ <b>كوبون جديد {MIN_DISCOUNT_PERCENT:.0f}% وأكثر</b>\n"
+            f"🎟️ <b>كوبون جديد {float(discount or 0):.2f}%</b>\n"
             + product_line
             + price_line
-            + f"🏷️ نسبة الكوبون: {float(discount or 0):.2f}%\n"
         )
     elif offer_type == "second_item_promotion":
         caption = (
@@ -861,14 +859,15 @@ def build_telegram_caption(title, asin, price, offer):
             ("عرض لأعضاء برايم" if offer_type == "prime_price_promotion"
              else str(offer.get("description") or "عرض ترويجي"))[:120]
         )
-        caption = f"🎁 <b>{description}</b>\n" + product_line + price_line
+        heading = f"خصم {float(discount):.2f}% · {description}" if discount is not None else description
+        caption = f"🎁 <b>{heading}</b>\n" + product_line + price_line
         details = reviewed_promotion_details(offer)
         if details:
             caption += details
-        elif discount is not None:
-            caption += f"🏷️ نسبة الخصم: {float(discount):.2f}%\n"
 
     caption += offer_payable_details(offer)
+    if offer.get("visible"):
+        caption += additional_offer_details(offer)
     caption += f'\n🔗 <a href="{html.escape(product_url, quote=True)}">رابط المنتج</a>'
     return caption
 
