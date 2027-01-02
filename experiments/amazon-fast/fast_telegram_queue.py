@@ -68,7 +68,37 @@ def enqueue(key, *, priority, text, image_url=None, keyboard=None, source=None, 
     return result is not None
 
 
-def enqueue_page_digest(codes, render):
+def enqueue_product(keys, **payload):
+    """Reserve the product's offer keys together, leaving only one sendable row."""
+    from postgres_storage import _connect
+
+    with _connect() as connection:
+        asin = keys[0].split("|", 1)[0]
+        connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (PREFIX + asin,))
+        existing = connection.execute(
+            """SELECT alert_key FROM public.alert_registry
+               WHERE alert_key = ANY(%s) AND (status = 'sent' OR details ? 'delivery')""",
+            (list(keys) + [PREFIX + key for key in keys],),
+        ).fetchall()
+        seen = {row["alert_key"].removeprefix(PREFIX) for row in existing}
+        fresh = [key for key in keys if key not in seen]
+        if not fresh:
+            return False
+        primary = fresh[0]
+        if not enqueue(primary, transaction=connection, **payload):
+            return False
+        for key in fresh[1:]:
+            connection.execute(
+                """INSERT INTO public.alert_registry
+                   (alert_key, status, bot_id, reserved_at, details, updated_at)
+                   VALUES (%s, 'reserved', %s, now(), %s::jsonb, now())""",
+                (PREFIX + key, TELEGRAM_SENDER_ID,
+                 json.dumps({"delivery": "grouped", "batch": PREFIX + primary})),
+            )
+        return True
+
+
+def enqueue_page_digest(codes, render, *, category="quantity", attach=None):
     """Claim each page once, atomically with all parts of its grouped message."""
     from postgres_storage import _connect
 
@@ -87,14 +117,15 @@ def enqueue_page_digest(codes, render):
                 VALUES (%s, 'reserved', %s, now(), %s::jsonb, now())
                 ON CONFLICT (alert_key) DO NOTHING RETURNING alert_key
                 """,
-                (PREFIX + "digest|quantity|" + code, TELEGRAM_SENDER_ID,
+                (PREFIX + "digest|" + category + "|" + code, TELEGRAM_SENDER_ID,
                  json.dumps({"delivery": "grouped", "batch": PREFIX + batch})),
             ).fetchone()
             if row:
                 claimed.add(code)
         if claimed:
-            messages = render(claimed)
-            if not messages:
+            remaining = attach(connection, claimed) if attach else claimed
+            messages = render(remaining) if remaining else []
+            if remaining and not messages:
                 raise ValueError("No digest rendered for claimed promotion pages.")
             for index, message in enumerate(messages, start=1):
                 if not enqueue(f"{batch}|{index}", priority=-1, text=message, transaction=connection):
@@ -293,6 +324,13 @@ def utc_timestamp(seconds):
     return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat(timespec="seconds")
 
 
+def waiting_for_promotions(details):
+    source = details.get("source") or {}
+    return (source.get("wait_for_promotions") and source.get("run_id")
+            and source["run_id"] == os.getenv("GITHUB_RUN_ID")
+            and source.get("run_attempt") == os.getenv("GITHUB_RUN_ATTEMPT"))
+
+
 def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS,
             now=time.time, sleep=time.sleep):
     """Recheck priorities before each send and follow new alerts until scanning ends."""
@@ -330,6 +368,7 @@ def deliver(read_pending, send, update, *, scan_done=None, seconds=DRAIN_SECONDS
 
         busy_until = {key: until for key, until in busy_until.items() if until > current_time}
         ready = (row for row in rows if row["alert_key"] not in busy_until
+                 and not (deadline is None and waiting_for_promotions(row["details"]))
                  and attempts[row["alert_key"]] < MAX_ATTEMPTS)
         row = max(ready, key=lambda candidate: candidate["details"]["priority"], default=None)
         if row is None:

@@ -249,6 +249,15 @@ class OfferRulesTests(unittest.TestCase):
         self.assertEqual(d['promotion']['effective_basket_discount_percent'],25)
         self.assertEqual(d['coupon']['discount_percent'],60)
 
+    def test_apply_coupon_variants_keep_purchase_conditions(self):
+        for label in ("Coupon: Apply 40% off", "Coupon: Clip SAR 40", "كوبون: خصم ٤٠٪",
+                      "قسيمة: تطبيق ٤٠ ريال"):
+            with self.subTest(label=label):
+                self.assertEqual(read(label, 100)["coupon"]["pay_price"], 60)
+        for label in ("Coupon: Apply 40% off when you spend SAR 200",
+                      "Coupon: Apply SAR 40 on orders over SAR 100", "كوبون: خصم ٤٠٪ عند شراء ٣"):
+            self.assertFalse(read(label, 100)["offers"])
+
     def test_coupon_math(self):
         for text,rate,pay in [('You pay SAR 60 with coupon',40,60),
                               ('تدفع 60 ريال مع القسيمة',40,60),

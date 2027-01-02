@@ -10,17 +10,27 @@ from pathlib import Path
 from retry_policy import MAX_ATTEMPTS, RETRY_DELAYS_SECONDS
 
 
-# Include time queued behind other scanners' PostgreSQL snapshot transfers.
+# Allow slow transfers to finish only while verified chunks keep arriving.
 STARTUP_TIMEOUT = 360
+MAX_STARTUP_SECONDS = 1200
 SHUTDOWN_TIMEOUT = 5
 
 
 def wait_for_start(process, marker, bot_id):
-    deadline = time.monotonic() + STARTUP_TIMEOUT
+    started = time.monotonic()
+    deadline = started + STARTUP_TIMEOUT
+    progress = marker.with_suffix(".snapshot-progress")
+    last_chunk = None
     while not marker.exists():
-        remaining = deadline - time.monotonic()
+        current = time.monotonic()
+        if progress.exists():
+            stamp = progress.stat().st_mtime_ns
+            if stamp != last_chunk:
+                last_chunk = stamp
+                deadline = min(started + MAX_STARTUP_SECONDS, current + STARTUP_TIMEOUT)
+        remaining = deadline - current
         if remaining <= 0 and not marker.exists():
-            print(f"{bot_id}: scanner initialization exceeded {STARTUP_TIMEOUT}s; stopping the attempt.")
+            print(f"{bot_id}: scanner initialization timed out after {current - started:.0f}s; stopping the attempt.")
             process.terminate()
             try:
                 process.wait(timeout=SHUTDOWN_TIMEOUT)
@@ -40,6 +50,7 @@ def run_scanner(script, bot_id, directory):
     try:
         for attempt in range(1, MAX_ATTEMPTS + 1):
             print(f"Starting {script} (attempt {attempt}/{MAX_ATTEMPTS})")
+            started.with_suffix(".snapshot-progress").unlink(missing_ok=True)
             with subprocess.Popen([sys.executable, "-u", script]) as process:
                 status = wait_for_start(process, started, bot_id)
             if status == 0:

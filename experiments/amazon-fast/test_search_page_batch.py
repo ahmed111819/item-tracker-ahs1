@@ -737,9 +737,22 @@ class OrderedBatchesTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "navigated away"):
             await fetch_search_page(FastSearchSession(page), BASE_URL)
 
+    def test_snapshot_progress_extends_startup_deadline(self):
+        marker = Mock()
+        marker.exists.side_effect = [False, False, False, True]
+        progress = marker.with_suffix.return_value
+        progress.exists.side_effect = [False, True, True]
+        progress.stat.return_value.st_mtime_ns = 15
+        scanner = Mock()
+        scanner.wait.side_effect = [subprocess.TimeoutExpired("scanner", 1)] * 3 + [0]
+        with patch("run_fast_scanner.time.monotonic", side_effect=[0, 1, 350, 370]):
+            self.assertEqual(wait_for_start(scanner, marker, "fast-test-bot1"), 0)
+        scanner.terminate.assert_not_called()
+
     def test_initialization_timeout_terminates_only_unstarted_scanner(self):
         marker = Mock()
         marker.exists.return_value = False
+        marker.with_suffix.return_value.exists.return_value = False
         scanner = Mock()
         scanner.wait.side_effect = [subprocess.TimeoutExpired("scanner", 1), 0]
         with patch("run_fast_scanner.time.monotonic", side_effect=[0, STARTUP_TIMEOUT - 1, STARTUP_TIMEOUT]):

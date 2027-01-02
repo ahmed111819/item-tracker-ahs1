@@ -23,11 +23,11 @@ from urllib.parse import urljoin
 from playwright.async_api import async_playwright
 from fast_product_alerts import (
     FAST_PROMOTION_THRESHOLD, ProductAlert, ProductAlertBuffer, inspect_product_alerts,
-    offer_signature, select_individual_offer,
+    offer_signature, select_individual_offer, product_candidate, product_caption,
 )
 from amazon_network_report import record_response
 from fast_search_fetch import FastSearchSession, fetch_search_page, is_category_entry, is_search_results_url
-from fast_telegram_queue import enqueue
+from fast_telegram_queue import enqueue_product
 from fast_tracking_state import load_state as load_postgres_state, save_state as save_postgres_state
 from search_assignment import assigned_search_urls, restore_moved_search_history
 from search_page_batch import ProductPagePool, SearchTiming, confirms_no_results, page_tasks
@@ -603,10 +603,10 @@ def initialize_central_registry():
 
 
 def queue_telegram_alert(alert_key, title, asin, price, offer, image_url, source):
-    return enqueue(
-        alert_key,
+    return enqueue_product(
+        offer["keys"],
         priority=float(offer["discount_percent"]),
-        text=build_telegram_caption(title, asin, price, offer),
+        text=product_caption(title, asin, price, offer["visible"]),
         source=source,
         image_url=image_url,
         keyboard=product_keyboard(asin, price=price),
@@ -1001,8 +1001,6 @@ async def process_card_locked(search_url, page_number, index, search_index, snap
         print("Link:", product_url)
 
     previous = tracking_data["products"].get(asin, {})
-    previous_coupon_alert = previous.get("last_alert_signature")
-    previous_80_alert = previous.get("last_price_drop_80_signature")
     image_url = snapshot.get("image_url") or previous.get("image_url")
 
     appearance = {
@@ -1064,23 +1062,20 @@ async def process_card_locked(search_url, page_number, index, search_index, snap
     check_alerts = STORAGE_BACKEND == "postgres" or TELEGRAM_READY
     source = {
         "bot": BOT_ID, "index": search_index, "url": search_url,
+        "wait_for_promotions": bool(snapshot.get("promotion_links")),
         "run_id": os.getenv("GITHUB_RUN_ID"), "run_attempt": os.getenv("GITHUB_RUN_ATTEMPT"),
     }
     if candidate_coupon_signature:
         RUN_COUPON_SIGNATURES.setdefault(asin, set()).add(candidate_coupon_signature)
-        if check_alerts and candidate_coupon_signature != previous_coupon_alert:
-            PRODUCT_ALERTS.submit(ProductAlert(
-                asin, "coupon", candidate_coupon_signature, title, current_price or 0, offer, image_url,
-                {**source, "alert_kind": "coupon" if "coupon" in offer["type"] else "promotion"},
-            ))
     if candidate_price_drop_signature:
         RUN_PRICE_DROP_SIGNATURES.setdefault(asin, set()).add(candidate_price_drop_signature)
-        if check_alerts and candidate_price_drop_signature != previous_80_alert:
-            PRODUCT_ALERTS.submit(ProductAlert(
-                asin, "price_drop_80", candidate_price_drop_signature, title, current_price or 0,
-                {**price_drop, "type": "price_drop_80"}, image_url,
-                {**source, "alert_kind": "price_drop"},
-            ))
+    if check_alerts:
+        candidate = product_candidate(
+            asin, title, current_price or 0, classified_deals, image_url, source, previous,
+            (MIN_DISCOUNT_PERCENT, MIN_PROMOTION_DISCOUNT_PERCENT, MIN_PRICE_DROP_PERCENT),
+        )
+        if candidate:
+            PRODUCT_ALERTS.submit(candidate)
     return True, False
 
 
