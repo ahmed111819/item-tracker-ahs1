@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from promotion_digest import promotion_hint, queue_new_pages, Promotion, campaign_notice_text, campaign_quantity_alerts, queue_campaign_quantities
 from fast_telegram_queue import suppress_legacy_quantity_notices, telegram_request
-from fast_product_alerts import select_individual_offer
+from fast_product_alerts import select_individual_offer, product_candidate, product_caption, ProductAlertBuffer
 from deal_offer_rules import classify_offers
 from fast_telegram_queue import deliver, enqueue, recover_stale_deliveries, telegram_payload, update_delivery
 
@@ -25,6 +25,56 @@ def message(key, priority, *, photo=False, retry_at=0):
             "retry_at": retry_at,
         },
     }
+
+
+class ProductOfferTests(unittest.IsolatedAsyncioTestCase):
+    async def test_one_message_with_price_coupon_and_checkout(self):
+        deals = classify_offers(100, 250, "40% off coupon applied You pay SAR 60 with coupon; Get 15% off on checkout")
+        candidate = product_candidate("B000000001", "A & B", 100, deals, None, {}, {}, (30, 30, 50))
+        send = Mock(return_value=True)
+        async with ProductAlertBuffer(send, Mock(), inspect=None, coalesce_seconds=0) as worker:
+            worker.submit(candidate)
+            worker.submit(candidate)
+        send.assert_called_once()
+        offer = send.call_args.args[4]
+        self.assertEqual(len(offer["keys"]), 2)
+        caption = product_caption(candidate.title, candidate.asin, 100, offer["visible"])
+        self.assertIn("A &amp; B", caption)
+        self.assertEqual(caption.count("كوبون"), 1)
+        self.assertIn("60.00 ريال", caption)
+        self.assertIn("85.00 ريال", caption)
+        self.assertIn("250.00 ريال", caption)
+        self.assertEqual(caption.count("رابط المنتج"), 1)
+
+    async def test_new_coupon_with_old_price_drop(self):
+        deals = classify_offers(100, 250, "Save 35% with coupon; Save 5% at checkout")
+        candidate = product_candidate("B000000001", "Title", 100, deals, None, {}, {}, (30, 30, 50))
+        send = Mock(return_value=True)
+        def inspect(items):
+            return {item.key: {"blocked": False, "duplicate": item.kind == "price_drop_80"} for item in items}
+        async with ProductAlertBuffer(send, Mock(), inspect=inspect, coalesce_seconds=0) as worker:
+            worker.submit(candidate)
+        send.assert_called_once()
+        self.assertIn("|coupon|", send.call_args.args[0])
+        self.assertEqual(len(send.call_args.args[4]["visible"]), 2)
+        self.assertIsNone(product_candidate("B000000001", "Title", 100,
+                           classify_offers(100, None, "Save 12% on 1 when you buy 2"),
+                           None, {}, {}, (30, 30, 50)))
+
+    def test_overlap_identity_survives_reordering_and_matches_new_offer(self):
+        from promotion_digest import overlap_blocks
+        product = {"B000000001": ("Title", 100)}
+        offers = {code: Promotion("https://www.amazon.sa/promotion/psp/" + code, title, product, True)
+                  for code, title in (("TESTCODE1", "Save 15%"), ("TESTCODE2", "Save 20%"))}
+        first, second = {}, {}
+        overlap_blocks(offers, identities=first)
+        overlap_blocks(dict(reversed(list(offers.items()))), identities=second)
+        self.assertEqual(set(first), set(second))
+        self.assertEqual(len(first), 2)
+        offers["TESTCODE2"].title = "Save 25%"
+        second.clear()
+        overlap_blocks(offers, identities=second)
+        self.assertEqual(len(set(second) - set(first)), 1)
 
 
 class PageDigestTests(unittest.TestCase):
@@ -349,6 +399,16 @@ class TelegramQueueTests(unittest.TestCase):
         report.record_event.assert_called_once_with(
             "fast-test-bot3", 2, "https://www.amazon.sa/s?k=test", kind="telegram_sent", alert_kind="price_drop",
         )
+
+    def test_linked_notice_waits_for_campaigns_but_other_products_send_immediately(self):
+        linked = message("linked", 90)
+        linked["details"]["source"] = {"wait_for_promotions": True, "run_id": "123", "run_attempt": "1"}
+        with patch.dict("os.environ", {"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1"}), \
+                patch("fast_telegram_queue.record_confirmed_delivery"):
+            count = self.run_queue([linked, message("normal", 40)], [response(200, ok=True)] * 2,
+                                   scan_done=lambda: self.clock >= 10)
+        self.assertEqual(count, 2)
+        self.assertEqual([call[:2] for call in self.requests], [("normal", 0), ("linked", 11)])
 
     def test_live_sender_waits_for_products_and_rechecks_priority_before_each_send(self):
         arrivals = [(2, message("first", 42)), (5, message("medium", 50)),

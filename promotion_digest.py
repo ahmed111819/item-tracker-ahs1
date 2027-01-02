@@ -1,6 +1,7 @@
 """Collect distinct Amazon promotion pages and send one digest per scanner run."""
 
 import html
+import hashlib
 import json
 import os
 import re
@@ -705,7 +706,7 @@ def queue_campaign_quantities(promotions, observed_asins):
     return grouped
 
 
-def overlap_blocks(promotions, diagnostics=None, observed_asins=None):
+def overlap_blocks(promotions, diagnostics=None, observed_asins=None, *, identities=None):
     by_asin = defaultdict(list)
     for offer in promotions.values():
         for asin, (title, price) in offer.products.items():
@@ -742,10 +743,72 @@ def overlap_blocks(promotions, diagnostics=None, observed_asins=None):
                 remaining *= 1 - entry[3] / 100
             estimate = (1 - remaining) * 100
             lines.append(f"💰 توفير تقديري إذا قبلت أمازون الدمج: {estimate:.2f}٪")
-        blocks.append("\n".join(lines))
+        block = "\n".join(lines)
+        blocks.append(block)
+        if identities is not None:
+            # Keep individual campaign identities stable when the list changes.
+            for offer, _, _, rate, _ in offers:
+                code = promotion_link(offer.url)[0]
+                terms = clean_offer_title(offer.title).casefold()
+                signature = hashlib.sha256(f"{code}|{terms}|{rate.normalize()}".encode()).hexdigest()
+                identities[f"{asin}|{signature}"] = block
     if diagnostics is not None:
         diagnostics.update(observed=observed, below_threshold=below_threshold, unreadable=unreadable)
     return blocks
+
+
+def queue_overlaps(promotions, observed_asins):
+    from fast_telegram_queue import enqueue_page_digest
+    from postgres_storage import _connect
+
+    identities = {}
+    overlap_blocks(promotions, observed_asins=observed_asins, identities=identities)
+    if not identities:
+        return
+    asins = {key.split("|", 1)[0] for key in identities}
+    with _connect() as connection:
+        blocked = {row["asin"] for row in connection.execute(
+            "SELECT asin FROM public.product_blocks WHERE asin = ANY(%s)", (list(asins),)
+        ).fetchall()}
+    eligible = {key for key in identities if key.split("|", 1)[0] not in blocked}
+
+    def render(keys):
+        blocks = list(dict.fromkeys(identities[key] for key in sorted(keys)))
+        return [message_prefix() + message for message in paginate(
+            "🎁 عروض المنتجات", ["الجمع حسب شروط أمازون."] + blocks)]
+
+    def attach(connection, claimed):
+        # A search card with a campaign link waits for the final page read.
+        # Append the conditions while the sender is still waiting for scan_done.
+        from fast_telegram_queue import PREFIX, waiting_for_promotions
+
+        remaining = set(claimed)
+        for asin in sorted({key.split("|", 1)[0] for key in claimed}):
+            rows = connection.execute(
+                """SELECT alert_key, details FROM public.alert_registry
+                   WHERE alert_key LIKE %s AND status = 'reserved'
+                     AND details->>'delivery' = 'pending'
+                   ORDER BY reserved_at FOR UPDATE""",
+                (PREFIX + asin + "|%",),
+            ).fetchall()
+            row = next((r for r in rows if waiting_for_promotions(r["details"])), None)
+            if row is None:
+                continue
+            keys = {key for key in claimed if key.startswith(asin + "|")}
+            block = identities[min(keys)].split("\n", 1)[1]
+            details = row["details"]
+            text = details["text"] + "\n\n🎁 عروض إضافية\n" + block
+            if len(text.encode("utf-16-le")) > 2000:
+                continue
+            connection.execute(
+                "UPDATE public.alert_registry SET details = details || %s::jsonb WHERE alert_key = %s",
+                (json.dumps({"text": text}, ensure_ascii=False), row["alert_key"]),
+            )
+            remaining.difference_update(keys)
+        return remaining
+
+    claimed = enqueue_page_digest(eligible, render, category="overlap", attach=attach)
+    print(f"Overlapping product offers: {len(eligible)} eligible, {len(claimed)} new.")
 
 
 def offer_anchor(offer):
@@ -943,7 +1006,8 @@ if __name__ == "__main__":
                             os.getenv("SCAN_OUTCOME") != "success")
             # Only independently qualifying overlap alerts remain.
             offers = {code: item for code, item in offers.items() if item.complete}
-            discovered_codes = set()
+            queue_overlaps(offers, observed_asins)
+            sys.exit(0)
         messages = build_messages(
             offers, os.getenv("GITHUB_RUN_NUMBER", ""),
             os.getenv("SCAN_OUTCOME") != "success",

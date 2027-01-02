@@ -146,6 +146,9 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
                  r'(?=\s*(?:$|Sign in to redeem\b|Save\s+\d|وفر\s*\d|سجل الدخول))',
                  '\n', raw, flags=re.I)
     raw = re.sub(r'\bCoupon:\s*Apply\s+(?=(?:SAR\s*)?\d+(?:\.\d+)?\s*%?\s*coupon\b)', '', raw, flags=re.I)
+    # An explicit "apply" label can precede a value without a second coupon word.
+    raw = re.sub(rf'({COUPON})\s*[:：]\s*(?:apply|clip|تطبيق|طبّق|طبق)\s+'
+                 rf'(?=(?:{CURRENCY}\s*)?\d)', r'\1: ', raw, flags=re.I)
     clauses = [normalize_text(t) for t in re.split(r'[\n;؛]|(?<=[%!?])\s*\.\s*|(?<!\d)\.(?!\d)', raw)]
     clauses = [t for t in clauses if t]
     offers, unknown = [], []
@@ -376,7 +379,9 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
             rf'{buy}{join}{saving}\s*(?:{CASH}|{NUM}\s*%)\s*(?:off\s*)?(?:with\s+|مع\s*)?{COUPON}'
             rf'|{COUPON}\s*(?:when\s+you\s+(?:buy|spend)|on\s+any|عند\s*(?:شراء|إنفاق)|على\s*أي)'
         )
-        if re.search(coupon_condition, text, re.I):
+        if re.search(coupon_condition, text, re.I) or (
+                re.search(COUPON, text, re.I) and
+                re.search(r'when you (?:buy|spend)|on orders|minimum spend|عند شراء|عند إنفاق|عند انفاق', text, re.I)):
             unknown.append(dict(text=text[:500], reason='quantity_coupon_terms_unverified'))
             continue
 
@@ -384,7 +389,7 @@ def classify_offers(current_price, reference_price, card_text, *, regular_price_
         # Extract these first so a quantity rate cannot borrow a coupon rate.
         scan(rf'(?:you\s+pay|pay|تدفع|ادفع)\s*(?:{CURRENCY}\s*)?(?P<a>{AMOUNT})\s*(?:{CURRENCY}\s*)?(?:with|مع|باستخدام)\s*(?:a\s+|the\s+)?{COUPON}',
              lambda m: calculated('you_pay_coupon',m[0],current_price,total=m['a']))
-        scan(rf'{COUPON}\s*(?:خصم|بقيمة|بخصم|of|for|save|off|applied)?\s*[:،-]?\s*(?P<rate>{NUM})\s*%',
+        scan(rf'{COUPON}\s*[:：،-]?\s*(?:خصم|بقيمة|بخصم|of|for|save|off|applied)?\s*[:،-]?\s*(?P<rate>{NUM})\s*%',
              lambda m: calculated('percent_coupon',m[0],current_price,percent=m['rate']))
         scan(rf'(?P<rate>{NUM})\s*%\s*(?:off\s*)?(?:extra\s*|additional\s*|إضافي(?:ة)?\s*)?(?:with\s*(?:a\s+|the\s+)?|مع\s*|باستخدام\s*|خصم\s*)?{COUPON}(?:\s*applied)?',
              lambda m: calculated('percent_coupon',m[0],current_price,percent=m['rate']))

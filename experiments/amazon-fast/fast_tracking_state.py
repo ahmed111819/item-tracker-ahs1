@@ -146,6 +146,9 @@ async def read_snapshot(bot_id, read):
                 if row["chunk"] is None or len(row["chunk"]) != length:
                     raise RuntimeError(f"Invalid length for {bot_id} snapshot chunk {index}/{chunks}.")
                 packed.extend(row["chunk"])
+                directory = os.getenv("FAST_SCAN_PHASE_DIR")
+                if directory:
+                    (Path(directory) / f"{bot_id}.snapshot-progress").touch()
             break
         except SnapshotChanged as error:
             if version_attempt:
