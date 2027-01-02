@@ -7,7 +7,7 @@ const origin = 'https://hungerstation.com';
 const stores = [
   {
     key: 'hmarket', name: 'هنقرماركت', path: '/sa-ar/hmarket', darkstore: true, callback: 'hm',
-    category: 'الفواكه-والخضروات-29404057-5f67-4280-90f5-5de9110f7abe',
+    category: 'فواكه-dad25a53-3951-4094-bfac-7799c2a716b3',
   },
   {
     key: 'othaim', name: 'العثيم', path: '/sa-ar/supermarkets/al-othaim-65969', darkstore: false, callback: 'ot',
